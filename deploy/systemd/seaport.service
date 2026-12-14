@@ -1,0 +1,18 @@
+[Unit]
+Description=Compose Seaport Control Plane (File-First Docker Compose & PaaS)
+Documentation=https://github.com/kingpac-dev/Compose-Seaport
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/seaport/seaport.env
+WorkingDirectory=/var/lib/seaport
+ExecStart=/usr/local/bin/seaport
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
