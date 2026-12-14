@@ -1,0 +1,299 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"strings"
+	"sync"
+
+	agentclient "github.com/kingpac-dev/compose-seaport/internal/agent/client"
+	"github.com/kingpac-dev/compose-seaport/internal/agent/engine"
+	"github.com/kingpac-dev/compose-seaport/internal/agent/streammux"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/audit"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/bridge"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/config"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/gitops"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/org"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/tunnel"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/vault"
+	"github.com/kingpac-dev/compose-seaport/pkg/types"
+	"github.com/kingpac-dev/compose-seaport/web"
+)
+
+// Server wires all 20 Compose Seaport modules into an HTTP/2 REST + SSE + WebSocket API + Embedded SPA.
+type Server struct {
+	Cfg        *config.Config
+	Store      *db.DB
+	Auth       *auth.Service
+	Org        *org.Service
+	Vault      *vault.Vault
+	Queue      queue.JobQueue
+	Hub        *tunnel.Hub
+	GitOps     *gitops.Service
+	Audit      *audit.Service
+	Bridge     *bridge.Service
+	LocalAgent *agentclient.LocalAgent
+
+	brokersMu sync.Mutex
+	brokers   map[string]*streammux.LogBroker
+	mux       *http.ServeMux
+}
+
+func NewServer(
+	cfg *config.Config,
+	store *db.DB,
+	authSvc *auth.Service,
+	orgSvc *org.Service,
+	v *vault.Vault,
+	q queue.JobQueue,
+	hub *tunnel.Hub,
+	gitSvc *gitops.Service,
+	auditSvc *audit.Service,
+	bridgeSvc *bridge.Service,
+	localAgent *agentclient.LocalAgent,
+) *Server {
+	s := &Server{
+		Cfg:        cfg,
+		Store:      store,
+		Auth:       authSvc,
+		Org:        orgSvc,
+		Vault:      v,
+		Queue:      q,
+		Hub:        hub,
+		GitOps:     gitSvc,
+		Audit:      auditSvc,
+		Bridge:     bridgeSvc,
+		LocalAgent: localAgent,
+		brokers:    map[string]*streammux.LogBroker{},
+		mux:        http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) getLogBroker(key string) *streammux.LogBroker {
+	s.brokersMu.Lock()
+	defer s.brokersMu.Unlock()
+	b, ok := s.brokers[key]
+	if !ok {
+		b = streammux.NewLogBroker(2000, s.Vault.Redactor())
+		s.brokers[key] = b
+	}
+	return b
+}
+
+// WriteStackFiles implements bridge.StackFileWriter by routing to LocalAgent or mTLS Tunnel Hub.
+func (s *Server) WriteStackFiles(ctx context.Context, nodeID, projectSlug, stackName string, files types.StackFiles) (string, error) {
+	var out struct {
+		DiskPath string `json:"disk_path"`
+	}
+	if err := s.callAgent(ctx, nodeID, "fs.write_stack", map[string]any{
+		"project": projectSlug,
+		"stack":   stackName,
+		"files":   files,
+	}, &out); err != nil {
+		return "", err
+	}
+	return out.DiskPath, nil
+}
+
+func (s *Server) callAgent(ctx context.Context, nodeID, method string, params any, result any) error {
+	if nodeID == "" || nodeID == "local-node" {
+		if s.LocalAgent == nil {
+			return fmt.Errorf("local agent unavailable")
+		}
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		res, err := s.LocalAgent.HandleRPC(ctx, method, raw)
+		if err != nil {
+			return err
+		}
+		if result != nil && res != nil {
+			b, err := json.Marshal(res)
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(b, result)
+		}
+		return nil
+	}
+	if s.Hub == nil {
+		return fmt.Errorf("tunnel hub unavailable")
+	}
+	return s.Hub.CallRPC(ctx, nodeID, method, params, result)
+}
+
+func (s *Server) registerRoutes() {
+	// Public health, setup, auth & agent enrollment endpoints
+	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
+	s.mux.HandleFunc("POST /api/v1/setup/complete", s.handleSetupComplete)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	s.mux.HandleFunc("POST /api/v1/agent/enroll", s.handleAgentEnroll)
+	s.mux.HandleFunc("GET /api/v1/nodes/install.sh", s.handleInstallScript)
+	s.mux.HandleFunc("POST /api/v1/webhooks/git/{stackId}", s.handleGitWebhook)
+
+	// Org / Project / Environment / Users & RBAC
+	s.mux.HandleFunc("GET /api/v1/orgs", s.requireAuth(s.handleListOrgs))
+	s.mux.HandleFunc("POST /api/v1/orgs", s.requireAuth(s.handleCreateOrg))
+	s.mux.HandleFunc("GET /api/v1/projects", s.requireAuth(s.handleListProjects))
+	s.mux.HandleFunc("POST /api/v1/projects", s.requireAuth(s.handleCreateProject))
+	s.mux.HandleFunc("GET /api/v1/environments", s.requireAuth(s.handleListEnvs))
+	s.mux.HandleFunc("POST /api/v1/environments", s.requireAuth(s.handleCreateEnv))
+	s.mux.HandleFunc("GET /api/v1/users", s.requireAuth(s.handleListUsers))
+	s.mux.HandleFunc("POST /api/v1/users", s.requireAuth(s.handleCreateUser))
+	s.mux.HandleFunc("POST /api/v1/rbac/bindings", s.requireAuth(s.handleUpsertRoleBinding))
+
+	// Stacks (File-First + CLI Discovery + Resolved Preview + SSE Logs + Rollout)
+	s.mux.HandleFunc("GET /api/v1/stacks", s.requireAuth(s.handleListStacks))
+	s.mux.HandleFunc("POST /api/v1/stacks", s.requireAuth(s.handleSaveStack))
+	s.mux.HandleFunc("GET /api/v1/stacks/discover", s.requireAuth(s.handleDiscoverStacks))
+	s.mux.HandleFunc("POST /api/v1/stacks/adopt-cli", s.requireAuth(s.handleAdoptCLIStack))
+	s.mux.HandleFunc("GET /api/v1/stacks/{id}", s.requireAuth(s.handleGetStack))
+	s.mux.HandleFunc("PUT /api/v1/stacks/{id}", s.requireAuth(s.handleUpdateStack))
+	s.mux.HandleFunc("DELETE /api/v1/stacks/{id}", s.requireAuth(s.handleDeleteStack))
+	s.mux.HandleFunc("POST /api/v1/stacks/{id}/resolved", s.requireAuth(s.handleResolvedPreview))
+	s.mux.HandleFunc("POST /api/v1/stacks/{id}/action", s.requireAuth(s.handleStackAction))
+	s.mux.HandleFunc("GET /api/v1/stacks/{id}/logs", s.requireAuth(s.handleStackLogsSSE))
+
+	// Docker Engine v29 Resources (Containers, Images, Volumes + Archive File Browser, Networks)
+	s.mux.HandleFunc("GET /api/v1/resources/containers", s.requireAuth(s.handleListContainers))
+	s.mux.HandleFunc("POST /api/v1/resources/containers/{id}/{action}", s.requireAuth(s.handleContainerAction))
+	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/logs", s.requireAuth(s.handleContainerLogsSSE))
+	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/terminal", s.requireAuth(s.handleContainerTerminalWS))
+	s.mux.HandleFunc("GET /api/v1/resources/images", s.requireAuth(s.handleListImages))
+	s.mux.HandleFunc("POST /api/v1/resources/images/pull", s.requireAuth(s.handlePullImage))
+	s.mux.HandleFunc("DELETE /api/v1/resources/images/{id}", s.requireAuth(s.handleRemoveImage))
+	s.mux.HandleFunc("GET /api/v1/resources/volumes", s.requireAuth(s.handleListVolumes))
+	s.mux.HandleFunc("POST /api/v1/resources/volumes", s.requireAuth(s.handleCreateVolume))
+	s.mux.HandleFunc("DELETE /api/v1/resources/volumes/{name}", s.requireAuth(s.handleRemoveVolume))
+	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/files", s.requireAuth(s.handleBrowseArchive))
+	s.mux.HandleFunc("GET /api/v1/resources/networks", s.requireAuth(s.handleListNetworks))
+	s.mux.HandleFunc("POST /api/v1/resources/networks", s.requireAuth(s.handleCreateNetwork))
+	s.mux.HandleFunc("DELETE /api/v1/resources/networks/{id}", s.requireAuth(s.handleRemoveNetwork))
+
+	// Secrets Vault, Job Queue, GitOps, Proxy Routes
+	s.mux.HandleFunc("GET /api/v1/secrets", s.requireAuth(s.handleListSecrets))
+	s.mux.HandleFunc("POST /api/v1/secrets", s.requireAuth(s.handleSetSecret))
+	s.mux.HandleFunc("DELETE /api/v1/secrets/{id}", s.requireAuth(s.handleDeleteSecret))
+	s.mux.HandleFunc("GET /api/v1/jobs", s.requireAuth(s.handleListJobs))
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
+	s.mux.HandleFunc("POST /api/v1/gitops/sources", s.requireAuth(s.handleSaveGitSource))
+	s.mux.HandleFunc("GET /api/v1/proxy/routes", s.requireAuth(s.handleListProxyRoutes))
+	s.mux.HandleFunc("POST /api/v1/proxy/routes", s.requireAuth(s.handleApplyProxyRoute))
+
+	// Nodes, Telemetry, Backups
+	s.mux.HandleFunc("GET /api/v1/nodes", s.requireAuth(s.handleListNodes))
+	s.mux.HandleFunc("POST /api/v1/nodes/tokens", s.requireAuth(s.handleCreateJoinToken))
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/telemetry", s.requireAuth(s.handleNodeTelemetry))
+	s.mux.HandleFunc("GET /api/v1/backups/configs", s.requireAuth(s.handleListBackups))
+	s.mux.HandleFunc("POST /api/v1/backups/configs", s.requireAuth(s.handleCreateBackupConfig))
+	s.mux.HandleFunc("POST /api/v1/backups/{id}/run", s.requireAuth(s.handleRunBackup))
+
+	// Portainer.io Bridge & Migration
+	s.mux.HandleFunc("GET /api/v1/portainer/connections", s.requireAuth(s.handlePortainerList))
+	s.mux.HandleFunc("POST /api/v1/portainer/connections", s.requireAuth(s.handlePortainerConnect))
+	s.mux.HandleFunc("GET /api/v1/portainer/{connId}/endpoints", s.requireAuth(s.handlePortainerEndpoints))
+	s.mux.HandleFunc("GET /api/v1/portainer/{connId}/stacks", s.requireAuth(s.handlePortainerStacks))
+	s.mux.HandleFunc("GET /api/v1/portainer/{connId}/endpoints/{epId}/containers", s.requireAuth(s.handlePortainerContainers))
+	s.mux.HandleFunc("POST /api/v1/portainer/{connId}/endpoints/{epId}/containers/{ctrId}/{action}", s.requireAuth(s.handlePortainerContainerAction))
+	s.mux.HandleFunc("GET /api/v1/portainer/{connId}/stacks/{stackId}/audit", s.requireAuth(s.handlePortainerAudit))
+	s.mux.HandleFunc("POST /api/v1/portainer/takeover", s.requireAuth(s.handlePortainerTakeover))
+
+	// Templates, Security Scanner, Audit, Notifications, OIDC, Swarm, Self-Upgrade
+	s.mux.HandleFunc("GET /api/v1/templates", s.requireAuth(s.handleListTemplates))
+	s.mux.HandleFunc("POST /api/v1/templates/parse-portainer", s.requireAuth(s.handleParsePortainerCatalog))
+	s.mux.HandleFunc("POST /api/v1/templates/deploy", s.requireAuth(s.handleDeployTemplate))
+	s.mux.HandleFunc("POST /api/v1/security/lint", s.requireAuth(s.handleLintCompose))
+	s.mux.HandleFunc("POST /api/v1/security/scan-image", s.requireAuth(s.handleScanImage))
+	s.mux.HandleFunc("GET /api/v1/audit", s.requireAuth(s.handleListAuditLogs))
+	s.mux.HandleFunc("GET /api/v1/notifications", s.requireAuth(s.handleListNotifications))
+	s.mux.HandleFunc("POST /api/v1/notifications", s.requireAuth(s.handleAddNotification))
+	s.mux.HandleFunc("DELETE /api/v1/notifications/{id}", s.requireAuth(s.handleDeleteNotification))
+	s.mux.HandleFunc("GET /api/v1/settings/oidc", s.requireAuth(s.handleGetOIDC))
+	s.mux.HandleFunc("POST /api/v1/settings/oidc", s.requireAuth(s.handleConfigureOIDC))
+	s.mux.HandleFunc("GET /api/v1/swarm/status", s.requireAuth(s.handleSwarmStatus))
+	s.mux.HandleFunc("POST /api/v1/upgrade/check", s.requireAuth(s.handleUpgradePlan))
+
+	// Embedded React SPA Fallback
+	distFS, err := fs.Sub(web.DistFS, "dist")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(distFS))
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeError(w, http.StatusNotFound, "api endpoint not found")
+				return
+			}
+			clean := strings.TrimPrefix(r.URL.Path, "/")
+			if clean == "" {
+				clean = "index.html"
+			}
+			if _, err := fs.Stat(distFS, clean); err != nil {
+				// SPA client-side route fallback
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = "/"
+				fileServer.ServeHTTP(w, r2)
+				return
+			}
+			fileServer.ServeHTTP(w, r)
+		})
+	}
+}
+
+type authedHandler func(w http.ResponseWriter, r *http.Request, claims *auth.Claims)
+
+func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		claims, err := s.Auth.AuthenticateRequest(r)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		next(w, r, claims)
+	}
+}
+
+func (s *Server) activeEngine() (engine.EngineAPI, error) {
+	if s.LocalAgent == nil || s.LocalAgent.Engine == nil {
+		return nil, fmt.Errorf("docker engine unavailable on this node")
+	}
+	return s.LocalAgent.Engine, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20)).Decode(dst)
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		return strings.TrimSpace(strings.Split(xff, ",")[0])
+	}
+	return r.RemoteAddr
+}

@@ -1,0 +1,51 @@
+services:
+  seaport-agent:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.agent
+    image: ghcr.io/kingpac-dev/compose-seaport-agent:latest
+    container_name: seaport-agent
+    restart: unless-stopped
+    environment:
+      SEAPORT_CONTROL_URL: ${SEAPORT_CONTROL_URL:?Set Control Plane URL}
+      SEAPORT_JOIN_TOKEN: ${SEAPORT_JOIN_TOKEN:-}
+      SEAPORT_TUNNEL_ADDR: ${SEAPORT_TUNNEL_ADDR:?Set Control Plane host:8443}
+      SEAPORT_PROXY_DRIVER: ${SEAPORT_PROXY_DRIVER:-caddy}
+      SEAPORT_STACKS_DIR: /opt/stacks
+      SEAPORT_AGENT_DATA_DIR: /var/lib/seaport-agent
+    volumes:
+      - agent_data:/var/lib/seaport-agent
+      - /opt/stacks:/opt/stacks
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    networks:
+      - runtime_net
+
+  # Default Reverse Proxy: Caddy v2 sharing loopback with seaport-agent (Admin API 127.0.0.1:2019, Zero Docker Socket)
+  caddy:
+    image: caddy:2.11-alpine
+    container_name: seaport-runtime-caddy
+    restart: unless-stopped
+    network_mode: "service:seaport-agent"
+    command: ["caddy", "run", "--resume"]
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Optional Read-Only Socket Proxy for Traefik v3 (if SEAPORT_PROXY_DRIVER=traefik)
+  # socket-proxy:
+  #   image: wollomatic/socket-proxy:1
+  #   command: ["-allowGET=/_ping,/v.*/(containers|networks|services|tasks)/.*", "-allowHEAD=/_ping"]
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro
+  #   networks:
+  #     - runtime_net
+
+volumes:
+  agent_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  runtime_net:
+    driver: bridge

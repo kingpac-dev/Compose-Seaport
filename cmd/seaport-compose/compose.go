@@ -1,0 +1,438 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/compose-spec/compose-go/v2/loader"
+	composetypes "github.com/compose-spec/compose-go/v2/types"
+	"gopkg.in/yaml.v3"
+)
+
+var strictNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+var allowedStackFiles = map[string]struct{}{
+	"compose.yaml":        {},
+	"compose.yml":         {},
+	"docker-compose.yaml": {},
+	"docker-compose.yml":  {},
+	".env":                {},
+}
+
+type DeployOptions struct {
+	StackDir       string         `json:"stack_dir"`
+	ProjectName    string         `json:"project_name"`
+	ComposeFiles   []string       `json:"compose_files"`
+	EnvFiles       []string       `json:"env_files"`
+	PullPolicy     string         `json:"pull_policy"`
+	RemoveOrphans  bool           `json:"remove_orphans"`
+	ScaleOverrides map[string]int `json:"scale_overrides,omitempty"`
+}
+
+type EnvPrecedenceEntry struct {
+	Service    string `json:"service"`
+	Key        string `json:"key"`
+	Value      string `json:"value"`
+	Source     string `json:"source"`
+	Overridden bool   `json:"overridden,omitempty"`
+}
+
+type TopologyNode struct {
+	ID       string            `json:"id"`
+	Kind     string            `json:"kind"`
+	Label    string            `json:"label"`
+	Status   string            `json:"status,omitempty"`
+	Internal bool              `json:"internal,omitempty"`
+	Meta     map[string]string `json:"meta,omitempty"`
+}
+
+type TopologyEdge struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Kind   string `json:"kind"`
+	Label  string `json:"label,omitempty"`
+}
+
+type TopologyGraph struct {
+	Nodes []TopologyNode `json:"nodes"`
+	Edges []TopologyEdge `json:"edges"`
+}
+
+type PreFlightIssue struct {
+	Severity string `json:"severity"`
+	Service  string `json:"service,omitempty"`
+	Field    string `json:"field"`
+	Message  string `json:"message"`
+}
+
+type ResolvedComposeResult struct {
+	ResolvedYAML     string               `json:"resolved_yaml"`
+	EnvPrecedence    []EnvPrecedenceEntry `json:"env_precedence"`
+	Topology         TopologyGraph        `json:"topology"`
+	PreFlightIssues  []PreFlightIssue     `json:"pre_flight_issues"`
+	BindMountSources []string             `json:"bind_mount_sources"`
+}
+
+type ServiceStatus struct {
+	Name        string   `json:"name"`
+	Service     string   `json:"service"`
+	State       string   `json:"state"`
+	Health      string   `json:"health,omitempty"`
+	Status      string   `json:"status"`
+	Image       string   `json:"image"`
+	Ports       []string `json:"ports,omitempty"`
+	ContainerID string   `json:"container_id"`
+}
+
+func validateOptions(opts DeployOptions) (string, []string, error) {
+	if !strictNameRegex.MatchString(opts.ProjectName) {
+		return "", nil, fmt.Errorf("invalid project_name %q", opts.ProjectName)
+	}
+	absDir, err := filepath.Abs(opts.StackDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve stack_dir: %w", err)
+	}
+	files := opts.ComposeFiles
+	if len(files) == 0 {
+		for _, cand := range []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"} {
+			if _, err := os.Stat(filepath.Join(absDir, cand)); err == nil {
+				files = []string{cand}
+				break
+			}
+		}
+	}
+	if len(files) == 0 {
+		return "", nil, fmt.Errorf("no compose file found in %s", absDir)
+	}
+	for _, f := range files {
+		base := filepath.Base(f)
+		if _, ok := allowedStackFiles[base]; !ok || base == ".env" {
+			return "", nil, fmt.Errorf("disallowed compose filename %q", f)
+		}
+	}
+	return absDir, files, nil
+}
+
+func readDotEnv(root *os.Root) map[string]string {
+	envMap := map[string]string{}
+	f, err := root.Open(".env")
+	if err != nil {
+		return envMap
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 2<<20))
+	if err != nil {
+		return envMap
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			envMap[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return envMap
+}
+
+// ConfigResolved uses compose-go/v2 loader inside os.OpenRoot to compute interpolated YAML,
+// environment variable precedence, topology graph, bind mounts, and static pre-flight warnings.
+func ConfigResolved(ctx context.Context, opts DeployOptions) (*ResolvedComposeResult, error) {
+	absDir, files, err := validateOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("open stack root: %w", err)
+	}
+	defer root.Close()
+
+	dotEnv := readDotEnv(root)
+	var cfgFiles []composetypes.ConfigFile
+	for _, f := range files {
+		base := filepath.Base(f)
+		fh, err := root.Open(base)
+		if err != nil {
+			return nil, fmt.Errorf("open %s: %w", base, err)
+		}
+		content, err := io.ReadAll(io.LimitReader(fh, 8<<20))
+		_ = fh.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", base, err)
+		}
+		cfgFiles = append(cfgFiles, composetypes.ConfigFile{
+			Filename: filepath.Join(absDir, base),
+			Content:  content,
+		})
+	}
+
+	details := composetypes.ConfigDetails{
+		WorkingDir:  absDir,
+		ConfigFiles: cfgFiles,
+		Environment: dotEnv,
+	}
+	proj, err := loader.LoadWithContext(ctx, details, func(lo *loader.Options) {
+		lo.SetProjectName(opts.ProjectName, true)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("compose-go load: %w", err)
+	}
+
+	yamlBytes, err := yaml.Marshal(proj)
+	if err != nil {
+		return nil, fmt.Errorf("marshal resolved compose: %w", err)
+	}
+
+	res := &ResolvedComposeResult{
+		ResolvedYAML: string(yamlBytes),
+	}
+
+	for netName, netCfg := range proj.Networks {
+		res.Topology.Nodes = append(res.Topology.Nodes, TopologyNode{
+			ID:       "net:" + netName,
+			Kind:     "network",
+			Label:    netName,
+			Internal: netCfg.Internal,
+		})
+	}
+	for volName := range proj.Volumes {
+		res.Topology.Nodes = append(res.Topology.Nodes, TopologyNode{
+			ID:    "vol:" + volName,
+			Kind:  "volume",
+			Label: volName,
+		})
+	}
+
+	for svcName, svc := range proj.Services {
+		res.Topology.Nodes = append(res.Topology.Nodes, TopologyNode{
+			ID:    "svc:" + svcName,
+			Kind:  "service",
+			Label: svcName,
+			Meta:  map[string]string{"image": svc.Image},
+		})
+		if svc.ContainerName != "" {
+			res.PreFlightIssues = append(res.PreFlightIssues, PreFlightIssue{
+				Severity: "warning",
+				Service:  svcName,
+				Field:    "container_name",
+				Message:  fmt.Sprintf("static container_name %q blocks parallel v2 rollout", svc.ContainerName),
+			})
+		}
+		for _, p := range svc.Ports {
+			if p.Published != "" {
+				res.PreFlightIssues = append(res.PreFlightIssues, PreFlightIssue{
+					Severity: "warning",
+					Service:  svcName,
+					Field:    "ports",
+					Message:  fmt.Sprintf("static host port %s:%d may collide during rolling update", p.Published, p.Target),
+				})
+			}
+		}
+		for idx, vol := range svc.Volumes {
+			if vol.Source == "" {
+				continue
+			}
+			res.BindMountSources = append(res.BindMountSources, vol.Source)
+			targetID := "vol:" + vol.Source
+			if vol.Type == composetypes.VolumeTypeBind {
+				targetID = fmt.Sprintf("bind:%s:%d", svcName, idx)
+				res.Topology.Nodes = append(res.Topology.Nodes, TopologyNode{
+					ID:    targetID,
+					Kind:  "volume",
+					Label: vol.Source,
+					Meta:  map[string]string{"type": "bind"},
+				})
+			}
+			res.Topology.Edges = append(res.Topology.Edges, TopologyEdge{
+				ID:     fmt.Sprintf("e-vol-%s-%d", svcName, idx),
+				Source: "svc:" + svcName,
+				Target: targetID,
+				Kind:   "volume",
+			})
+		}
+		idx := 0
+		for netName := range svc.Networks {
+			res.Topology.Edges = append(res.Topology.Edges, TopologyEdge{
+				ID:     fmt.Sprintf("e-net-%s-%d", svcName, idx),
+				Source: "svc:" + svcName,
+				Target: "net:" + netName,
+				Kind:   "network",
+			})
+			idx++
+		}
+		for dep := range svc.DependsOn {
+			res.Topology.Edges = append(res.Topology.Edges, TopologyEdge{
+				ID:     fmt.Sprintf("e-dep-%s-%s", svcName, dep),
+				Source: "svc:" + svcName,
+				Target: "svc:" + dep,
+				Kind:   "depends_on",
+			})
+		}
+		for k, v := range dotEnv {
+			res.EnvPrecedence = append(res.EnvPrecedence, EnvPrecedenceEntry{
+				Service: svcName,
+				Key:     k,
+				Value:   v,
+				Source:  "dot_env",
+			})
+		}
+		for k, v := range svc.Environment {
+			val := ""
+			if v != nil {
+				val = *v
+			}
+			_, overridden := dotEnv[k]
+			res.EnvPrecedence = append(res.EnvPrecedence, EnvPrecedenceEntry{
+				Service:    svcName,
+				Key:        k,
+				Value:      val,
+				Source:     "compose_env",
+				Overridden: overridden,
+			})
+		}
+	}
+
+	return res, nil
+}
+
+func buildBaseArgs(absDir string, files []string, projectName string) []string {
+	args := []string{"compose", "--project-directory", absDir, "-p", projectName}
+	for _, f := range files {
+		args = append(args, "-f", filepath.Join(absDir, filepath.Base(f)))
+	}
+	return args
+}
+
+// ComposeUp runs `docker compose up -d` via exec.CommandContext (zero sh -c).
+func ComposeUp(ctx context.Context, opts DeployOptions, logSink func(string)) error {
+	absDir, files, err := validateOptions(opts)
+	if err != nil {
+		return err
+	}
+	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "up", "-d")
+	if opts.RemoveOrphans {
+		args = append(args, "--remove-orphans")
+	}
+	if opts.PullPolicy != "" {
+		args = append(args, "--pull", opts.PullPolicy)
+	}
+	for svc, scale := range opts.ScaleOverrides {
+		if strictNameRegex.MatchString(svc) && scale >= 0 {
+			args = append(args, "--scale", svc+"="+strconv.Itoa(scale))
+		}
+	}
+	return runDockerCompose(ctx, absDir, args, logSink)
+}
+
+// ComposeDown runs `docker compose down` via exec.CommandContext (zero sh -c).
+func ComposeDown(ctx context.Context, opts DeployOptions, removeVolumes bool) error {
+	absDir, files, err := validateOptions(opts)
+	if err != nil {
+		return err
+	}
+	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "down")
+	if removeVolumes {
+		args = append(args, "-v")
+	}
+	return runDockerCompose(ctx, absDir, args, nil)
+}
+
+// ComposePull runs `docker compose pull` via exec.CommandContext (zero sh -c).
+func ComposePull(ctx context.Context, opts DeployOptions, logSink func(string)) error {
+	absDir, files, err := validateOptions(opts)
+	if err != nil {
+		return err
+	}
+	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "pull")
+	return runDockerCompose(ctx, absDir, args, logSink)
+}
+
+// ComposePs runs `docker compose ps --format json` via exec.CommandContext.
+func ComposePs(ctx context.Context, opts DeployOptions) ([]ServiceStatus, error) {
+	absDir, files, err := validateOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "ps", "--all", "--format", "json")
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Dir = absDir
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("docker compose ps: %w", err)
+	}
+	var statuses []ServiceStatus
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var item struct {
+			ID      string `json:"ID"`
+			Name    string `json:"Name"`
+			Service string `json:"Service"`
+			State   string `json:"State"`
+			Health  string `json:"Health"`
+			Status  string `json:"Status"`
+			Image   string `json:"Image"`
+		}
+		if json.Unmarshal([]byte(line), &item) == nil {
+			statuses = append(statuses, ServiceStatus{
+				ContainerID: item.ID,
+				Name:        item.Name,
+				Service:     item.Service,
+				State:       item.State,
+				Health:      item.Health,
+				Status:      item.Status,
+				Image:       item.Image,
+			})
+		}
+	}
+	return statuses, nil
+}
+
+func runDockerCompose(ctx context.Context, workDir string, args []string, logSink func(string)) error {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Dir = workDir
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start docker compose: %w", err)
+	}
+	var wg sync.WaitGroup
+	streamReader := func(r io.Reader) {
+		defer wg.Done()
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			if logSink != nil {
+				logSink(sc.Text())
+			}
+		}
+	}
+	wg.Add(2)
+	go streamReader(stdout)
+	go streamReader(stderr)
+	wg.Wait()
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("docker compose failed: %w", err)
+	}
+	return nil
+}

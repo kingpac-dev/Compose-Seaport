@@ -1,0 +1,8 @@
+dist/
+data/
+web/node_modules/
+*.db
+*.db-wal
+*.db-shm
+*.exe
+.env

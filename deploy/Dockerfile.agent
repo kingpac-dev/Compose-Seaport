@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.26-alpine AS go-build
+WORKDIR /app
+COPY go.work go.mod go.sum ./
+COPY cmd/seaport-compose/go.mod cmd/seaport-compose/go.sum ./cmd/seaport-compose/
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/seaport-agent ./cmd/seaport-agent
+WORKDIR /app/cmd/seaport-compose
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/seaport-compose .
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates docker-cli docker-cli-compose restic rclone tzdata
+COPY --from=go-build /out/seaport-agent /usr/local/bin/seaport-agent
+COPY --from=go-build /out/seaport-compose /usr/local/bin/seaport-compose
+VOLUME ["/var/lib/seaport-agent", "/opt/stacks"]
+ENV SEAPORT_AGENT_DATA_DIR=/var/lib/seaport-agent \
+    SEAPORT_STACKS_DIR=/opt/stacks
+ENTRYPOINT ["/usr/local/bin/seaport-agent"]
