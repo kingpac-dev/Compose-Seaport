@@ -1,0 +1,52 @@
+services:
+  seaport:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.seaport
+    image: ghcr.io/kingpac-dev/compose-seaport:latest
+    container_name: compose-seaport
+    restart: unless-stopped
+    environment:
+      SEAPORT_ENV: production
+      SEAPORT_DB_DRIVER: sqlite
+      SEAPORT_DB_DSN: /data/seaport.db
+      SEAPORT_DATA_DIR: /data
+      SEAPORT_STACKS_DIR: /opt/stacks
+      SEAPORT_HTTP_ADDR: :8080
+      SEAPORT_TUNNEL_ADDR: :8443
+      SEAPORT_PUBLIC_URL: ${SEAPORT_PUBLIC_URL:-http://localhost:8080}
+      SEAPORT_MASTER_KEK: ${SEAPORT_MASTER_KEK:?Set 32-byte hex/base64 SEAPORT_MASTER_KEK}
+      SEAPORT_JWT_SECRET: ${SEAPORT_JWT_SECRET:?Set SEAPORT_JWT_SECRET}
+      SEAPORT_DEFAULT_PROXY: caddy
+      SEAPORT_ALLOW_PRIVATE_URLS: ${SEAPORT_ALLOW_PRIVATE_URLS:-true}
+    ports:
+      - "8080:8080"
+      - "8443:8443"
+    volumes:
+      - seaport_data:/data
+      - /opt/stacks:/opt/stacks
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - seaport_net
+
+  # Caddy v2 sidecar sharing loopback network with seaport so Admin API (:2019) stays strictly 127.0.0.1-only (Zero Docker Socket).
+  caddy:
+    image: caddy:2.11-alpine
+    container_name: seaport-caddy
+    restart: unless-stopped
+    network_mode: "service:seaport"
+    command: ["caddy", "run", "--resume"]
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - seaport
+
+volumes:
+  seaport_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  seaport_net:
+    driver: bridge

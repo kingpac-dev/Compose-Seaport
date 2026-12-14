@@ -1,0 +1,33 @@
+services:
+  buildkitd:
+    image: moby/buildkit:v0.20.2
+    container_name: seaport-buildkitd
+    restart: unless-stopped
+    privileged: true
+    volumes:
+      - buildkit_cache:/var/lib/buildkit
+    networks:
+      - build_net
+
+  seaport-builder:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.builder
+    image: ghcr.io/kingpac-dev/compose-seaport-builder:latest
+    container_name: seaport-builder
+    restart: unless-stopped
+    environment:
+      BUILDKIT_HOST: tcp://buildkitd:1234
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - buildkitd
+    networks:
+      - build_net
+
+volumes:
+  buildkit_cache:
+
+networks:
+  build_net:
+    driver: bridge

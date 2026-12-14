@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+
+FROM node:22-alpine AS web-build
+WORKDIR /app/web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+FROM golang:1.26-alpine AS go-build
+WORKDIR /app
+COPY go.work go.mod go.sum ./
+COPY cmd/seaport-compose/go.mod cmd/seaport-compose/go.sum ./cmd/seaport-compose/
+RUN go mod download
+COPY . .
+COPY --from=web-build /app/web/dist ./web/dist
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/seaport ./cmd/seaport && \
+    CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/seaport-upgrader ./cmd/seaport-upgrader
+WORKDIR /app/cmd/seaport-compose
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/seaport-compose .
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates docker-cli docker-cli-compose tzdata
+COPY --from=go-build /out/seaport /usr/local/bin/seaport
+COPY --from=go-build /out/seaport-compose /usr/local/bin/seaport-compose
+COPY --from=go-build /out/seaport-upgrader /usr/local/bin/seaport-upgrader
+VOLUME ["/data", "/opt/stacks"]
+EXPOSE 8080 8443
+ENV SEAPORT_DATA_DIR=/data \
+    SEAPORT_STACKS_DIR=/opt/stacks \
+    SEAPORT_HTTP_ADDR=:8080 \
+    SEAPORT_TUNNEL_ADDR=:8443
+ENTRYPOINT ["/usr/local/bin/seaport"]
