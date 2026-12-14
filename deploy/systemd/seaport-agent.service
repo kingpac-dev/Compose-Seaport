@@ -1,0 +1,18 @@
+[Unit]
+Description=Compose Seaport Outbound Host Agent (mTLS + yamux)
+Documentation=https://github.com/kingpac-dev/Compose-Seaport
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/var/lib/seaport-agent/agent.env
+WorkingDirectory=/var/lib/seaport-agent
+ExecStart=/usr/local/bin/seaport-agent
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

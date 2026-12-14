@@ -39,6 +39,8 @@
 
 ## Quick Start (Linux Production)
 
+> **Ubuntu 26.04 LTS Complete Manual (TH):** See [10_ubuntu_26_04_installation_and_user_guide.md](docs/10_ubuntu_26_04_installation_and_user_guide.md) or run `sudo bash scripts/install-ubuntu-26.04.sh --configure-ufw`.
+
 ### Option A: Single-Node All-in-One (SQLite WAL + Caddy v2)
 
 ```bash
@@ -107,3 +109,4 @@ cd cmd\seaport-compose; go test -race ./...
 - [07 AI Prompt Templates](docs/7_prompt_template_for_ai_system_design_generation.md)
 - [08 AI Agents Team Structure](docs/8_ai_agents.md)
 - [09 Implementation Blueprint (v1.0)](docs/9_implementation_blueprint.md)
+- [10 Ubuntu 26.04 LTS Installation, Configuration & User Guide (TH)](docs/10_ubuntu_26_04_installation_and_user_guide.md)
