@@ -326,6 +326,89 @@ func (v *Vault) DeleteSecret(ctx context.Context, orgID, secretID string) error 
 	return err
 }
 
+// RotateOrgDEK generates a fresh 256-bit Tenant DEK for orgID wrapped under Master KEK,
+// re-encrypts all organization secrets with fresh AES-256-GCM nonces, and bumps key_version.
+func (v *Vault) RotateOrgDEK(ctx context.Context, orgID string) (newVersion int, rotatedCount int, err error) {
+	if orgID == "" {
+		return 0, 0, fmt.Errorf("org_id is required")
+	}
+	newDEK := make([]byte, 32)
+	if _, err := rand.Read(newDEK); err != nil {
+		return 0, 0, fmt.Errorf("generate new org DEK: %w", err)
+	}
+	dekNonce, encDEK, err := sealGCM(v.masterKEK, newDEK)
+	if err != nil {
+		return 0, 0, fmt.Errorf("wrap new org DEK: %w", err)
+	}
+	now := db.NowMillis()
+
+	var curVer int
+	qErr := v.store.QueryRow(ctx, `SELECT key_version FROM org_deks WHERE org_id = ?`, orgID).Scan(&curVer)
+	if qErr != nil {
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return 0, 0, fmt.Errorf("query current org DEK: %w", qErr)
+		}
+		newVersion = 1
+		if _, err := v.store.Exec(ctx,
+			`INSERT INTO org_deks (org_id, encrypted_dek, nonce, key_version, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			orgID, encDEK, dekNonce, newVersion, now,
+		); err != nil {
+			return 0, 0, fmt.Errorf("insert rotated org DEK: %w", err)
+		}
+	} else {
+		newVersion = curVer + 1
+		if _, err := v.store.Exec(ctx,
+			`UPDATE org_deks SET encrypted_dek = ?, nonce = ?, key_version = ?, updated_at = ? WHERE org_id = ?`,
+			encDEK, dekNonce, newVersion, now, orgID,
+		); err != nil {
+			return 0, 0, fmt.Errorf("update rotated org DEK: %w", err)
+		}
+	}
+
+	packedNewDEK := append(append([]byte{}, dekNonce...), encDEK...)
+
+	type secretRow struct {
+		id         string
+		packedDEK  []byte
+		nonce      []byte
+		ciphertext []byte
+	}
+	rows, err := v.store.Query(ctx,
+		`SELECT id, encrypted_dek, nonce, ciphertext FROM secrets WHERE org_id = ?`, orgID,
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list secrets for rotation: %w", err)
+	}
+	var items []secretRow
+	for rows.Next() {
+		var r secretRow
+		if scanErr := rows.Scan(&r.id, &r.packedDEK, &r.nonce, &r.ciphertext); scanErr == nil {
+			items = append(items, r)
+		}
+	}
+	_ = rows.Close()
+
+	for _, it := range items {
+		plain, derr := v.decryptPacked(it.packedDEK, it.nonce, it.ciphertext)
+		if derr != nil {
+			return 0, rotatedCount, fmt.Errorf("decrypt secret %s during rotation: %w", it.id, derr)
+		}
+		v.redactor.Add(plain)
+		sNonce, sCipher, serr := sealGCM(newDEK, []byte(plain))
+		if serr != nil {
+			return 0, rotatedCount, fmt.Errorf("re-encrypt secret %s: %w", it.id, serr)
+		}
+		if _, uerr := v.store.Exec(ctx,
+			`UPDATE secrets SET encrypted_dek = ?, nonce = ?, ciphertext = ?, key_version = ?, updated_at = ? WHERE id = ?`,
+			packedNewDEK, sNonce, sCipher, newVersion, now, it.id,
+		); uerr != nil {
+			return 0, rotatedCount, fmt.Errorf("persist rotated secret %s: %w", it.id, uerr)
+		}
+		rotatedCount++
+	}
+	return newVersion, rotatedCount, nil
+}
+
 func (v *Vault) decryptPacked(packedDEK, nonce, ciphertext []byte) (string, error) {
 	if len(packedDEK) <= 12 {
 		return "", fmt.Errorf("corrupt packed DEK")

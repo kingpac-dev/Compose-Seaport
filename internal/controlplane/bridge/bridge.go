@@ -281,7 +281,7 @@ func (s *Service) GetStackFile(ctx context.Context, orgID, connID string, stackI
 
 // ProxyDockerAction proxies container lifecycle commands (start/stop/restart/remove) through Portainer Co-existence mode.
 func (s *Service) ProxyDockerAction(ctx context.Context, orgID, connID string, endpointID int, containerID, action string) error {
-	if strings.ContainsAny(containerID, "/\\\x00..") || containerID == "" {
+	if containerID == "" || strings.ContainsAny(containerID, "/\\\x00") || strings.Contains(containerID, "..") {
 		return fmt.Errorf("invalid container id")
 	}
 	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
@@ -537,7 +537,7 @@ func (s *Service) ProxyDockerContainersSummary(ctx context.Context, orgID, connI
 
 // ProxyDockerContainerLogs fetches container stdout/stderr logs from Portainer Docker Proxy.
 func (s *Service) ProxyDockerContainerLogs(ctx context.Context, orgID, connID string, epID int, containerID, tail string) (string, error) {
-	if strings.ContainsAny(containerID, "/\\\x00..") || containerID == "" {
+	if containerID == "" || strings.ContainsAny(containerID, "/\\\x00") || strings.Contains(containerID, "..") {
 		return "", fmt.Errorf("invalid container id")
 	}
 	if tail == "" {
@@ -760,7 +760,7 @@ func (s *Service) ProxyDockerRemoveNetwork(ctx context.Context, orgID, connID st
 
 // ProxyDockerInspectContainer inspects a container via Portainer Docker Proxy.
 func (s *Service) ProxyDockerInspectContainer(ctx context.Context, orgID, connID string, epID int, containerID string) (any, error) {
-	if strings.ContainsAny(containerID, "/\\\x00..") || containerID == "" {
+	if containerID == "" || strings.ContainsAny(containerID, "/\\\x00") || strings.Contains(containerID, "..") {
 		return nil, fmt.Errorf("invalid container id")
 	}
 	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
@@ -780,7 +780,7 @@ func (s *Service) ProxyDockerInspectContainer(ctx context.Context, orgID, connID
 
 // ProxyDockerContainerStats fetches one-shot container stats via Portainer Docker Proxy.
 func (s *Service) ProxyDockerContainerStats(ctx context.Context, orgID, connID string, epID int, containerID string) (map[string]any, error) {
-	if strings.ContainsAny(containerID, "/\\\x00..") || containerID == "" {
+	if containerID == "" || strings.ContainsAny(containerID, "/\\\x00") || strings.Contains(containerID, "..") {
 		return nil, fmt.Errorf("invalid container id")
 	}
 	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
@@ -815,9 +815,21 @@ func (s *Service) ProxyDockerPrune(ctx context.Context, orgID, connID string, ep
 	}
 	var rep map[string]any
 	_ = json.Unmarshal(raw, &rep)
+	deletedCount := 0
+	for _, key := range []string{"ContainersDeleted", "ImagesDeleted", "VolumesDeleted", "NetworksDeleted"} {
+		if arr, ok := rep[key].([]any); ok {
+			deletedCount += len(arr)
+		}
+	}
+	var spaceReclaimed int64
+	if sr, ok := rep["SpaceReclaimed"].(float64); ok {
+		spaceReclaimed = int64(sr)
+	}
 	return map[string]any{
-		"kind":   kind,
-		"report": rep,
+		"kind":            kind,
+		"deleted_count":   deletedCount,
+		"space_reclaimed": spaceReclaimed,
+		"report":          rep,
 	}, nil
 }
 

@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { Anchor, ArrowRightLeft, Box, FolderKanban, Globe, KeyRound, LayoutDashboard, Layers, LogOut, RefreshCw, Rocket, Server, Settings } from 'lucide-react';
-import { apiFetch, type EndpointItem, type Environment, type Organization, type Project, type SetupStatus } from './api/client';
+import { Anchor, ArrowRightLeft, Box, ChevronRight, Cpu, FolderKanban, Globe, KeyRound, LayoutDashboard, Layers, LogOut, Menu, RefreshCw, Rocket, Search, Server, Settings, X } from 'lucide-react';
+import { apiFetch, type EndpointItem, type Environment, type Organization, type Project, type SetupStatus, type StackItem } from './api/client';
+import { CommandPalette } from './components/CommandPalette';
 import { I18nProvider, useI18n } from './i18n';
+import { ArchitecturePage } from './pages/ArchitecturePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { EndpointsPage } from './pages/EndpointsPage';
 import { LoginPage } from './pages/LoginPage';
@@ -37,10 +39,11 @@ const queryClient = new QueryClient({
   },
 });
 
-type PageKey = 'dashboard' | 'stacks' | 'resources' | 'projects' | 'nodes' | 'endpoints' | 'registries' | 'portainer' | 'templates' | 'settings';
+type PageKey = 'dashboard' | 'architecture' | 'stacks' | 'resources' | 'projects' | 'nodes' | 'endpoints' | 'registries' | 'portainer' | 'templates' | 'settings';
 
 const PAGE_PATHS: Record<PageKey, string> = {
   dashboard: '/',
+  architecture: '/architecture',
   stacks: '/stacks',
   resources: '/resources',
   projects: '/projects',
@@ -124,11 +127,27 @@ function Shell() {
   const [projectId, setProjectId] = useState('');
   const [envId, setEnvId] = useState('');
   const [activeEndpointId, setActiveEndpointId] = useState('');
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   useEffect(() => {
     const onPopState = () => setPage(pageFromLocation());
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setCmdOpen(false);
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   const setupQ = useQuery({ queryKey: ['setup_status'], queryFn: () => apiFetch<SetupStatus>('/api/v1/setup/status') });
@@ -159,27 +178,59 @@ function Shell() {
     queryFn: () => apiFetch<EndpointItem[]>(`/api/v1/endpoints?org_id=${orgId}`),
     enabled: !!orgId,
   });
+  const paletteStacksQ = useQuery({
+    queryKey: ['stacks_palette', orgId],
+    queryFn: () => apiFetch<StackItem[]>(`/api/v1/stacks?org_id=${encodeURIComponent(orgId)}`),
+    enabled: !!orgId && cmdOpen,
+  });
 
   useEffect(() => {
-    if (!orgId && orgsQ.data && orgsQ.data.length > 0) setOrgId(orgsQ.data[0].id);
+    const orgs = orgsQ.data;
+    if (!orgs || orgs.length === 0) return;
+    if (!orgId || !orgs.some((o) => o.id === orgId)) {
+      setOrgId(orgs[0].id);
+    }
   }, [orgsQ.data, orgId]);
 
   useEffect(() => {
-    if (!projectId && projsQ.data && projsQ.data.length > 0) setProjectId(projsQ.data[0].id);
+    const projs = projsQ.data;
+    if (!projs) return;
+    if (projs.length === 0) {
+      if (projectId) setProjectId('');
+      return;
+    }
+    if (!projectId || !projs.some((p) => p.id === projectId)) {
+      setProjectId(projs[0].id);
+    }
   }, [projsQ.data, projectId]);
 
   useEffect(() => {
-    if (!envId && envsQ.data && envsQ.data.length > 0) setEnvId(envsQ.data[0].id);
+    const envs = envsQ.data;
+    if (!envs) return;
+    if (envs.length === 0) {
+      if (envId) setEnvId('');
+      return;
+    }
+    if (!envId || !envs.some((e) => e.id === envId)) {
+      setEnvId(envs[0].id);
+    }
   }, [envsQ.data, envId]);
 
   useEffect(() => {
-    if (!activeEndpointId && endpointsQ.data && endpointsQ.data.length > 0) {
-      setActiveEndpointId(endpointsQ.data[0].id);
+    const eps = endpointsQ.data;
+    if (!eps) return;
+    if (eps.length === 0) {
+      if (activeEndpointId) setActiveEndpointId('');
+      return;
+    }
+    if (!activeEndpointId || !eps.some((e) => e.id === activeEndpointId)) {
+      setActiveEndpointId(eps[0].id);
     }
   }, [endpointsQ.data, activeEndpointId]);
 
   function navigateTo(nextPage: PageKey) {
     setPage(nextPage);
+    setMobileNavOpen(false);
     const targetPath = PAGE_PATHS[nextPage] || '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState(null, '', targetPath);
@@ -233,18 +284,39 @@ function Shell() {
   const activeEndpoint = endpointsList.find((ep) => ep.id === activeEndpointId) || null;
   const effectivePublicURL = resolveEffectivePublicURL(setupQ.data.public_url);
 
-  const navItems: Array<{ key: PageKey; label: string; icon: React.ReactNode }> = [
-    { key: 'dashboard', label: t.nav.dashboard, icon: <LayoutDashboard className="h-4 w-4" /> },
-    { key: 'stacks', label: t.nav.stacks, icon: <Layers className="h-4 w-4" /> },
-    { key: 'resources', label: t.nav.resources, icon: <Box className="h-4 w-4" /> },
-    { key: 'projects', label: t.nav.projects, icon: <FolderKanban className="h-4 w-4" /> },
-    { key: 'endpoints', label: t.nav.endpoints, icon: <Globe className="h-4 w-4" /> },
-    { key: 'registries', label: t.nav.registries, icon: <KeyRound className="h-4 w-4" /> },
-    { key: 'nodes', label: t.nav.nodes, icon: <Server className="h-4 w-4" /> },
-    { key: 'portainer', label: t.nav.portainer, icon: <ArrowRightLeft className="h-4 w-4" /> },
-    { key: 'templates', label: t.nav.templates, icon: <Rocket className="h-4 w-4" /> },
-    { key: 'settings', label: t.nav.settings, icon: <Settings className="h-4 w-4" /> },
+  const navGroups: Array<{ label: string; items: Array<{ key: PageKey; label: string; icon: React.ReactNode }> }> = [
+    {
+      label: t.navGroups.overview,
+      items: [
+        { key: 'dashboard', label: t.nav.dashboard, icon: <LayoutDashboard className="h-4 w-4" /> },
+        { key: 'architecture', label: t.nav.architecture, icon: <Cpu className="h-4 w-4" /> },
+      ],
+    },
+    {
+      label: t.navGroups.compute,
+      items: [
+        { key: 'stacks', label: t.nav.stacks, icon: <Layers className="h-4 w-4" /> },
+        { key: 'resources', label: t.nav.resources, icon: <Box className="h-4 w-4" /> },
+        { key: 'endpoints', label: t.nav.endpoints, icon: <Globe className="h-4 w-4" /> },
+        { key: 'templates', label: t.nav.templates, icon: <Rocket className="h-4 w-4" /> },
+      ],
+    },
+    {
+      label: t.navGroups.delivery,
+      items: [
+        { key: 'projects', label: t.nav.projects, icon: <FolderKanban className="h-4 w-4" /> },
+        { key: 'nodes', label: t.nav.nodes, icon: <Server className="h-4 w-4" /> },
+        { key: 'registries', label: t.nav.registries, icon: <KeyRound className="h-4 w-4" /> },
+        { key: 'portainer', label: t.nav.portainer, icon: <ArrowRightLeft className="h-4 w-4" /> },
+      ],
+    },
+    {
+      label: t.navGroups.governance,
+      items: [{ key: 'settings', label: t.nav.settings, icon: <Settings className="h-4 w-4" /> }],
+    },
   ];
+  const navItems = navGroups.flatMap((g) => g.items);
+  const userInitial = (meQ.data.email?.[0] || 'U').toUpperCase();
 
   async function logout() {
     try {
@@ -258,131 +330,210 @@ function Shell() {
     }
   }
 
-  return (
-    <div className="flex min-h-screen bg-slate-950 text-slate-100">
-      <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800/80 bg-slate-900/50 p-4">
-        <div className="mb-6 flex items-center gap-2.5 px-2">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-400">
+  const sidebarContent = (
+    <>
+      <div className="mb-5 flex items-center justify-between px-1.5">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/15 text-cyan-400 shadow-sm shadow-cyan-500/20">
             <Anchor className="h-5 w-5" />
           </div>
           <div>
             <div className="font-bold tracking-tight text-slate-100">{t.appName}</div>
-            <div className="text-[10px] text-slate-400">v1.5 File-First</div>
+            <div className="text-[10px] font-medium text-cyan-300/80">v2.0 File-First</div>
           </div>
         </div>
-
-        {/* Active Environment Selector (Portainer-style Sidebar Switcher) */}
-        <div className="mb-4 rounded-xl border border-slate-800 bg-slate-950/80 p-2.5 text-xs">
-          <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            <span>{t.endpoints.activeEnvLabel}</span>
-            {activeEndpoint && (
-              <span
-                className={`rounded-full px-1.5 py-0.5 ${
-                  activeEndpoint.status === 'online' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
-                }`}
-              >
-                {activeEndpoint.status}
-              </span>
-            )}
-          </div>
-          <select
-            className="seaport-input py-1 text-xs"
-            value={activeEndpointId}
-            onChange={(e) => setActiveEndpointId(e.target.value)}
+        {mobileNavOpen && (
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 lg:hidden"
+            aria-label="Close navigation"
           >
-            <option value="">{t.endpoints.noneSelected}</option>
-            {endpointsList.map((ep) => (
-              <option key={ep.id} value={ep.id}>
-                {ep.name} ({ep.group_name}){ep.portainer_conn_id ? ' [Portainer]' : ''}
-              </option>
-            ))}
-          </select>
+            <X className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Active Environment Selector */}
+      <div className="mb-4 rounded-xl border border-slate-800/90 bg-slate-950/80 p-2.5 text-xs">
+        <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          <span>{t.endpoints.activeEnvLabel}</span>
+          {activeEndpoint && (
+            <span className={activeEndpoint.status === 'online' ? 'seaport-badge-ok' : 'seaport-badge-warn'}>
+              {activeEndpoint.status === 'online' && <span className="seaport-pulse-dot" />}
+              {activeEndpoint.status}
+            </span>
+          )}
         </div>
-
-        <nav className="flex-1 space-y-1">
-          {navItems.map((it) => (
-            <button
-              key={it.key}
-              type="button"
-              onClick={() => navigateTo(it.key)}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
-                page === it.key ? 'bg-cyan-500/15 text-cyan-300' : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
-              }`}
-            >
-              {it.icon}
-              <span>{it.label}</span>
-            </button>
+        <select
+          aria-label={t.endpoints.activeEnvLabel}
+          className="seaport-input py-1.5 text-xs"
+          value={activeEndpointId}
+          onChange={(e) => setActiveEndpointId(e.target.value)}
+        >
+          <option value="">{t.endpoints.noneSelected}</option>
+          {endpointsList.map((ep) => (
+            <option key={ep.id} value={ep.id}>
+              {ep.name} ({ep.group_name}){ep.portainer_conn_id ? ' [Portainer]' : ''}
+            </option>
           ))}
-        </nav>
+        </select>
+      </div>
 
-        <div className="mt-4 space-y-2 border-t border-slate-800 pt-4 text-xs">
-          <div className="truncate px-2 text-slate-400">{meQ.data.email}</div>
-          <div className="flex gap-2">
-            <button type="button" onClick={() => setLocale(locale === 'en' ? 'th' : 'en')} className="seaport-btn-secondary flex-1 py-1.5 text-xs">
-              {locale === 'en' ? 'ไทย (TH)' : 'EN'}
-            </button>
-            <button
-              type="button"
-              onClick={logout}
-              title={t.nav.logout}
-              aria-label={t.nav.logout}
-              className="seaport-btn-secondary px-2.5 py-1.5 text-rose-300"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-            </button>
+      <nav className="flex-1 space-y-4 overflow-y-auto pr-0.5">
+        {navGroups.map((group) => (
+          <div key={group.label} className="space-y-1">
+            <div className="px-2.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              {group.label}
+            </div>
+            {group.items.map((it) => {
+              const active = page === it.key;
+              return (
+                <button
+                  key={it.key}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => navigateTo(it.key)}
+                  className={`relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 ${
+                    active
+                      ? 'bg-gradient-to-r from-cyan-500/20 to-sky-500/5 text-cyan-200 ring-1 ring-cyan-500/30'
+                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                  }`}
+                >
+                  {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-cyan-400" />}
+                  {it.icon}
+                  <span className="truncate">{it.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </nav>
+
+      <div className="mt-4 space-y-2.5 border-t border-slate-800/80 pt-3.5 text-xs">
+        <div className="flex items-center gap-2.5 px-1.5">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-cyan-500/30 bg-cyan-500/15 font-mono text-xs font-bold text-cyan-300">
+            {userInitial}
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-xs font-medium text-slate-200">{meQ.data.name || 'Operator'}</div>
+            <div className="truncate text-[10px] text-slate-400">{meQ.data.email}</div>
           </div>
         </div>
+        <div className="flex gap-2">
+          <button type="button" onClick={() => setLocale(locale === 'en' ? 'th' : 'en')} className="seaport-btn-secondary flex-1 py-1.5 text-xs">
+            {locale === 'en' ? 'ไทย (TH)' : 'EN'}
+          </button>
+          <button
+            type="button"
+            onClick={logout}
+            title={t.nav.logout}
+            aria-label={t.nav.logout}
+            className="seaport-btn-secondary px-2.5 py-1.5 text-rose-300 hover:border-rose-500/40"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <div className="seaport-canvas flex min-h-screen text-slate-100">
+      <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-slate-800/80 bg-slate-900/60 p-4 backdrop-blur-md lg:flex">
+        {sidebarContent}
       </aside>
 
-      <div className="flex flex-1 flex-col overflow-x-hidden">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-900/30 px-6 py-3 text-xs">
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-40 flex lg:hidden" role="dialog" aria-modal="true" aria-label="Navigation Menu">
+          <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-xs" onClick={() => setMobileNavOpen(false)} />
+          <aside className="relative z-50 flex h-full w-72 max-w-[85vw] flex-col border-r border-slate-800 bg-slate-900 p-4 shadow-2xl">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-950/80 px-4 py-2.5 text-xs backdrop-blur-md sm:px-6">
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              className="seaport-input w-auto py-1"
-              value={orgId}
-              onChange={(e) => {
-                setOrgId(e.target.value);
-                setProjectId('');
-                setEnvId('');
-                setActiveEndpointId('');
-              }}
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="seaport-btn-secondary px-2 py-1.5 lg:hidden"
+              aria-label="Open navigation"
+              aria-expanded={mobileNavOpen}
             >
-              {(orgsQ.data || []).map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.name}
-                </option>
-              ))}
-            </select>
-            <span className="text-slate-600">/</span>
-            <select
-              className="seaport-input w-auto py-1"
-              value={projectId}
-              onChange={(e) => {
-                setProjectId(e.target.value);
-                setEnvId('');
-              }}
-            >
-              {(projsQ.data || []).map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            <span className="text-slate-600">/</span>
-            <select className="seaport-input w-auto py-1" value={envId} onChange={(e) => setEnvId(e.target.value)}>
-              {(envsQ.data || []).map((en) => (
-                <option key={en.id} value={en.id}>
-                  {en.name}
-                </option>
-              ))}
-            </select>
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/90 bg-slate-900/70 p-1">
+              <select
+                aria-label="Organization"
+                className="rounded-lg bg-transparent px-2 py-1 text-xs font-medium text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+                value={orgId}
+                onChange={(e) => {
+                  setOrgId(e.target.value);
+                  setProjectId('');
+                  setEnvId('');
+                  setActiveEndpointId('');
+                }}
+              >
+                {(orgsQ.data || []).map((o) => (
+                  <option key={o.id} value={o.id} className="bg-slate-900">
+                    {o.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+              <select
+                aria-label="Project"
+                className="rounded-lg bg-transparent px-2 py-1 text-xs font-medium text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+                value={projectId}
+                onChange={(e) => {
+                  setProjectId(e.target.value);
+                  setEnvId('');
+                }}
+              >
+                {(projsQ.data || []).map((p) => (
+                  <option key={p.id} value={p.id} className="bg-slate-900">
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+              <select
+                aria-label="Environment"
+                className="rounded-lg bg-cyan-500/10 px-2 py-1 text-xs font-semibold text-cyan-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+                value={envId}
+                onChange={(e) => setEnvId(e.target.value)}
+              >
+                {(envsQ.data || []).map((en) => (
+                  <option key={en.id} value={en.id} className="bg-slate-900">
+                    {en.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
-          <div className="font-mono text-[11px] text-slate-400">
-            DB: {setupQ.data.db_driver} | Root: {setupQ.data.default_stacks_dir}
+
+          <div className="flex items-center gap-2.5 font-mono text-[11px] text-slate-400">
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-slate-300 transition hover:border-cyan-500/40 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+              title="Open Command Palette (Ctrl+K)"
+            >
+              <Search className="h-3.5 w-3.5 text-cyan-400" />
+              <span className="font-sans">{locale === 'th' ? 'ค้นหาด่วน' : 'Quick Jump'}</span>
+              <kbd className="seaport-kbd">Ctrl+K</kbd>
+            </button>
+            <span className="hidden rounded-xl border border-slate-800/80 bg-slate-900/60 px-2.5 py-1 text-[10px] text-slate-400 xl:inline-flex">
+              DB: {setupQ.data.db_driver} | Root: {setupQ.data.default_stacks_dir}
+            </span>
           </div>
         </header>
 
-        <main className="flex-1 p-6">
+        <main className="flex-1 p-4 sm:p-6">
+          <div className="mx-auto w-full max-w-[1600px]">
           {page === 'dashboard' && (
             <DashboardPage
               orgId={orgId}
@@ -393,8 +544,10 @@ function Shell() {
                 setSelectedStackId(id);
                 navigateTo('stacks');
               }}
+              onNavigate={(p) => navigateTo(p as PageKey)}
             />
           )}
+          {page === 'architecture' && <ArchitecturePage orgId={orgId} onNavigate={(p) => navigateTo(p as PageKey)} />}
           {page === 'stacks' && (
             <StacksPage
               orgId={orgId}
@@ -450,8 +603,25 @@ function Shell() {
             />
           )}
           {page === 'settings' && <SettingsPage orgId={orgId} />}
+          </div>
         </main>
       </div>
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        pages={navItems.map((n) => ({ key: n.key, label: n.label }))}
+        endpoints={endpointsList}
+        stacks={paletteStacksQ.data || []}
+        onNavigatePage={(k) => navigateTo(k as PageKey)}
+        onSelectEndpoint={(id) => {
+          setActiveEndpointId(id);
+          navigateTo('resources');
+        }}
+        onSelectStack={(sid) => {
+          setSelectedStackId(sid);
+          navigateTo('stacks');
+        }}
+      />
     </div>
   );
 }

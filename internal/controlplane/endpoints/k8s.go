@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/kingpac-dev/compose-seaport/pkg/security"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
+	"gopkg.in/yaml.v3"
 )
 
 func validateK8sSegment(val, field string) error {
@@ -321,4 +323,190 @@ func (s *Service) DeleteK8sPod(ctx context.Context, ep *types.Endpoint, namespac
 	k8sPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", url.PathEscape(namespace), url.PathEscape(podName))
 	_, err := s.k8sRequest(ctx, ep, http.MethodDelete, k8sPath)
 	return err
+}
+
+// ListK8sServices lists Kubernetes services across all namespaces or a single namespace.
+func (s *Service) ListK8sServices(ctx context.Context, ep *types.Endpoint, namespace string) ([]types.K8sServiceSummary, error) {
+	k8sPath := "/api/v1/services"
+	if namespace = strings.TrimSpace(namespace); namespace != "" {
+		if err := validateK8sSegment(namespace, "namespace"); err != nil {
+			return []types.K8sServiceSummary{}, err
+		}
+		k8sPath = "/api/v1/namespaces/" + url.PathEscape(namespace) + "/services"
+	}
+	raw, err := s.k8sRequest(ctx, ep, http.MethodGet, k8sPath)
+	if err != nil {
+		return []types.K8sServiceSummary{}, err
+	}
+	var res struct {
+		Items []struct {
+			Metadata struct {
+				Name              string `json:"name"`
+				Namespace         string `json:"namespace"`
+				CreationTimestamp string `json:"creationTimestamp"`
+			} `json:"metadata"`
+			Spec struct {
+				Type      string `json:"type"`
+				ClusterIP string `json:"clusterIP"`
+				Ports     []struct {
+					Port       int    `json:"port"`
+					TargetPort any    `json:"targetPort"`
+					NodePort   int    `json:"nodePort"`
+					Protocol   string `json:"protocol"`
+				} `json:"ports"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return []types.K8sServiceSummary{}, err
+	}
+	out := make([]types.K8sServiceSummary, 0, len(res.Items))
+	for _, it := range res.Items {
+		ports := make([]string, 0, len(it.Spec.Ports))
+		for _, p := range it.Spec.Ports {
+			proto := p.Protocol
+			if proto == "" {
+				proto = "TCP"
+			}
+			entry := fmt.Sprintf("%d", p.Port)
+			if p.TargetPort != nil && fmt.Sprintf("%v", p.TargetPort) != "" && fmt.Sprintf("%v", p.TargetPort) != entry {
+				entry += fmt.Sprintf("->%v", p.TargetPort)
+			}
+			if p.NodePort > 0 {
+				entry += fmt.Sprintf(":%d", p.NodePort)
+			}
+			entry += "/" + proto
+			ports = append(ports, entry)
+		}
+		out = append(out, types.K8sServiceSummary{
+			Name:      it.Metadata.Name,
+			Namespace: it.Metadata.Namespace,
+			Type:      it.Spec.Type,
+			ClusterIP: it.Spec.ClusterIP,
+			Ports:     ports,
+			CreatedAt: it.Metadata.CreationTimestamp,
+		})
+	}
+	return out, nil
+}
+
+type k8sResourceTarget struct {
+	clusterScoped bool
+	prefix        string // e.g. "/api/v1" or "/apis/apps/v1"
+	plural        string // e.g. "deployments"
+}
+
+var allowedK8sApplyKinds = map[string]k8sResourceTarget{
+	"Namespace":   {clusterScoped: true, prefix: "/api/v1", plural: "namespaces"},
+	"ConfigMap":   {prefix: "/api/v1", plural: "configmaps"},
+	"Service":     {prefix: "/api/v1", plural: "services"},
+	"Pod":         {prefix: "/api/v1", plural: "pods"},
+	"Deployment":  {prefix: "/apis/apps/v1", plural: "deployments"},
+	"StatefulSet": {prefix: "/apis/apps/v1", plural: "statefulsets"},
+	"Ingress":     {prefix: "/apis/networking.k8s.io/v1", plural: "ingresses"},
+	"CronJob":     {prefix: "/apis/batch/v1", plural: "cronjobs"},
+}
+
+// ApplyK8sManifest parses multi-document Kubernetes YAML manifests and creates or updates each vetted resource.
+func (s *Service) ApplyK8sManifest(ctx context.Context, ep *types.Endpoint, defaultNamespace, manifestYAML string) ([]types.K8sApplyResult, error) {
+	if strings.TrimSpace(manifestYAML) == "" {
+		return nil, fmt.Errorf("manifest_yaml is required")
+	}
+	defaultNS := strings.TrimSpace(defaultNamespace)
+	if defaultNS == "" {
+		defaultNS = "default"
+	}
+
+	dec := yaml.NewDecoder(strings.NewReader(manifestYAML))
+	results := make([]types.K8sApplyResult, 0)
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse kubernetes YAML: %w", err)
+		}
+		if len(doc) == 0 {
+			continue
+		}
+		kind, _ := doc["kind"].(string)
+		target, ok := allowedK8sApplyKinds[kind]
+		if !ok {
+			return nil, fmt.Errorf("unsupported kubernetes kind %q (allowed: Namespace, ConfigMap, Service, Pod, Deployment, StatefulSet, Ingress, CronJob)", kind)
+		}
+		meta, _ := doc["metadata"].(map[string]any)
+		if meta == nil {
+			return nil, fmt.Errorf("kubernetes %s is missing metadata", kind)
+		}
+		name, _ := meta["name"].(string)
+		if err := validateK8sSegment(name, "name"); err != nil {
+			return nil, err
+		}
+		var ns, collectionPath string
+		if target.clusterScoped {
+			collectionPath = fmt.Sprintf("%s/%s", target.prefix, target.plural)
+		} else {
+			ns, _ = meta["namespace"].(string)
+			ns = strings.TrimSpace(ns)
+			if ns == "" {
+				ns = defaultNS
+				meta["namespace"] = ns
+			}
+			if err := validateK8sSegment(ns, "namespace"); err != nil {
+				return nil, err
+			}
+			collectionPath = fmt.Sprintf("%s/namespaces/%s/%s", target.prefix, url.PathEscape(ns), target.plural)
+		}
+		payload, merr := json.Marshal(doc)
+		if merr != nil {
+			return nil, fmt.Errorf("marshal %s %q to JSON: %w", kind, name, merr)
+		}
+		action := "created"
+		if _, cerr := s.k8sRequestWithBody(ctx, ep, http.MethodPost, collectionPath, "application/json", payload); cerr != nil {
+			errMsg := cerr.Error()
+			if strings.Contains(errMsg, "409") || strings.Contains(strings.ToLower(errMsg), "already exists") {
+				itemPath := collectionPath + "/" + url.PathEscape(name)
+				_, perr := s.k8sRequestWithBody(ctx, ep, http.MethodPatch, itemPath+"?fieldManager=compose-seaport", "application/merge-patch+json", payload)
+				if perr != nil {
+					perrMsg := perr.Error()
+					if strings.Contains(perrMsg, "404") || strings.Contains(perrMsg, "405") || strings.Contains(perrMsg, "415") {
+						putPayload := payload
+						if curRaw, gerr := s.k8sRequest(ctx, ep, http.MethodGet, itemPath); gerr == nil {
+							var curObj map[string]any
+							if json.Unmarshal(curRaw, &curObj) == nil {
+								if curMeta, ok := curObj["metadata"].(map[string]any); ok {
+									if rv, ok := curMeta["resourceVersion"].(string); ok && rv != "" {
+										meta["resourceVersion"] = rv
+										if updatedBytes, umErr := json.Marshal(doc); umErr == nil {
+											putPayload = updatedBytes
+										}
+									}
+								}
+							}
+						}
+						if _, uerr := s.k8sRequestWithBody(ctx, ep, http.MethodPut, itemPath, "application/json", putPayload); uerr != nil {
+							return nil, fmt.Errorf("update %s %q: %w", kind, name, uerr)
+						}
+					} else {
+						return nil, fmt.Errorf("update %s %q: %w", kind, name, perr)
+					}
+				}
+				action = "updated"
+			} else {
+				return nil, fmt.Errorf("create %s %q: %w", kind, name, cerr)
+			}
+		}
+		results = append(results, types.K8sApplyResult{
+			Kind:      kind,
+			Namespace: ns,
+			Name:      name,
+			Action:    action,
+		})
+	}
+	if len(results) == 0 {
+		return nil, fmt.Errorf("no kubernetes resources found in manifest_yaml")
+	}
+	return results, nil
 }

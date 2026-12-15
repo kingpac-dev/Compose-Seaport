@@ -57,8 +57,9 @@ func DemuxLogs(ctx context.Context, src io.Reader, hasTTY bool, redactor *securi
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	readPipe := func(streamName string, r io.Reader) {
+	readPipe := func(streamName string, r io.ReadCloser) {
 		defer wg.Done()
+		defer r.Close()
 		sc := bufio.NewScanner(r)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
@@ -187,6 +188,7 @@ func (b *LogBroker) ServeSSE(w http.ResponseWriter, r *http.Request) {
 // BridgeWebSocketPTY bridges a browser @xterm/xterm WebSocket with an interactive container PTY.
 // Binary protocol: 0x00 + raw stdin/stdout, 0x01 + JSON {"cols": N, "rows": M}.
 func BridgeWebSocketPTY(ctx context.Context, w http.ResponseWriter, r *http.Request, pty io.ReadWriteCloser, onResize func(cols, rows uint) error, originPatterns ...string) error {
+	defer pty.Close()
 	var opts *websocket.AcceptOptions
 	if len(originPatterns) > 0 {
 		opts = &websocket.AcceptOptions{OriginPatterns: originPatterns}
@@ -196,7 +198,6 @@ func BridgeWebSocketPTY(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return err
 	}
 	defer conn.CloseNow()
-	defer pty.Close()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

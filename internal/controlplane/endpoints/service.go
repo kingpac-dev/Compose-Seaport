@@ -178,22 +178,34 @@ func (s *Service) EnsureDefaults(ctx context.Context, orgID string) error {
 
 	var epCount int
 	if err := s.store.QueryRow(ctx, `SELECT COUNT(*) FROM endpoints WHERE org_id = ?`, orgID).Scan(&epCount); err == nil && epCount == 0 {
-		prodGroupID := s.findGroupIDByName(ctx, orgID, "Production")
-		now := db.NowMillis()
-		status := "offline"
-		var snap types.EndpointSnapshot
-		if s.localAgent != nil && s.localAgent.Engine != nil {
-			if ver, err := s.localAgent.Engine.Ping(ctx); err == nil {
-				status = "online"
-				snap.Version = ver
+		shouldSeedLocal := false
+		var localOrgID string
+		if nerr := s.store.QueryRow(ctx, `SELECT org_id FROM nodes WHERE id = 'local-node' LIMIT 1`).Scan(&localOrgID); nerr == nil {
+			shouldSeedLocal = (localOrgID == orgID || localOrgID == "")
+		} else {
+			var firstOrgID string
+			if ferr := s.store.QueryRow(ctx, `SELECT id FROM organizations ORDER BY created_at ASC LIMIT 1`).Scan(&firstOrgID); ferr == nil {
+				shouldSeedLocal = (firstOrgID != "" && firstOrgID == orgID)
 			}
 		}
-		snapJSON, _ := json.Marshal(snap)
-		_, _ = s.store.Exec(ctx,
-			`INSERT INTO endpoints (id, org_id, name, env_type, connect_mode, url, public_url, group_id, group_name, tags_json, status, tls_enabled, tls_skip_verify, tls_secret_id, node_id, portainer_conn_id, portainer_endpoint_id, snapshot_json, last_check_at, created_at, updated_at)
-			 VALUES (?, ?, 'local', 'docker_standalone', 'socket', 'unix:///var/run/docker.sock', '', ?, 'Production', '[]', ?, 0, 0, '', 'local-node', '', 0, ?, ?, ?, ?)`,
-			db.NewID(), orgID, prodGroupID, status, string(snapJSON), now, now, now,
-		)
+		if shouldSeedLocal {
+			prodGroupID := s.findGroupIDByName(ctx, orgID, "Production")
+			now := db.NowMillis()
+			status := "offline"
+			var snap types.EndpointSnapshot
+			if s.localAgent != nil && s.localAgent.Engine != nil {
+				if ver, err := s.localAgent.Engine.Ping(ctx); err == nil {
+					status = "online"
+					snap.Version = ver
+				}
+			}
+			snapJSON, _ := json.Marshal(snap)
+			_, _ = s.store.Exec(ctx,
+				`INSERT INTO endpoints (id, org_id, name, env_type, connect_mode, url, public_url, group_id, group_name, tags_json, status, tls_enabled, tls_skip_verify, tls_secret_id, node_id, portainer_conn_id, portainer_endpoint_id, snapshot_json, last_check_at, created_at, updated_at)
+				 VALUES (?, ?, 'local', 'docker_standalone', 'socket', 'unix:///var/run/docker.sock', '', ?, 'Production', '[]', ?, 0, 0, '', 'local-node', '', 0, ?, ?, ?, ?)`,
+				db.NewID(), orgID, prodGroupID, status, string(snapJSON), now, now, now,
+			)
+		}
 	}
 	return nil
 }
@@ -284,14 +296,22 @@ func (s *Service) UpdateGroup(ctx context.Context, orgID, id, name, description 
 	if name == "" {
 		return fmt.Errorf("name is required")
 	}
-	if tags == nil {
-		tags = []string{}
-	}
-	tj, _ := json.Marshal(tags)
-	res, err := s.store.Exec(ctx,
-		`UPDATE endpoint_groups SET name = ?, description = ?, tags_json = ? WHERE id = ? AND org_id = ?`,
-		name, strings.TrimSpace(description), string(tj), id, orgID,
+	var (
+		res sql.Result
+		err error
 	)
+	if tags == nil {
+		res, err = s.store.Exec(ctx,
+			`UPDATE endpoint_groups SET name = ?, description = ? WHERE id = ? AND org_id = ?`,
+			name, strings.TrimSpace(description), id, orgID,
+		)
+	} else {
+		tj, _ := json.Marshal(tags)
+		res, err = s.store.Exec(ctx,
+			`UPDATE endpoint_groups SET name = ?, description = ?, tags_json = ? WHERE id = ? AND org_id = ?`,
+			name, strings.TrimSpace(description), string(tj), id, orgID,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -1427,6 +1447,25 @@ func (s *Service) PingAndRefresh(ctx context.Context, endpointID string) (*types
 			}
 		}
 
+	case ep.EnvType == "kubernetes" || ep.ConnectMode == "kubernetes_api":
+		if nss, kerr := s.ListK8sNamespaces(ctx, ep); kerr != nil {
+			status = "offline"
+		} else {
+			snap.StackCount = len(nss)
+			if pods, perr := s.ListK8sPods(ctx, ep, ""); perr == nil {
+				running, stopped := 0, 0
+				for _, p := range pods {
+					if strings.EqualFold(p.Phase, "Running") {
+						running++
+					} else {
+						stopped++
+					}
+				}
+				snap.RunningContainers = running
+				snap.StoppedContainers = stopped
+			}
+		}
+
 	case ep.ConnectMode == "socket" && (ep.NodeID == "" || ep.NodeID == "local-node"):
 		var eng engine.EngineAPI
 		var temp *engine.MobyEngine
@@ -1532,8 +1571,11 @@ func (s *Service) ListContainers(ctx context.Context, ep *types.Endpoint) ([]typ
 		defer eng.Close()
 		return eng.ListContainers(ctx, true)
 	case ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil:
-		var out []types.ContainerSummary
+		out := []types.ContainerSummary{}
 		err := s.hub.CallRPC(ctx, ep.NodeID, "docker.containers", struct{}{}, &out)
+		if out == nil {
+			out = []types.ContainerSummary{}
+		}
 		return out, err
 	default:
 		eng, err := s.directMobyForEndpoint(ctx, ep)
@@ -1759,8 +1801,11 @@ func (s *Service) ListImages(ctx context.Context, ep *types.Endpoint) ([]types.I
 		return s.bridge.ProxyDockerImagesSummary(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID)
 	}
 	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
-		var out []types.ImageSummary
+		out := []types.ImageSummary{}
 		err := s.hub.CallRPC(ctx, ep.NodeID, "docker.images", struct{}{}, &out)
+		if out == nil {
+			out = []types.ImageSummary{}
+		}
 		return out, err
 	}
 	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
@@ -1971,8 +2016,11 @@ func (s *Service) ListVolumes(ctx context.Context, ep *types.Endpoint) ([]types.
 		return s.bridge.ProxyDockerVolumesSummary(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID)
 	}
 	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
-		var out []types.VolumeSummary
+		out := []types.VolumeSummary{}
 		err := s.hub.CallRPC(ctx, ep.NodeID, "docker.volumes", struct{}{}, &out)
+		if out == nil {
+			out = []types.VolumeSummary{}
+		}
 		return out, err
 	}
 	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
@@ -2026,8 +2074,11 @@ func (s *Service) ListNetworks(ctx context.Context, ep *types.Endpoint) ([]types
 		return s.bridge.ProxyDockerNetworksSummary(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID)
 	}
 	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
-		var out []types.NetworkSummary
+		out := []types.NetworkSummary{}
 		err := s.hub.CallRPC(ctx, ep.NodeID, "docker.networks", struct{}{}, &out)
+		if out == nil {
+			out = []types.NetworkSummary{}
+		}
 		return out, err
 	}
 	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)

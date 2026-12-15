@@ -4,6 +4,7 @@ services:
     container_name: seaport-buildkitd
     restart: unless-stopped
     privileged: true
+    command: ["--addr", "tcp://0.0.0.0:1234"]
     volumes:
       - buildkit_cache:/var/lib/buildkit
     networks:

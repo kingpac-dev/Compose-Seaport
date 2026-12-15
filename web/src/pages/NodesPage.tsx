@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, Check, Copy, HardDrive, Plus, Server, Trash2 } from 'lucide-react';
 import { apiFetch, type BackupRunItem, type FinOpsNodeReport, type FinOpsSummary, type NodeItem, type StackItem, type TelemetryHistoryPoint } from '../api/client';
@@ -48,6 +48,16 @@ export function NodesPage({ orgId }: Props) {
   const [errorMsg, setErrorMsg] = useState('');
 
   const orgQS = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+
+  useEffect(() => {
+    setJoinOutput(null);
+    setTelemetry(null);
+    setBStackId('');
+    setSelectedHistoryNodeId('');
+    setRestorePlan(null);
+    setStatusMsg('');
+    setErrorMsg('');
+  }, [orgId]);
 
   const nodesQ = useQuery({ queryKey: ['nodes', orgId], queryFn: () => apiFetch<NodeItem[]>(`/api/v1/nodes${orgQS}`) });
   const stacksQ = useQuery({ queryKey: ['stacks', orgId], queryFn: () => apiFetch<StackItem[]>(`/api/v1/stacks${orgQS}`) });
@@ -134,6 +144,35 @@ export function NodesPage({ orgId }: Props) {
       setCopiedRestoreCmd(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate backup restore plan');
+    }
+  }
+
+  async function toggleMaintenance(n: NodeItem) {
+    const enter = n.status !== 'maintenance';
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ node_id: string; status: string }>(
+        `/api/v1/nodes/${encodeURIComponent(n.id)}/maintenance`,
+        { method: 'PUT', body: JSON.stringify({ maintenance: enter }) }
+      );
+      setStatusMsg(`Node "${n.name}" status updated to ${res.status}.`);
+      void nodesQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update node maintenance state');
+    }
+  }
+
+  async function deleteNode(n: NodeItem) {
+    if (!window.confirm(`Decommission and delete node "${n.name}"?`)) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/nodes/${encodeURIComponent(n.id)}`, { method: 'DELETE' });
+      setStatusMsg(`Node "${n.name}" deleted.`);
+      void nodesQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete node');
     }
   }
 
@@ -229,17 +268,37 @@ export function NodesPage({ orgId }: Props) {
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {(nodesQ.data || []).map((n) => (
-          <div key={n.id} className="seaport-card flex items-center justify-between p-4">
+          <div key={n.id} className="seaport-card flex flex-wrap items-center justify-between gap-2 p-4">
             <div className="flex items-center gap-3">
               <Server className="h-5 w-5 text-cyan-400" />
               <div>
                 <div className="font-semibold text-slate-100">{n.name} <span className="ml-1 rounded bg-slate-800 px-2 py-0.5 text-[10px]">{n.role}</span></div>
-                <div className="text-xs text-slate-400">status: <span className="text-emerald-400">{n.status}</span></div>
+                <div className="text-xs text-slate-400">
+                  status:{' '}
+                  <span className={n.status === 'online' ? 'text-emerald-400' : n.status === 'maintenance' ? 'text-amber-300' : 'text-rose-300'}>
+                    {n.status}
+                  </span>
+                </div>
               </div>
             </div>
-            <button type="button" onClick={() => loadTelemetry(n.id)} className="seaport-btn-secondary text-xs">
-              <Activity className="h-3.5 w-3.5" /> {t.nodes.telemetry}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => void toggleMaintenance(n)} className="seaport-btn-secondary px-2.5 py-1 text-xs text-amber-300">
+                {n.status === 'maintenance' ? 'Resume' : 'Cordon'}
+              </button>
+              <button type="button" onClick={() => loadTelemetry(n.id)} className="seaport-btn-secondary text-xs">
+                <Activity className="h-3.5 w-3.5" /> {t.nodes.telemetry}
+              </button>
+              {n.id !== 'local-node' && (
+                <button
+                  type="button"
+                  onClick={() => void deleteNode(n)}
+                  className="seaport-btn-secondary px-2 py-1 text-rose-300"
+                  title="Delete node"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         ))}
       </div>
@@ -248,18 +307,18 @@ export function NodesPage({ orgId }: Props) {
         <div className="seaport-card grid grid-cols-1 gap-4 p-4 text-xs sm:grid-cols-3">
           <div>
             <div className="text-slate-400">Actual Working Memory</div>
-            <div className="text-lg font-bold">{(telemetry.memory_actual / (1024 * 1024)).toFixed(1)} MB</div>
+            <div className="text-lg font-bold">{(Number(telemetry.memory_actual ?? 0) / (1024 * 1024)).toFixed(1)} MB</div>
           </div>
           <div>
             <div className="text-slate-400">Shmem Ratio (&gt;25% Alert)</div>
             <div className={`text-lg font-bold ${telemetry.high_shmem_alert ? 'text-rose-400' : 'text-emerald-400'}`}>
-              {telemetry.shmem_ratio_pct.toFixed(1)}% {telemetry.high_shmem_alert ? '⚠ High Shmem Usage' : ''}
+              {Number(telemetry.shmem_ratio_pct ?? 0).toFixed(1)}% {telemetry.high_shmem_alert ? '⚠ High Shmem Usage' : ''}
             </div>
           </div>
           <div>
             <div className="text-slate-400">CFS CPU Throttling (&gt;5% Alert)</div>
             <div className={`text-lg font-bold ${telemetry.cfs_throttle_alert ? 'text-amber-400' : 'text-emerald-400'}`}>
-              {telemetry.cfs_throttle_pct.toFixed(1)}%
+              {Number(telemetry.cfs_throttle_pct ?? 0).toFixed(1)}%
             </div>
           </div>
         </div>
@@ -272,7 +331,7 @@ export function NodesPage({ orgId }: Props) {
           </div>
           {finopsQ.data && (
             <span className="rounded bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-300">
-              Est. Monthly Savings: ${finopsQ.data.total_estimated_monthly_savings_usd.toFixed(2)}/mo
+              Est. Monthly Savings: ${Number(finopsQ.data.total_estimated_monthly_savings_usd ?? 0).toFixed(2)}/mo
             </span>
           )}
         </div>
@@ -328,16 +387,16 @@ export function NodesPage({ orgId }: Props) {
                       ? 'bg-cyan-500/20 text-cyan-300'
                       : 'bg-slate-800 text-slate-400'
                   }`}>
-                    {rep.status.replace('_', ' ')}
+                    {String(rep.status || '').replace('_', ' ')}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
-                  <span>P50 {(rep.mem_p50_bytes / (1024 * 1024)).toFixed(0)} MiB</span>
-                  <span>P95 {(rep.mem_p95_bytes / (1024 * 1024)).toFixed(0)} MiB</span>
-                  <span>Max {(rep.mem_max_bytes / (1024 * 1024)).toFixed(0)} MiB</span>
-                  <span>Peak CFS {rep.peak_cfs_throttle_pct.toFixed(1)}%</span>
-                  {rep.estimated_monthly_savings_usd > 0 && (
-                    <span className="text-emerald-300">-${rep.estimated_monthly_savings_usd.toFixed(2)}/mo</span>
+                  <span>P50 {(Number(rep.mem_p50_bytes ?? 0) / (1024 * 1024)).toFixed(0)} MiB</span>
+                  <span>P95 {(Number(rep.mem_p95_bytes ?? 0) / (1024 * 1024)).toFixed(0)} MiB</span>
+                  <span>Max {(Number(rep.mem_max_bytes ?? 0) / (1024 * 1024)).toFixed(0)} MiB</span>
+                  <span>Peak CFS {Number(rep.peak_cfs_throttle_pct ?? 0).toFixed(1)}%</span>
+                  {Number(rep.estimated_monthly_savings_usd ?? 0) > 0 && (
+                    <span className="text-emerald-300">-${Number(rep.estimated_monthly_savings_usd ?? 0).toFixed(2)}/mo</span>
                   )}
                 </div>
               </div>
@@ -443,7 +502,7 @@ export function NodesPage({ orgId }: Props) {
                     <tr key={run.id} className="border-b border-slate-900">
                       <td className="py-1.5">
                         <span className={`rounded px-1.5 py-0.5 text-[10px] ${
-                          run.status === 'success' || run.status === 'succeeded'
+                          run.status === 'completed' || run.status === 'success' || run.status === 'succeeded'
                             ? 'bg-emerald-500/15 text-emerald-300'
                             : run.status === 'failed'
                             ? 'bg-rose-500/15 text-rose-300'
@@ -454,7 +513,7 @@ export function NodesPage({ orgId }: Props) {
                       </td>
                       <td className="font-mono text-slate-300">{run.kind}</td>
                       <td className="font-mono text-slate-400">{run.snapshot_id || '-'}</td>
-                      <td className="text-slate-400">{(run.size_bytes / 1024).toFixed(1)} KB</td>
+                      <td className="text-slate-400">{(Number(run.size_bytes ?? 0) / 1024).toFixed(1)} KB</td>
                       <td className="text-slate-400">{run.duration_ms} ms</td>
                       <td className="max-w-xs truncate text-slate-400">{run.message || '-'}</td>
                       <td className="text-slate-500">{run.created_at ? new Date(run.created_at).toLocaleString() : '-'}</td>

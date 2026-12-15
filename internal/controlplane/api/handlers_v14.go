@@ -38,7 +38,7 @@ func (s *Server) handleCreateAPIToken(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	orgID := s.resolveDefaultOrgID(r)
+	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "token.create", ResourceType: "api_token", ResourceID: meta.ID,
@@ -60,7 +60,7 @@ func (s *Server) handleRevokeAPIToken(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	orgID := s.resolveDefaultOrgID(r)
+	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "token.revoke", ResourceType: "api_token", ResourceID: tokID,
@@ -81,7 +81,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	orgID := s.resolveDefaultOrgID(r)
+	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "user.password.change", ResourceType: "user", ResourceID: claims.UserID,
@@ -103,7 +103,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, claims
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	orgID := s.resolveDefaultOrgID(r)
+	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "user.delete", ResourceType: "user", ResourceID: targetID,

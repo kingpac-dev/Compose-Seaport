@@ -166,6 +166,15 @@ export interface K8sDeploymentItem {
   created_at?: string;
 }
 
+export interface K8sServiceItem {
+  name: string;
+  namespace: string;
+  type: string;
+  cluster_ip: string;
+  ports: string[];
+  created_at?: string;
+}
+
 export interface DiscoveredStack {
   name: string;
   source: string;

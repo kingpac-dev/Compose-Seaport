@@ -249,5 +249,14 @@ func (s *Service) AuthenticateRequest(r *http.Request) (*Claims, error) {
 	if strings.HasPrefix(token, patPrefix) {
 		return s.AuthenticatePAT(r.Context(), token)
 	}
-	return ParseToken(s.cfg.JWTSecret, token)
+	claims, err := ParseToken(s.cfg.JWTSecret, token)
+	if err != nil {
+		return nil, err
+	}
+	u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("user account not found")
+	}
+	claims.IsSuperAdmin = u.IsSuperAdmin
+	return claims, nil
 }

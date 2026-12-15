@@ -3,6 +3,7 @@ export const en = {
   tagline: 'File-First Docker Compose & PaaS Control Plane',
   nav: {
     dashboard: 'Dashboard',
+    architecture: 'System Architecture',
     stacks: 'Stacks & IDE',
     resources: 'Docker Resources',
     projects: 'Projects & PaaS',
@@ -13,6 +14,12 @@ export const en = {
     templates: 'Templates',
     settings: 'Governance & Settings',
     logout: 'Sign Out',
+  },
+  navGroups: {
+    overview: 'Overview',
+    compute: 'Compute & Workloads',
+    delivery: 'Delivery & Fleet',
+    governance: 'Governance',
   },
   setup: {
     title: 'Welcome to Compose Seaport',

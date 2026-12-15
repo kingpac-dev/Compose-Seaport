@@ -473,6 +473,8 @@ docker exec -i <postgres-container> pg_restore -U seaport -d app --clean --if-ex
 
 ## 8. ฟีเจอร์ Enterprise & AI Operations เพิ่มเติมใน Compose Seaport v1.2
 
+![GitOps Webhooks, Zone 3 Build Agent & K3s Multi-Doc Apply](assets/14-kubernetes-and-gitops-cicd-pipeline.jpg)
+
 1. **Native Kubernetes / K3s Workload Management (`/endpoints` -> `/resources`):**
    - รองรับทั้ง **Direct Kubernetes API (`kubernetes_api`)** ที่เก็บ TLS certs ใน Envelope Vault และ **Portainer Kubernetes Proxy**
    - ในหน้า **Docker / K8s Resources** เมื่อเลือก Endpoint ประเภท Kubernetes/K3s สามารถสลับแท็บ **Pods**, **Deployments**, **Namespaces**, กรองตาม Namespace, ดู **Pod Logs** แบบ Redacted และสั่ง **Restart / Delete Pod** ได้ทันที
@@ -487,6 +489,8 @@ docker exec -i <postgres-container> pg_restore -U seaport -d app --clean --if-ex
 ---
 
 ## 9. ฟีเจอร์ FinOps, Geo-Failover Proxy และ OpenTofu IaC ใน Compose Seaport v1.3
+
+![Fleet Bulk Operations, FIFO Queue, Quotas & 30-Day FinOps](assets/13-fleet-bulk-ops-and-quotas-finops.jpg)
 
 1. **FinOps 30-Day Telemetry History & Right-Sizing Advisor (`/nodes` -> `/api/v1/finops/recommendations`):**
    - ระบบเก็บประวัติ Cgroups v2 และ Disk Telemetry ของทุกโหนดไว้ในฐานข้อมูลย้อนหลัง 30 วัน (`GET /api/v1/nodes/{id}/telemetry/history?days=30`) พร้อม Sampler อัตโนมัติทุก 5 นาทีสำหรับโหนดที่ออนไลน์
@@ -526,6 +530,87 @@ docker exec -i <postgres-container> pg_restore -U seaport -d app --clean --if-ex
 3. **One-Click Job Retry & Disaster Recovery Restore Runbooks:**
    - งานที่ `failed` หรือ `cancelled` ใน Job Queue สามารถกด **Retry** (`POST /api/v1/jobs/{id}/retry`) เพื่อส่งกลับเข้าคิวได้ทันที
    - ในตาราง Backup Runs History สามารถกด **Restore Plan** (`GET /api/v1/backups/runs/{id}/restore-plan`) เพื่อสร้างคำสั่ง `restic restore` และ Logical DB Restore ลง `/tmp` อย่างปลอดภัยพร้อมคัดลอกใช้งานได้ทันที
+
+---
+
+## 12. ฟีเจอร์ Vault DEK Rotation, Node Maintenance และ K8s Apply ใน Compose Seaport v1.6
+
+1. **Envelope Vault Tenant DEK Key Rotation (`/projects` -> `POST /api/v1/secrets/rotate-dek`):**
+   - กดปุ่ม **Rotate DEK** เพื่อสร้าง 256-bit Tenant DEK ใหม่ภายใต้ Master KEK และเข้ารหัส Secrets ทั้งหมดขององค์กรซ้ำด้วย AES-256-GCM Nonce ใหม่โดยเพิ่ม `key_version` อัตโนมัติทันที
+2. **Node Maintenance (Cordon / Resume) & Safe Decommission (`/nodes`):**
+   - กด **Cordon** (`PUT /api/v1/nodes/{id}/maintenance`) เพื่อป้องกันการ Deploy ชั่วคราวระหว่างอัปเกรดโฮสต์ (ระบบคืน HTTP `409 Conflict` หากมีคำสั่ง Deploy) และลบโหนดที่ปลดระวางอย่างปลอดภัย (`DELETE /api/v1/nodes/{id}` โดยบล็อกหากยังมี Stack ผูกอยู่)
+3. **Kubernetes Services Inspector & Multi-Doc YAML Apply (`/resources`):**
+   - แท็บ **Services** แสดง Service Type, Cluster IP และ Port Mapping ของคลัสเตอร์ K3s/K8s (`GET /api/v1/endpoints/{id}/k8s/services`)
+   - ปุ่ม **Apply YAML** (`POST /api/v1/endpoints/{id}/k8s/apply`) รองรับการสร้างและอัปเดต Manifest หลายเอกสารพร้อมกัน (`Namespace`, `ConfigMap`, `Service`, `Pod`, `Deployment`, `StatefulSet`, `Ingress`, `CronJob`)
+4. **Global Quick Jump (`Ctrl+K` / `Cmd+K`):**
+   - ค้นหาและกระโดดข้ามหน้า จัดการ Environment หรือเปิด Stack ใน Web IDE ได้ทันทีจากทุกหน้าด้วย `Ctrl+K`
+
+---
+
+## 13. ฟีเจอร์ใหม่ในเวอร์ชัน v1.7 (Promotion, Export Bundles & System Status)
+
+1. **Cross-Environment Stack Promote / Clone (`/stacks`):**
+   - กดปุ่ม **Promote / Clone** (`POST /api/v1/stacks/{id}/clone`) เพื่อคัดลอก Stack จาก Staging ไปยัง Production หรือข้ามโหนดปลายทาง (พร้อมบล็อกโหนดที่อยู่ในสถานะ `maintenance` ด้วย HTTP `409 Conflict` และตรวจ Quota)
+   - ค่าเริ่มต้นจะไม่คัดลอกไฟล์ `.env` เพื่อป้องกัน Secrets รั่วข้าม Environment (ผู้ที่มีสิทธิ์ Write บน Stack ต้นทางสามารถเลือกเปิด `Copy .env secrets` ได้) และบันทึก Revision แรกพร้อม Audit Log อัตโนมัติ
+2. **Portable Stack Export Bundle (`/stacks`):**
+   - กด **Export** (`GET /api/v1/stacks/{id}/export`) เพื่อดาวน์โหลดไฟล์ `stack-<name>.json` โดยตัด `.env` ออกเป็นค่าเริ่มต้น (หรือส่งออกพร้อม `?include_env=true` เฉพาะผู้มีสิทธิ์ Write เพื่อนำไปสำรองหรือย้ายข้ามคลัสเตอร์)
+3. **Revision Diff-vs-Current Viewer (`/stacks`):**
+   - ในแท็บ **Revisions** สามารถกด **Diff vs Current Editor** เพื่อเปรียบเทียบบรรทัดต่อบรรทัด (`+` / `-`) ระหว่าง Revision ในอดีตกับ YAML ปัจจุบันใน Editor ก่อนกด Restore
+4. **Control Plane Runtime & System Footprint (`/settings`):**
+   - การ์ดแสดงสถานะระบบสำหรับผู้ดูแลระดับ `org_admin` / `superadmin` (`GET /api/v1/system/status`) แสดงเวอร์ชัน Go Runtime, Uptime, Heap/Sys Memory, Goroutines, Connected mTLS Agents และจำนวนเอนทิตีในฐานข้อมูลทั้งหมด
+
+---
+
+## 14. ฟีเจอร์ใหม่ในเวอร์ชัน v1.8 (Portable Import, Disk Drift Sync & Organization Quotas)
+
+![File-First Host Disk Drift Detection & Portable Stack Bundles](assets/12-file-first-drift-and-portable-bundles.jpg)
+
+1. **Round-Trip Portable Stack Bundle Import (`/stacks`):**
+   - กดปุ่ม **Import Bundle** (`POST /api/v1/stacks/import`) เพื่อนำเข้าไฟล์ `stack-*.json` ที่ส่งออกไว้กลับเข้าสู่ Environment และโหนดที่ต้องการ พร้อมตรวจ RBAC Write, โควตาขององค์กร, `maintenance` Node Guard (`409 Conflict`), Compose Security Lint และตัวเลือก `Import .env secrets` (ปิดเป็นค่าเริ่มต้นเพื่อความปลอดภัย)
+2. **File-First Host Disk Drift Detection & Sync (`/stacks`):**
+   - กด **Check Drift** (`GET /api/v1/stacks/{id}/drift`) เพื่อตรวจสอบเปรียบเทียบแฮช SHA-256 ของ `compose.yaml` และ `.env` บนดิสก์โฮสต์กับ Revision ล่าสุดใน Control Plane (โดยไม่เปิดเผยค่า `.env` Plaintext ในผลลัพธ์ JSON) พร้อมดู Diff แบบบรรทัดต่อบรรทัด
+   - หากมีการแก้ไขไฟล์โดยตรงผ่าน CLI บนโฮสต์สามารถกด **Sync Disk -> Revision** (`POST /api/v1/stacks/{id}/sync-disk`) เพื่อบันทึกสถานะบนดิสก์เข้า Revision ใหม่และ Audit Log ทันที
+3. **Organization Resource Quotas & Utilization (`/projects`):**
+   - แผงควบคุม **Organization Resource Quotas** (`GET/PUT /api/v1/orgs/{id}/quotas`) แสดงสัดส่วนการใช้งาน `Managed Stacks` เทียบกับขีดจำกัด (`utilization_pct%`) พร้อมจำนวน Projects, Environments, Nodes, Endpoints และ Secrets ขององค์กร และให้ผู้ดูแลระดับ `org_admin` / `superadmin` ปรับเพดาน `max_stacks` (`1–10000`) ได้ทันที
+
+---
+
+## 15. ฟีเจอร์ใหม่ในเวอร์ชัน v1.9 (Fleet Operations, Fleet Drift Audit & Safe Lifecycle)
+
+1. **Bulk Fleet Stack Operations (`/stacks`):**
+   - เลือกหลาย Stack พร้อมกันในรายการด้านซ้าย (หรือกด **Select All**) เพื่อสั่ง `pull`, `restart`, `rollout`, `up` หรือ `down` ในคำสั่งเดียวผ่าน `POST /api/v1/stacks/bulk-action` โดยระบบจะตรวจ RBAC deploy ต่อ Stack และข้ามโหนดที่ติดสถานะ `maintenance` อัตโนมัติพร้อมรายงานผลแยก `enqueued` / `skipped`
+2. **Fleet-Wide File-First Drift Audit (`/dashboard`):**
+   - การ์ด **File-First Fleet Drift Health** (`GET /api/v1/stacks/drift-summary`) สแกนตรวจสอบไฟล์ `compose.yaml` และ `.env` บนโฮสต์ของทุก Stack ที่ผู้ใช้มีสิทธิ์อ่าน เทียบกับ Revision ล่าสุด โดยสรุปจำนวน `Total / In Sync / Drifted / Unreachable` และคลิกกระโดดไปยัง Stack ที่มีการแก้ไขนอกระบบได้ทันที (ไม่เปิดเผย `.env` Plaintext)
+3. **Safe Project & Environment Cleanup (`/projects`):**
+   - รองรับการลบ Project และ Environment (`DELETE /api/v1/projects/{id}`, `DELETE /api/v1/environments/{id}`) เฉพาะ `org_admin` / `superadmin` พร้อมระบบป้องกัน HTTP `409 Conflict` หากยังมี Stack ใช้งานอยู่ข้างใน
+
+---
+
+## 16. ฟีเจอร์ใหม่ในเวอร์ชัน v2.0 (Security Posture Scorecard, Org Snapshot & Governance Controls)
+
+![Security & Compliance Posture Scorecard + Envelope Vault Key Hierarchy](assets/11-security-posture-and-envelope-vault.jpg)
+
+1. **Security & Compliance Posture Scorecard (`/settings`):**
+   - เรียกตรวจความพร้อมด้านความปลอดภัยขององค์กร 8 หัวข้อรวม 100 คะแนน (`GET /api/v1/security/posture?org_id=...` -> เกรด `A–F`) ครอบคลุม Master KEK, HTTPS Public URL, OIDC SSO, Backup Policy Coverage, Node Health, API Token Expiry Hygiene, Compose Static Lint และ Tenant DEK พร้อมคำแนะนำแก้ไขจุดเสี่ยง
+2. **Full-Org Sanitized Control-Plane Snapshot (`/settings`):**
+   - กด **Download Org Snapshot (.json)** (`GET /api/v1/orgs/{id}/snapshot`) เพื่อส่งออกโครงสร้าง Organization, Projects, Environments, Nodes, Endpoints, Stacks YAML, Proxy Routes, Backup Schedules และ Secret Key Inventory เป็นไฟล์ `seaport-org-<slug>-snapshot.json` (ตัด `.env`, Webhook URL และ Vault Plaintext/Ciphertext ออก 100%)
+3. **RBAC Role Binding Revocation & Alert Channel Pause/Resume (`/settings`):**
+   - กดปุ่ม `×` บน Role Binding (`DELETE /api/v1/rbac/bindings/{id}`) เพื่อเพิกถอนสิทธิ์ผู้ใช้และ Reload Casbin ทันที และกดปุ่ม **Active / Paused** บนช่องแจ้งเตือน (`PATCH /api/v1/notifications/{id}`) เพื่อพักการส่ง Alert ชั่วคราวโดยไม่ต้องลบช่องทางทิ้ง
+
+---
+
+## 17. ระบบ UX/UI ระดับสากล & Interactive System Architecture Console (`/architecture`)
+
+![System Design & Live Architecture Console (/architecture)](assets/10-system-design-architecture-console.jpg)
+![Split-Screen Auth UX & Ctrl+K Command Palette](assets/15-split-screen-auth-and-command-palette.jpg)
+
+1. **Interactive System Architecture Blueprint (`/architecture`):**
+   - แสดงผังสด **3-Zone Hybrid Topology** (`Zone 1 Control Plane` ⇄ `Outbound mTLS + yamux :8443` ⇄ `Zone 2 & 3 Execution Plane`) พร้อมสลับดู 3 Lifecycle หลัก (`Zero-Downtime Rollout 4-Step`, `Outbound NAT-Safe mTLS Tunnel`, `Envelope Vault KEK → DEK`) และสำรวจ **10 หลักการ System Design** พร้อมตัวชี้วัดจริงของคลัสเตอร์
+2. **4-Plane Sidebar Navigation & Segmented Context Header:**
+   - จัดกลุ่มเมนูเป็น 4 Planes ชัดเจน (`Overview`, `Compute & Workloads`, `Delivery & Fleet`, `Governance`) พร้อม Responsive Mobile Drawer และ Breadcrumb Bar (`Org › Project › Environment`)
+3. **Asymmetric Split-Screen Onboarding/Login & Keyboard-First Command Palette:**
+   - หน้า Login & First-Run Setup Wizard ออกแบบเป็น Split-Screen พร้อมสรุปคุณสมบัติสถาปัตยกรรมฝั่งซ้าย และกล่อง **Quick Jump (`Ctrl+K`)** รองรับการนำทางด้วยคีย์บอร์ด (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`) ทั้งภาษาอังกฤษและภาษาไทย (EN/TH)
+
 
 
 

@@ -198,11 +198,20 @@ func fallbackResolveCompose(opts DeployOptions) (*types.ResolvedComposeResult, e
 	if err != nil {
 		return nil, err
 	}
-	composeFile := "compose.yaml"
+	var raw []byte
 	if len(opts.ComposeFiles) > 0 {
-		composeFile = filepath.Base(opts.ComposeFiles[0])
+		raw, err = sfs.ReadFile(filepath.Base(opts.ComposeFiles[0]))
+	} else {
+		for _, candidate := range []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"} {
+			if data, rerr := sfs.ReadFile(candidate); rerr == nil {
+				raw = data
+				err = nil
+				break
+			} else {
+				err = rerr
+			}
+		}
 	}
-	raw, err := sfs.ReadFile(composeFile)
 	if err != nil {
 		return nil, err
 	}

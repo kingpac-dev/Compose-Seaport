@@ -115,7 +115,7 @@ func (s *Server) StartBackupScheduler(ctx context.Context) {
 
 func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, minuteKey int64, lastFired map[string]int64) {
 	rows, err := s.Store.Query(ctx,
-		`SELECT bc.id, bc.stack_id, bc.schedule_cron, bc.s3_bucket, bc.db_type, bc.db_service, COALESCE(st.node_id, 'local-node')
+		`SELECT bc.id, bc.stack_id, bc.schedule_cron, COALESCE(bc.s3_endpoint, ''), bc.s3_bucket, bc.db_type, bc.db_service, COALESCE(st.node_id, 'local-node')
 		 FROM backup_configs bc
 		 JOIN stacks st ON st.id = bc.stack_id`,
 	)
@@ -123,17 +123,18 @@ func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, min
 		return
 	}
 	type dueJob struct {
-		configID  string
-		stackID   string
-		s3Bucket  string
-		dbType    string
-		dbService string
-		nodeID    string
+		configID   string
+		stackID    string
+		s3Endpoint string
+		s3Bucket   string
+		dbType     string
+		dbService  string
+		nodeID     string
 	}
 	var due []dueJob
 	for rows.Next() {
-		var id, sid, cronExpr, bucket, dbType, dbSvc, nodeID string
-		if err := rows.Scan(&id, &sid, &cronExpr, &bucket, &dbType, &dbSvc, &nodeID); err != nil {
+		var id, sid, cronExpr, endpoint, bucket, dbType, dbSvc, nodeID string
+		if err := rows.Scan(&id, &sid, &cronExpr, &endpoint, &bucket, &dbType, &dbSvc, &nodeID); err != nil {
 			continue
 		}
 		if lastFired[id] == minuteKey {
@@ -141,7 +142,7 @@ func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, min
 		}
 		if MatchCron(cronExpr, now) {
 			lastFired[id] = minuteKey
-			due = append(due, dueJob{configID: id, stackID: sid, s3Bucket: bucket, dbType: dbType, dbService: dbSvc, nodeID: nodeID})
+			due = append(due, dueJob{configID: id, stackID: sid, s3Endpoint: endpoint, s3Bucket: bucket, dbType: dbType, dbService: dbSvc, nodeID: nodeID})
 		}
 	}
 	rows.Close()
@@ -159,7 +160,11 @@ func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, min
 				dumpCmd = bin + " " + strings.Join(args, " ")
 			}
 		}
-		resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs("s3:"+d.s3Bucket, s.Cfg.StacksDir), " ")
+		resticTarget := "s3:" + d.s3Bucket
+		if ep := strings.TrimSpace(d.s3Endpoint); ep != "" {
+			resticTarget = "s3:" + strings.TrimSuffix(ep, "/") + "/" + d.s3Bucket
+		}
+		resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs(resticTarget, s.Cfg.StacksDir), " ")
 		_, _ = s.Store.Exec(ctx,
 			`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'scheduled', 'queued', ?, ?, ?)`,
 			runID, d.configID, "cron-"+runID[:8], fmt.Sprintf("Scheduled: %s | Restic: %s", dumpCmd, resticCmd), db.NowMillis(),
@@ -169,12 +174,13 @@ func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, min
 			ServiceFIFOKey:  d.nodeID + ":backup:" + d.stackID,
 			JobType:         "backup_run",
 			Payload: map[string]string{
-				"run_id":     runID,
-				"config_id":  d.configID,
-				"stack_id":   d.stackID,
-				"db_type":    d.dbType,
-				"db_service": d.dbService,
-				"s3_bucket":  d.s3Bucket,
+				"run_id":      runID,
+				"config_id":   d.configID,
+				"stack_id":    d.stackID,
+				"db_type":     d.dbType,
+				"db_service":  d.dbService,
+				"s3_endpoint": d.s3Endpoint,
+				"s3_bucket":   d.s3Bucket,
 			},
 		}); err != nil {
 			log.Printf("backup scheduler enqueue %s failed: %v", d.configID, err)

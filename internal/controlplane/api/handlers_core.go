@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kingpac-dev/compose-seaport/internal/agent/composeclient"
@@ -33,7 +34,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"service": "compose-seaport",
-		"version": "1.5.0",
+		"version": "2.0.0",
 		"docker":  dockerStatus,
 	})
 }
@@ -366,7 +367,13 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if users == nil {
+		users = []db.User{}
+	}
 	bindings, _ := s.Store.ListRoleBindings(r.Context(), "")
+	if bindings == nil {
+		bindings = []db.RoleBinding{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users, "bindings": bindings})
 }
 
@@ -447,20 +454,25 @@ func (s *Server) handleUpsertRoleBinding(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleListStacks(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	envID := r.URL.Query().Get("env_id")
 	stacks, err := s.Store.ListStacks(r.Context(), envID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var visible []types.Stack
+	visible := make([]types.Stack, 0, len(stacks))
 	for _, st := range stacks {
-		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, st.ID, "read"); ok {
+		if ok, stOrgID, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, st.ID, "read"); ok {
+			if orgID != "" && stOrgID != orgID {
+				continue
+			}
 			visible = append(visible, st)
 		}
-	}
-	if visible == nil {
-		visible = []types.Stack{}
 	}
 	writeJSON(w, http.StatusOK, visible)
 }
@@ -722,6 +734,12 @@ func (s *Server) handleStackAction(w http.ResponseWriter, r *http.Request, claim
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported stack action %q", req.Action))
 		return
+	}
+	if req.Action == "up" || req.Action == "rollout" || req.Action == "pull" {
+		if n, nerr := s.Store.GetNode(r.Context(), st.NodeID); nerr == nil && n != nil && n.Status == "maintenance" {
+			writeError(w, http.StatusConflict, "target node is in maintenance mode; resume node before deploying")
+			return
+		}
 	}
 	job, err := s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
 		ServerPartition: st.NodeID,
@@ -1105,6 +1123,13 @@ func (s *Server) adoptExternalStack(ctx context.Context, orgID string, ep *types
 	if err := s.verifyNodeBelongsToOrg(ctx, orgID, nodeID, isSuperAdmin); err != nil {
 		return nil, err
 	}
+	if existingStacks, lerr := s.Store.ListStacks(ctx, ""); lerr == nil {
+		for _, ex := range existingStacks {
+			if ex.NodeID == nodeID && strings.EqualFold(ex.Name, slug) && ex.EnvID != req.EnvID {
+				return nil, fmt.Errorf("stack %q already exists on node %s in another environment", slug, nodeID)
+			}
+		}
+	}
 
 	files := types.StackFiles{ComposeFilename: "compose.yaml"}
 
@@ -1245,9 +1270,15 @@ func (s *Server) handleContainerLogsSSE(w http.ResponseWriter, r *http.Request, 
 
 	reqBroker := streammux.NewLogBroker(500, s.Vault.Redactor())
 	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 
 	go func() {
+		defer wg.Done()
 		rc, hasTTY, lerr := eng.ContainerLogs(ctx, cid, true, "100")
 		if lerr != nil {
 			reqBroker.Publish("stderr", lerr.Error())
@@ -1262,6 +1293,10 @@ func (s *Server) handleContainerLogsSSE(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleContainerTerminalWS(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if claims != nil && claims.TokenScope == "read_only" {
+		writeError(w, http.StatusForbidden, "token scope read_only denies interactive terminal sessions")
+		return
+	}
 	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
 	if !ok {
 		return
@@ -1284,6 +1319,7 @@ func (s *Server) handleContainerTerminalWS(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	defer ptyConn.Close()
 	_ = streammux.BridgeWebSocketPTY(r.Context(), w, r, ptyConn, func(cols, rows uint) error {
 		return eng.ExecResize(r.Context(), execID, cols, rows)
 	}, s.wsOriginPatterns(r)...)

@@ -280,7 +280,13 @@ func (s *Service) GetGitSourceByStack(ctx context.Context, stackID string) (*Git
 
 // ShouldTrigger evaluates branch matching, PR preview lifecycle, and watch paths.
 func ShouldTrigger(gs *GitSource, ev *WebhookEvent) (trigger bool, previewAction string) {
-	if ev.PREvent != "" && gs.PRPreviewEnabled {
+	if ev == nil {
+		return false, ""
+	}
+	if ev.PREvent != "" {
+		if !gs.PRPreviewEnabled {
+			return false, ""
+		}
 		switch ev.PREvent {
 		case "opened", "reopened", "synchronize":
 			return true, "deploy_preview"
@@ -290,7 +296,7 @@ func ShouldTrigger(gs *GitSource, ev *WebhookEvent) (trigger bool, previewAction
 			return false, ""
 		}
 	}
-	if gs.Branch != "" && ev.Branch != "" && gs.Branch != ev.Branch {
+	if gs.Branch != "" && gs.Branch != ev.Branch {
 		return false, ""
 	}
 	if !MatchesWatchPaths(gs.WatchPaths, ev.ChangedFiles) {

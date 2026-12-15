@@ -111,6 +111,9 @@ func BuildLogicalDumpCommand(spec LogicalDumpSpec) (bin string, args []string, e
 	if spec.ContainerName == "" || spec.OutputPath == "" {
 		return "", nil, fmt.Errorf("container_name and output_path are required")
 	}
+	if strings.HasPrefix(spec.ContainerName, "-") || strings.ContainsAny(spec.ContainerName, " \t\r\n/\\\x00") {
+		return "", nil, fmt.Errorf("invalid container_name %q", spec.ContainerName)
+	}
 	switch strings.ToLower(spec.DBType) {
 	case "postgres", "postgresql":
 		user := spec.Username

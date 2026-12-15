@@ -1,12 +1,12 @@
 ![Compose Seaport Hero Banner](docs/assets/01-hero-banner.jpg)
 
-# Compose Seaport v1.5
+# Compose Seaport v2.0
 
 <p align="center">
   <img src="docs/assets/logo.png" alt="Compose Seaport Logo" width="88" />
 </p>
 
-**Compose Seaport** is a lightweight, production-hardened **File-First Docker Compose, K3s/Kubernetes & Self-Hosted PaaS Control Plane** written in Go (`1.26+`, single static binary with embedded React 19 Web IDE). It combines low-level Docker Engine v29 & K3s/K8s infrastructure control with private OCI registries, persistent Custom App Blueprints, GitOps, Railpack/BuildKit builds, geo-failover Reverse Proxy + Auto-TLS, zero-downtime rolling updates, encrypted Stack revision history & rollback, scoped Personal Access Tokens (`spt_pat_`), OWASP security headers & login rate limiting, AI diagnostics with Vault redaction, 30-day FinOps right-sizing + Prometheus metrics, DR restore runbooks, OpenTofu/Terraform HCL export, and seamless **Portainer.io Bridge & Guided Migration**.
+**Compose Seaport** is a lightweight, production-hardened **File-First Docker Compose, K3s/Kubernetes & Self-Hosted PaaS Control Plane** written in Go (`1.26+`, single static binary with embedded React 19 Web IDE). It combines low-level Docker Engine v29 & K3s/K8s infrastructure control (including K8s Services & Multi-Doc YAML Apply) with private OCI registries, persistent Custom App Blueprints, GitOps, Railpack/BuildKit builds, geo-failover Reverse Proxy + Auto-TLS, zero-downtime rolling updates, node maintenance/cordon lifecycle, Envelope Vault DEK rotation, encrypted Stack revision history & Revision Diff-vs-Current comparison, Cross-Environment Stack Promotion/Clone & Round-Trip Portable JSON Export/Import Bundles, Bulk Fleet Stack Operations, Fleet-Wide File-First Host Disk Drift Detection & Sync, Organization Resource Quotas & Safe Project/Environment Lifecycle governance, an 8-point Enterprise Security & Compliance Posture Scorecard (`A–F`), sanitized Full-Org Control-Plane JSON Snapshots, granular RBAC Binding revocation & Alert Channel pause/resume, Control Plane System Footprint diagnostics, scoped Personal Access Tokens (`spt_pat_`), OWASP security headers & login rate limiting, AI diagnostics with Vault redaction, 30-day FinOps right-sizing + Prometheus metrics, DR restore runbooks, OpenTofu/Terraform HCL export, global `Ctrl+K` Command Palette, and seamless **Portainer.io Bridge & Guided Migration**.
 
 ---
 
@@ -86,6 +86,25 @@ Open `http://<server-ip>:8080` to complete the **First-Run Web Setup Wizard** (o
 - **2-Step Quick Setup Wizard:** Connect **Docker Standalone**, **Docker Swarm**, **Podman**, **Kubernetes**, **ACI**, or **Portainer.io Sync** via **Outbound Seaport Agent (`mTLS + yamux`)**, **Portainer Agent (`:9001`)**, **Direct TLS API (`:2376`, certs encrypted in Envelope Vault)**, or **Local Socket** with copy-ready commands for `Linux & Windows WSL` and `Windows WCS`.
 - **Per-Endpoint `Manage access` (CWE-639 Guard):** Assign granular roles (`endpoint_admin`, `operator`, `helpdesk`, `read_only`) per environment.
 - **Active Environment Switcher & Two-Way Portainer Operations:** Switch your active sidebar Environment to manage containers, images, volumes, networks, logs, or Kubernetes namespaces directly across native hosts or Portainer-backed endpoints, and push name/group/tag edits back to Portainer.io (`PUT /api/endpoints/{id}`).
+
+---
+
+## v2.0 Enterprise Architecture & Visual Showcase
+
+### Interactive System Design Console (`/architecture`) & Keyboard-First Auth UX
+
+![System Design & Live Architecture Console (/architecture)](docs/assets/10-system-design-architecture-console.jpg)
+![Split-Screen Auth UX & Ctrl+K Command Palette](docs/assets/15-split-screen-auth-and-command-palette.jpg)
+
+### File-First Drift Detection, Portable Bundles & Security Posture Scorecard
+
+![File-First Disk Drift Detection & Portable Stack Bundles](docs/assets/12-file-first-drift-and-portable-bundles.jpg)
+![Security Posture Scorecard & Envelope Vault Key Hierarchy](docs/assets/11-security-posture-and-envelope-vault.jpg)
+
+### Fleet Bulk Ops, Quotas, 30-Day FinOps & GitOps-to-K3s CI/CD
+
+![Fleet Bulk Operations, FIFO Queue, Quotas & FinOps](docs/assets/13-fleet-bulk-ops-and-quotas-finops.jpg)
+![GitOps Webhooks, Zone 3 Build Agent & K3s Multi-Doc Apply](docs/assets/14-kubernetes-and-gitops-cicd-pipeline.jpg)
 
 ---
 

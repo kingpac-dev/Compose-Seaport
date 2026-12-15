@@ -49,7 +49,7 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
     setErrorMsg('');
     setSelected(item);
     setSelectedIsCustom(isCustom);
-    setStackName(toStrictSlug(item.id || item.name));
+    setStackName(toStrictSlug(item.name || item.id));
     const init: Record<string, string> = {};
     for (const v of item.variables || []) {
       init[v.name] = v.default || '';
@@ -100,6 +100,9 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
     setErrorMsg('');
     try {
       await apiFetch(`/api/v1/templates/custom/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (selected?.id === id) {
+        setSelected(null);
+      }
       void savedTemplatesQ.refetch();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to delete custom template');

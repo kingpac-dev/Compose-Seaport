@@ -481,38 +481,51 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 
 	case "backup.run":
 		var p struct {
-			StackDir  string `json:"stack_dir"`
-			DBType    string `json:"db_type"`
-			DBService string `json:"db_service"`
-			S3Bucket  string `json:"s3_bucket"`
+			StackDir   string `json:"stack_dir"`
+			DBType     string `json:"db_type"`
+			DBService  string `json:"db_service"`
+			S3Endpoint string `json:"s3_endpoint"`
+			S3Bucket   string `json:"s3_bucket"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
 		var dumpSize int64
 		var msgs []string
+		var errs []string
 		if p.DBType != "" && p.DBType != "none" && p.DBService != "" {
 			dumpPath := filepath.Join(a.FS.StacksRoot(), ".backups", fmt.Sprintf("dump-%d.bak", time.Now().Unix()))
 			sz, derr := hostops.RunLogicalDump(ctx, hostops.LogicalDumpSpec{
 				DBType: p.DBType, ContainerName: p.DBService, OutputPath: dumpPath,
 			})
 			if derr != nil {
-				msgs = append(msgs, "logical dump: "+derr.Error())
+				errMsg := "logical dump: " + derr.Error()
+				msgs = append(msgs, errMsg)
+				errs = append(errs, errMsg)
 			} else {
 				dumpSize = sz
 				msgs = append(msgs, fmt.Sprintf("logical dump ok (%d bytes)", sz))
 			}
 		}
 		if resticBin, rerr := exec.LookPath("restic"); rerr == nil && p.S3Bucket != "" && p.StackDir != "" {
-			args := hostops.BuildResticBackupArgs("s3:"+p.S3Bucket, p.StackDir)
+			target := "s3:" + p.S3Bucket
+			if ep := strings.TrimSpace(p.S3Endpoint); ep != "" {
+				target = "s3:" + strings.TrimSuffix(ep, "/") + "/" + p.S3Bucket
+			}
+			args := hostops.BuildResticBackupArgs(target, p.StackDir)
 			out, berr := exec.CommandContext(ctx, resticBin, args...).CombinedOutput()
 			if berr != nil {
-				msgs = append(msgs, fmt.Sprintf("restic: %v (%s)", berr, strings.TrimSpace(string(out))))
+				errMsg := fmt.Sprintf("restic: %v (%s)", berr, strings.TrimSpace(string(out)))
+				msgs = append(msgs, errMsg)
+				errs = append(errs, errMsg)
 			} else {
 				msgs = append(msgs, "restic backup ok")
 			}
 		} else if p.S3Bucket != "" {
 			msgs = append(msgs, "restic binary not installed on host; dry-run planned")
+		}
+		if len(errs) > 0 {
+			return map[string]any{"size_bytes": dumpSize, "message": strings.Join(msgs, "; ")}, fmt.Errorf("%s", strings.Join(errs, "; "))
 		}
 		return map[string]any{"size_bytes": dumpSize, "message": strings.Join(msgs, "; ")}, nil
 
@@ -629,9 +642,14 @@ func connectAndServeOnce(ctx context.Context, cfg OutboundDialConfig, tlsCfg *tl
 		cfg.OnConnected()
 	}
 
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		_ = sess.Close()
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-done:
+		}
 	}()
 
 	for {

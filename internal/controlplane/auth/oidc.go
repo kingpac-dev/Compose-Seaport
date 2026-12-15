@@ -36,27 +36,33 @@ func NewOIDCManager() *OIDCManager {
 
 // Configure initializes the OIDC provider via discovery when enabled.
 func (m *OIDCManager) Configure(ctx context.Context, cfg OIDCConfig) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.cfg = cfg
 	if !cfg.Enabled {
+		m.mu.Lock()
+		m.cfg = cfg
 		m.provider = nil
 		m.verifier = nil
+		m.mu.Unlock()
 		return nil
 	}
 	provider, err := oidc.NewProvider(ctx, cfg.IssuerURL)
 	if err != nil {
 		return fmt.Errorf("oidc provider discovery: %w", err)
 	}
-	m.provider = provider
-	m.oauthCfg = oauth2.Config{
+	oauthCfg := oauth2.Config{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
 		RedirectURL:  cfg.RedirectURL,
 		Endpoint:     provider.Endpoint(),
 		Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
 	}
-	m.verifier = provider.Verifier(&oidc.Config{ClientID: cfg.ClientID})
+	verifier := provider.Verifier(&oidc.Config{ClientID: cfg.ClientID})
+
+	m.mu.Lock()
+	m.cfg = cfg
+	m.provider = provider
+	m.oauthCfg = oauthCfg
+	m.verifier = verifier
+	m.mu.Unlock()
 	return nil
 }
 
