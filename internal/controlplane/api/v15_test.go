@@ -24,8 +24,8 @@ func TestSecurityHeadersAndLoginRateLimit(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/health failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), `"version":"1.5.0"`) {
-		t.Fatalf("expected version 1.5.0 in /api/v1/health, got %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"version":"1.`) && !strings.Contains(rec.Body.String(), `"version":"2.`) {
+		t.Fatalf("expected semver version in /api/v1/health, got %s", rec.Body.String())
 	}
 	for hdr, want := range map[string]string{
 		"X-Content-Type-Options":    "nosniff",

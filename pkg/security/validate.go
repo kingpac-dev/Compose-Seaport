@@ -33,8 +33,23 @@ var (
 		"/dev",
 		"/boot",
 		"/root",
+		"/var/run",
+		"/run",
+		"/var/lib/docker",
+		"/var/lib/containerd",
 		"/var/run/docker.sock",
 		"/run/docker.sock",
+	}
+
+	// dangerousCaps blocks privilege-escalation Linux capabilities for non-superadmins.
+	dangerousCaps = map[string]struct{}{
+		"ALL":             {},
+		"SYS_ADMIN":       {},
+		"SYS_PTRACE":      {},
+		"SYS_MODULE":      {},
+		"DAC_READ_SEARCH": {},
+		"NET_ADMIN":       {},
+		"SYS_RAWIO":       {},
 	}
 )
 
@@ -66,6 +81,9 @@ func ValidateBindMounts(sources []string, isSuperAdmin bool) error {
 		src := strings.TrimSpace(raw)
 		if src == "" {
 			continue
+		}
+		if strings.Contains(src, "$") {
+			return fmt.Errorf("bind mount %q is forbidden: variable interpolation in volume source is denied for non-superadmin", raw)
 		}
 		norm := strings.ReplaceAll(src, "\\", "/")
 		if strings.HasPrefix(norm, ".") || strings.Contains(norm, "..") {
@@ -99,13 +117,22 @@ func ValidateBindMounts(sources []string, isSuperAdmin bool) error {
 
 // ComposeSecurityRisks summarizes host bind mounts and privileged flags parsed from Compose YAML.
 type ComposeSecurityRisks struct {
-	BindMounts         []string
-	PrivilegedServices []string
+	BindMounts          []string
+	PrivilegedServices  []string
+	HostNamespaceSvcs   []string
+	DeviceServices      []string
+	DangerousCapSvcs    []string
 }
 
 // ExtractComposeSecurityRisks parses Compose YAML and returns host bind sources and privileged services.
 func ExtractComposeSecurityRisks(composeYAML string) (*ComposeSecurityRisks, error) {
-	out := &ComposeSecurityRisks{BindMounts: []string{}, PrivilegedServices: []string{}}
+	out := &ComposeSecurityRisks{
+		BindMounts:         []string{},
+		PrivilegedServices: []string{},
+		HostNamespaceSvcs:  []string{},
+		DeviceServices:     []string{},
+		DangerousCapSvcs:   []string{},
+	}
 	if strings.TrimSpace(composeYAML) == "" {
 		return out, nil
 	}
@@ -121,6 +148,24 @@ func ExtractComposeSecurityRisks(composeYAML string) (*ComposeSecurityRisks, err
 		}
 		if priv, ok := svc["privileged"].(bool); ok && priv {
 			out.PrivilegedServices = append(out.PrivilegedServices, name)
+		}
+		if pidMode, _ := svc["pid"].(string); strings.EqualFold(strings.TrimSpace(pidMode), "host") {
+			out.HostNamespaceSvcs = append(out.HostNamespaceSvcs, name+":pid=host")
+		}
+		if ipcMode, _ := svc["ipc"].(string); strings.EqualFold(strings.TrimSpace(ipcMode), "host") {
+			out.HostNamespaceSvcs = append(out.HostNamespaceSvcs, name+":ipc=host")
+		}
+		if devs, ok := svc["devices"].([]any); ok && len(devs) > 0 {
+			out.DeviceServices = append(out.DeviceServices, name)
+		}
+		if caps, ok := svc["cap_add"].([]any); ok {
+			for _, c := range caps {
+				capStr, _ := c.(string)
+				normCap := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(capStr)), "CAP_")
+				if _, dangerous := dangerousCaps[normCap]; dangerous {
+					out.DangerousCapSvcs = append(out.DangerousCapSvcs, name+":"+normCap)
+				}
+			}
 		}
 		vols, _ := svc["volumes"].([]any)
 		for _, v := range vols {
@@ -161,6 +206,15 @@ func ValidateComposeSecurity(composeYAML string, isSuperAdmin bool) error {
 	}
 	if len(risks.PrivilegedServices) > 0 {
 		return fmt.Errorf("privileged: true is forbidden for non-superadmin (services: %s)", strings.Join(risks.PrivilegedServices, ", "))
+	}
+	if len(risks.HostNamespaceSvcs) > 0 {
+		return fmt.Errorf("host pid/ipc namespace sharing is forbidden for non-superadmin (%s)", strings.Join(risks.HostNamespaceSvcs, ", "))
+	}
+	if len(risks.DeviceServices) > 0 {
+		return fmt.Errorf("host device passthrough is forbidden for non-superadmin (services: %s)", strings.Join(risks.DeviceServices, ", "))
+	}
+	if len(risks.DangerousCapSvcs) > 0 {
+		return fmt.Errorf("dangerous capabilities are forbidden for non-superadmin (%s)", strings.Join(risks.DangerousCapSvcs, ", "))
 	}
 	return ValidateBindMounts(risks.BindMounts, false)
 }

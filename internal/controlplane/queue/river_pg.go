@@ -33,6 +33,10 @@ type riverWorker struct {
 }
 
 func (w *riverWorker) Work(ctx context.Context, rjob *river.Job[SeaportJobArgs]) error {
+	_, _ = w.queue.store.Exec(ctx,
+		`UPDATE job_queue_leases SET state = 'running', attempt = ?, updated_at = ? WHERE id = ?`,
+		rjob.Attempt, db.NowMillis(), rjob.Args.JobID,
+	)
 	job := &Job{
 		ID:              rjob.Args.JobID,
 		ServerPartition: rjob.Args.ServerPartition,
@@ -69,10 +73,15 @@ func NewRiverPGQueue(ctx context.Context, store *db.DB, cfg Config) (*RiverPGQue
 	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
 		return nil, fmt.Errorf("migrate river tables: %w", err)
 	}
+	insertClient, cerr := river.NewClient(riverpgxv5.New(store.Pool), &river.Config{})
+	if cerr != nil {
+		return nil, fmt.Errorf("create river insert client: %w", cerr)
+	}
 	return &RiverPGQueue{
 		store:  store,
 		mirror: NewSQLiteLeaseQueue(store, cfg),
 		cfg:    cfg,
+		client: insertClient,
 	}, nil
 }
 
@@ -84,22 +93,26 @@ func (q *RiverPGQueue) Enqueue(ctx context.Context, req EnqueueRequest) (*Job, e
 	q.mu.RLock()
 	client := q.client
 	q.mu.RUnlock()
-	if client != nil {
-		res, err := client.Insert(ctx, SeaportJobArgs{
-			JobID:           job.ID,
-			ServerPartition: job.ServerPartition,
-			ServiceFIFOKey:  job.ServiceFIFOKey,
-			JobType:         job.JobType,
-			Payload:         job.Payload,
-		}, &river.InsertOpts{
-			MaxAttempts: job.MaxAttempts,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("river insert: %w", err)
-		}
-		if res != nil && res.Job != nil {
-			_, _ = q.store.Exec(ctx, `UPDATE job_queue_leases SET worker_id = ? WHERE id = ?`, fmt.Sprintf("river:%d", res.Job.ID), job.ID)
-		}
+	if client == nil {
+		nerr := fmt.Errorf("river postgres client not initialized")
+		_ = q.mirror.FinishJob(ctx, job.ID, nerr)
+		return nil, nerr
+	}
+	res, err := client.Insert(ctx, SeaportJobArgs{
+		JobID:           job.ID,
+		ServerPartition: job.ServerPartition,
+		ServiceFIFOKey:  job.ServiceFIFOKey,
+		JobType:         job.JobType,
+		Payload:         job.Payload,
+	}, &river.InsertOpts{
+		MaxAttempts: job.MaxAttempts,
+	})
+	if err != nil {
+		_ = q.mirror.FinishJob(ctx, job.ID, err)
+		return nil, fmt.Errorf("river insert: %w", err)
+	}
+	if res != nil && res.Job != nil {
+		_, _ = q.store.Exec(ctx, `UPDATE job_queue_leases SET worker_id = ? WHERE id = ?`, fmt.Sprintf("river:%d", res.Job.ID), job.ID)
 	}
 	return job, nil
 }

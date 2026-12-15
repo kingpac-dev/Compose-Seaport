@@ -43,8 +43,14 @@ func BuildCommandPlan(req BuildRequest, secretFiles map[string]string) (bin stri
 	if strings.HasPrefix(req.ImageTag, "-") || strings.ContainsAny(req.ImageTag, " \t\r\n") {
 		return "", nil, fmt.Errorf("invalid image_tag %q", req.ImageTag)
 	}
-	if req.Dockerfile != "" && (strings.HasPrefix(req.Dockerfile, "-") || strings.ContainsAny(req.Dockerfile, "\r\n\x00")) {
-		return "", nil, fmt.Errorf("invalid dockerfile path %q", req.Dockerfile)
+	if req.Dockerfile != "" {
+		if strings.HasPrefix(req.Dockerfile, "-") || strings.ContainsAny(req.Dockerfile, "\r\n\x00") || filepath.IsAbs(req.Dockerfile) {
+			return "", nil, fmt.Errorf("invalid dockerfile path %q", req.Dockerfile)
+		}
+		cleanedDF := filepath.Clean(req.Dockerfile)
+		if cleanedDF == ".." || strings.HasPrefix(cleanedDF, ".."+string(filepath.Separator)) || strings.Contains(filepath.ToSlash(cleanedDF), "/../") {
+			return "", nil, fmt.Errorf("invalid dockerfile traversal %q", req.Dockerfile)
+		}
 	}
 	for k := range secretFiles {
 		if containsBadChars(k) {
@@ -155,6 +161,7 @@ func runCommand(ctx context.Context, dir, bin string, args []string, redactor *s
 		return fmt.Errorf("start %s: %w", bin, err)
 	}
 	var wg sync.WaitGroup
+	var sinkMu sync.Mutex
 	pipeFn := func(r io.Reader) {
 		defer wg.Done()
 		sc := bufio.NewScanner(r)
@@ -165,7 +172,9 @@ func runCommand(ctx context.Context, dir, bin string, args []string, redactor *s
 				line = redactor.Redact(line)
 			}
 			if logSink != nil {
+				sinkMu.Lock()
 				logSink(line)
+				sinkMu.Unlock()
 			}
 		}
 	}

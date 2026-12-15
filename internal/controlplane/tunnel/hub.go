@@ -166,7 +166,9 @@ func (h *Hub) handleConn(ctx context.Context, conn net.Conn) {
 
 	now := db.NowMillis()
 	if node, err := h.store.GetNode(ctx, nodeID); err == nil {
-		node.Status = "online"
+		if node.Status != "maintenance" {
+			node.Status = "online"
+		}
 		node.LastSeenAt = now
 		_ = h.store.UpsertNode(ctx, node)
 	}
@@ -175,17 +177,23 @@ func (h *Hub) handleConn(ctx context.Context, conn net.Conn) {
 	// Wait until session closes
 	<-sess.CloseChan()
 
+	wasCurrent := false
 	h.mu.Lock()
 	if cur, ok := h.sessions[nodeID]; ok && cur == sess {
 		delete(h.sessions, nodeID)
+		wasCurrent = true
 	}
 	h.mu.Unlock()
 
-	if node, err := h.store.GetNode(context.Background(), nodeID); err == nil {
-		node.Status = "offline"
-		_ = h.store.UpsertNode(context.Background(), node)
+	if wasCurrent {
+		if node, err := h.store.GetNode(context.Background(), nodeID); err == nil {
+			if node.Status != "maintenance" {
+				node.Status = "offline"
+				_ = h.store.UpsertNode(context.Background(), node)
+			}
+		}
+		_, _ = h.store.Exec(context.Background(), `UPDATE endpoints SET status = 'offline', updated_at = ? WHERE node_id = ?`, db.NowMillis(), nodeID)
 	}
-	_, _ = h.store.Exec(context.Background(), `UPDATE endpoints SET status = 'offline', updated_at = ? WHERE node_id = ?`, db.NowMillis(), nodeID)
 }
 
 // IsConnected reports whether an active mTLS+yamux session exists for nodeID.
@@ -194,6 +202,19 @@ func (h *Hub) IsConnected(nodeID string) bool {
 	sess, ok := h.sessions[nodeID]
 	h.mu.RUnlock()
 	return ok && !sess.IsClosed()
+}
+
+// ConnectedCount returns the number of currently active mTLS+yamux agent sessions.
+func (h *Hub) ConnectedCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cnt := 0
+	for _, sess := range h.sessions {
+		if sess != nil && !sess.IsClosed() {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 // CallRPC opens a multiplexed yamux stream to nodeID and executes a typed JSON-RPC 2.0 call.
@@ -317,6 +338,18 @@ func (h *Hub) EnrollAgent(ctx context.Context, rawToken, tunnelAddr string) (*Ag
 		return nil, fmt.Errorf("join token expired")
 	}
 
+	now := db.NowMillis()
+	claimRes, err := h.store.Exec(ctx,
+		`UPDATE join_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at >= ?`,
+		now, tokID, now,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("claim join token: %w", err)
+	}
+	if aff, _ := claimRes.RowsAffected(); aff == 0 {
+		return nil, fmt.Errorf("join token has already been used or expired")
+	}
+
 	nodeID := db.NewID()
 	certPEM, keyPEM, fp, err := h.CA.IssueAgentCert(nodeID)
 	if err != nil {
@@ -336,7 +369,6 @@ func (h *Hub) EnrollAgent(ctx context.Context, rawToken, tunnelAddr string) (*Ag
 	if err := h.store.UpsertNode(ctx, node); err != nil {
 		return nil, err
 	}
-	_, _ = h.store.Exec(ctx, `UPDATE join_tokens SET used_at = ? WHERE id = ?`, db.NowMillis(), tokID)
 	var linkedEpID string
 	if err := h.store.QueryRow(ctx, `SELECT endpoint_id FROM endpoint_join_links WHERE token_id = ?`, tokID).Scan(&linkedEpID); err == nil && linkedEpID != "" {
 		_, _ = h.store.Exec(ctx, `UPDATE endpoints SET node_id = ?, updated_at = ? WHERE id = ?`, nodeID, db.NowMillis(), linkedEpID)

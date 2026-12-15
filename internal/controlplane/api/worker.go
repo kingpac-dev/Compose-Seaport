@@ -369,12 +369,13 @@ func (s *Server) executeGitOpsJob(ctx context.Context, job *queue.Job) error {
 
 func (s *Server) executeBackupJob(ctx context.Context, job *queue.Job) error {
 	var p struct {
-		RunID     string `json:"run_id"`
-		ConfigID  string `json:"config_id"`
-		StackID   string `json:"stack_id"`
-		DBType    string `json:"db_type"`
-		DBService string `json:"db_service"`
-		S3Bucket  string `json:"s3_bucket"`
+		RunID      string `json:"run_id"`
+		ConfigID   string `json:"config_id"`
+		StackID    string `json:"stack_id"`
+		DBType     string `json:"db_type"`
+		DBService  string `json:"db_service"`
+		S3Endpoint string `json:"s3_endpoint"`
+		S3Bucket   string `json:"s3_bucket"`
 	}
 	_ = json.Unmarshal(job.Payload, &p)
 	st, err := s.Store.GetStack(ctx, p.StackID)
@@ -388,10 +389,11 @@ func (s *Server) executeBackupJob(ctx context.Context, job *queue.Job) error {
 		Message   string `json:"message"`
 	}
 	err = s.callAgent(ctx, st.NodeID, "backup.run", map[string]string{
-		"stack_dir":  st.DiskPath,
-		"db_type":    p.DBType,
-		"db_service": p.DBService,
-		"s3_bucket":  p.S3Bucket,
+		"stack_dir":   st.DiskPath,
+		"db_type":     p.DBType,
+		"db_service":  p.DBService,
+		"s3_endpoint": p.S3Endpoint,
+		"s3_bucket":   p.S3Bucket,
 	}, &res)
 	dur := db.NowMillis() - start
 	status := "completed"
@@ -482,33 +484,62 @@ func (s *Server) ReloadProxyRoutes(ctx context.Context) error {
 	if s.LocalAgent == nil || s.LocalAgent.Proxy == nil {
 		return nil
 	}
-	rows, err := s.Store.Query(ctx, `SELECT id, stack_id, domains_json, upstream_addrs_json, enable_tls, challenge_type, dns_provider FROM proxy_routes`)
+	rows, err := s.Store.Query(ctx, `
+		SELECT r.id, r.stack_id, COALESCE(st.name, ''), r.domains_json, r.upstream_addrs_json, r.enable_tls, r.challenge_type, r.dns_provider,
+		       COALESCE(p.geo_region, ''), COALESCE(p.lb_policy, ''), COALESCE(p.health_path, ''), COALESCE(p.health_interval_sec, 0), COALESCE(p.failover_addrs_json, '[]')
+		FROM proxy_routes r
+		LEFT JOIN stacks st ON st.id = r.stack_id
+		LEFT JOIN proxy_route_policies p ON p.route_id = r.id
+		WHERE COALESCE(st.node_id, '') IN ('', 'local-node')`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	type routeRow struct {
+		id, stackID, stackName, domJ, upJ, chType, dnsP string
+		tlsInt                                          int
+		geoRegion, lbPolicy, healthPath, failoverJ      string
+		healthIntervalSec                               int
+	}
+	var scanned []routeRow
 	for rows.Next() {
-		var id, stackID, domJ, upJ, chType, dnsP string
-		var tlsInt int
-		if err := rows.Scan(&id, &stackID, &domJ, &upJ, &tlsInt, &chType, &dnsP); err != nil {
+		var rr routeRow
+		if err := rows.Scan(
+			&rr.id, &rr.stackID, &rr.stackName, &rr.domJ, &rr.upJ, &rr.tlsInt, &rr.chType, &rr.dnsP,
+			&rr.geoRegion, &rr.lbPolicy, &rr.healthPath, &rr.healthIntervalSec, &rr.failoverJ,
+		); err != nil {
 			continue
 		}
-		var doms, ups []string
-		_ = json.Unmarshal([]byte(domJ), &doms)
-		_ = json.Unmarshal([]byte(upJ), &ups)
+		scanned = append(scanned, rr)
+	}
+	rerr := rows.Err()
+	_ = rows.Close()
+	for _, rr := range scanned {
+		var doms, ups, failovers []string
+		_ = json.Unmarshal([]byte(rr.domJ), &doms)
+		_ = json.Unmarshal([]byte(rr.upJ), &ups)
+		_ = json.Unmarshal([]byte(rr.failoverJ), &failovers)
+		routeID := rr.stackName
+		if routeID == "" {
+			routeID = rr.id
+		}
 		spec := proxy.RouteSpec{
-			RouteID:       id,
-			Domains:       doms,
-			UpstreamAddrs: ups,
-			EnableTLS:     tlsInt == 1,
-			ChallengeType: chType,
-			DNSProvider:   dnsP,
+			RouteID:           routeID,
+			Domains:           doms,
+			UpstreamAddrs:     ups,
+			EnableTLS:         rr.tlsInt == 1,
+			ChallengeType:     rr.chType,
+			DNSProvider:       rr.dnsP,
+			GeoRegion:         rr.geoRegion,
+			LBPolicy:          rr.lbPolicy,
+			HealthCheckPath:   rr.healthPath,
+			HealthIntervalSec: rr.healthIntervalSec,
+			FailoverAddrs:     failovers,
 		}
 		if err := s.LocalAgent.Proxy.ApplyRoute(ctx, spec); err != nil {
-			log.Printf("warning: replay proxy route %s (%s): %v", id, stackID, err)
+			log.Printf("warning: replay proxy route %s (%s): %v", rr.id, rr.stackID, err)
 		}
 	}
-	return rows.Err()
+	return rerr
 }
 
 // SavePersistedOIDC stores OIDC provider configuration in DB with MasterKEK-sealed client_secret.

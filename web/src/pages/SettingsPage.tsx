@@ -100,10 +100,53 @@ export function SettingsPage({ orgId }: Props) {
     queryKey: ['api_tokens'],
     queryFn: () => apiFetch<APITokenItem[]>('/api/v1/tokens'),
   });
+  const sysStatusQ = useQuery({
+    queryKey: ['system_status'],
+    queryFn: () =>
+      apiFetch<{
+        version: string;
+        go_version: string;
+        os: string;
+        arch: string;
+        num_cpu: number;
+        goroutines: number;
+        heap_alloc_mb: number;
+        sys_memory_mb: number;
+        uptime_sec: number;
+        db_driver: string;
+        stacks_dir: string;
+        kek_configured: boolean;
+        connected_agents: number;
+        counts: Record<string, number>;
+      }>('/api/v1/system/status'),
+    retry: false,
+  });
+  const postureQ = useQuery({
+    queryKey: ['security_posture', orgId],
+    queryFn: () =>
+      apiFetch<{
+        org_id: string;
+        score: number;
+        max_score: number;
+        grade: string;
+        checked_at: number;
+        checks: Array<{
+          id: string;
+          title: string;
+          status: 'pass' | 'warn' | 'fail' | string;
+          earned: number;
+          max: number;
+          detail: string;
+          remediation?: string;
+        }>;
+      }>(`/api/v1/security/posture?org_id=${encodeURIComponent(orgId)}`),
+    enabled: !!orgId,
+    retry: false,
+  });
   const notifQ = useQuery({
     queryKey: ['notifications', orgId],
     queryFn: () =>
-      apiFetch<Array<{ id: string; kind: string; name: string; target_url: string }>>(
+      apiFetch<Array<{ id: string; kind: string; name: string; target_url: string; enabled: boolean }>>(
         `/api/v1/notifications?org_id=${encodeURIComponent(orgId)}`
       ),
     enabled: !!orgId,
@@ -112,6 +155,10 @@ export function SettingsPage({ orgId }: Props) {
     queryKey: ['swarm'],
     queryFn: () => apiFetch<{ enabled: boolean; live_restore_enabled: boolean; conflict_warning?: string }>('/api/v1/swarm/status'),
   });
+
+  useEffect(() => {
+    setIacHCL('');
+  }, [orgId]);
 
   useEffect(() => {
     if (!oidcQ.data) return;
@@ -171,6 +218,34 @@ export function SettingsPage({ orgId }: Props) {
       void usersQ.refetch();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update RBAC binding');
+    }
+  }
+
+  async function revokeRoleBinding(bindingId: string, role: string) {
+    if (!window.confirm(`Revoke RBAC binding (${role})?`)) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/rbac/bindings/${encodeURIComponent(bindingId)}`, { method: 'DELETE' });
+      setStatusMsg(`Revoked RBAC role binding (${role}).`);
+      void usersQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke RBAC binding');
+    }
+  }
+
+  async function toggleNotif(id: string, nextEnabled: boolean) {
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      setStatusMsg(`Notification channel ${nextEnabled ? 'enabled' : 'paused'}.`);
+      void notifQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to toggle notification channel');
     }
   }
 
@@ -298,6 +373,7 @@ export function SettingsPage({ orgId }: Props) {
     setStatusMsg('');
     try {
       await apiFetch(`/api/v1/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (bindUserId === id) setBindUserId('');
       setStatusMsg(`Deleted user "${email}".`);
       void usersQ.refetch();
     } catch (err) {
@@ -357,6 +433,7 @@ export function SettingsPage({ orgId }: Props) {
       if (orgId) qs.set('org_id', orgId);
       if (auditActionFilter.trim()) qs.set('action', auditActionFilter.trim());
       const resp = await fetch(`/api/v1/audit?${qs.toString()}`, {
+        credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}: failed to export CSV`);
@@ -382,6 +459,7 @@ export function SettingsPage({ orgId }: Props) {
       const token = localStorage.getItem('seaport_token');
       const qs = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
       const resp = await fetch(`/api/v1/iac/export${qs}`, {
+        credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!resp.ok) {
@@ -412,6 +490,30 @@ export function SettingsPage({ orgId }: Props) {
     URL.revokeObjectURL(url);
   }
 
+  async function downloadOrgSnapshot() {
+    if (!orgId) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const snap = await apiFetch<{ organization?: { slug?: string } }>(
+        `/api/v1/orgs/${encodeURIComponent(orgId)}/snapshot`
+      );
+      const slug = snap.organization?.slug || orgId.slice(0, 8);
+      const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `seaport-org-${slug}-snapshot.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatusMsg(`Exported sanitized control-plane snapshot seaport-org-${slug}-snapshot.json.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export organization snapshot');
+    }
+  }
+
   const promScrapeSnippet = [
     'scrape_configs:',
     '  - job_name: compose-seaport',
@@ -433,12 +535,66 @@ export function SettingsPage({ orgId }: Props) {
       {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
       {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
 
+      {orgId && (
+        <div className="seaport-card space-y-4 p-5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Shield className="h-4 w-4 text-emerald-400" /> Security &amp; Compliance Posture Scorecard
+            </div>
+            <div className="flex items-center gap-2">
+              {postureQ.data && (
+                <span className={`rounded-full px-3 py-1 font-mono font-bold ${
+                  postureQ.data.score >= 80
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : postureQ.data.score >= 60
+                      ? 'bg-amber-500/15 text-amber-300'
+                      : 'bg-rose-500/15 text-rose-300'
+                }`}>
+                  Grade {postureQ.data.grade} • {postureQ.data.score} / {postureQ.data.max_score}
+                </span>
+              )}
+              <button type="button" onClick={() => void postureQ.refetch()} className="seaport-btn-secondary py-1 text-[11px]">
+                Re-run Audit
+              </button>
+            </div>
+          </div>
+          {postureQ.isError ? (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+              Admin permission (org_admin or superadmin) required to inspect organization security posture.
+            </div>
+          ) : postureQ.data ? (
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-4">
+              {postureQ.data.checks.map((chk) => (
+                <div key={chk.id} className="space-y-1 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200">{chk.title}</span>
+                    <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] uppercase ${
+                      chk.status === 'pass'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : chk.status === 'warn'
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'bg-rose-500/15 text-rose-300'
+                    }`}>
+                      {chk.status} ({chk.earned}/{chk.max})
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">{chk.detail}</div>
+                  {chk.remediation && <div className="text-[11px] text-cyan-300">{chk.remediation}</div>}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-slate-500">Auditing security posture...</div>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-4 p-5 text-xs">
           <div className="flex items-center gap-2 text-sm font-semibold"><Users className="h-4 w-4 text-cyan-400" /> {t.settings.users}</div>
           {usersQ.isError ? (
             <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
-              {usersQ.error instanceof Error && usersQ.error.message.includes('403')
+              {usersQ.error instanceof Error && /superadmin|forbidden|403/i.test(usersQ.error.message)
                 ? 'Superadmin permission required to manage users and global RBAC bindings.'
                 : usersQ.error instanceof Error
                 ? usersQ.error.message
@@ -478,8 +634,16 @@ export function SettingsPage({ orgId }: Props) {
                       <span>{u.email}</span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {userBindings.map((b) => (
-                          <span key={b.id} className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
+                          <span key={b.id} className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
                             {b.role} ({b.org_id === '*' ? 'global' : b.org_id.slice(0, 8)})
+                            <button
+                              type="button"
+                              onClick={() => void revokeRoleBinding(b.id, b.role)}
+                              className="text-slate-400 hover:text-rose-400"
+                              title="Revoke RBAC binding"
+                            >
+                              ×
+                            </button>
                           </span>
                         ))}
                         <span className="text-cyan-300">{u.is_superadmin ? 'superadmin' : 'scoped'}</span>
@@ -519,6 +683,17 @@ export function SettingsPage({ orgId }: Props) {
                 <span>[{c.kind}] {c.name}</span>
                 <div className="flex items-center gap-2">
                   <span className="max-w-[200px] truncate text-slate-500">{c.target_url}</span>
+                  <button
+                    type="button"
+                    onClick={() => void toggleNotif(c.id, !c.enabled)}
+                    className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                      c.enabled
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                        : 'border-slate-700 bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {c.enabled ? 'Active' : 'Paused'}
+                  </button>
                   <button
                     type="button"
                     disabled={testingChannelId === c.id}
@@ -747,6 +922,9 @@ export function SettingsPage({ orgId }: Props) {
             <button type="button" onClick={() => void downloadIaCHCL()} disabled={iacLoading} className="seaport-btn-primary">
               Download .tf
             </button>
+            <button type="button" onClick={() => void downloadOrgSnapshot()} disabled={!orgId} className="seaport-btn-secondary disabled:opacity-50">
+              Download Org Snapshot (.json)
+            </button>
           </div>
         </div>
         <div className="text-slate-400">
@@ -793,6 +971,52 @@ export function SettingsPage({ orgId }: Props) {
           </div>
           <pre className="overflow-auto rounded border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-cyan-300">{promScrapeSnippet}</pre>
         </div>
+      </div>
+
+      <div className="seaport-card space-y-4 p-5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Shield className="h-4 w-4 text-cyan-400" /> Control Plane Runtime &amp; System Footprint
+          </div>
+          <button type="button" onClick={() => void sysStatusQ.refetch()} className="seaport-btn-secondary py-1 text-[11px]">
+            Refresh Status
+          </button>
+        </div>
+        {sysStatusQ.isError ? (
+          <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+            Admin permission (org_admin or superadmin) required to inspect Control Plane runtime metrics.
+          </div>
+        ) : sysStatusQ.data ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
+              {[
+                ['Version', `v${sysStatusQ.data.version}`],
+                ['Go Runtime', `${sysStatusQ.data.go_version} (${sysStatusQ.data.os}/${sysStatusQ.data.arch})`],
+                ['Heap Alloc', `${sysStatusQ.data.heap_alloc_mb} MB`],
+                ['Sys Memory', `${sysStatusQ.data.sys_memory_mb} MB`],
+                ['Goroutines', String(sysStatusQ.data.goroutines)],
+                ['Connected Agents', String(sysStatusQ.data.connected_agents)],
+              ].map(([label, val]) => (
+                <div key={label} className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="text-[10px] uppercase text-slate-500">{label}</div>
+                  <div className="mt-1 truncate font-mono font-semibold text-slate-200">{val}</div>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(sysStatusQ.data.counts || {}).map(([k, v]) => (
+                <span key={k} className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                  {k}: <strong className="text-cyan-300">{v}</strong>
+                </span>
+              ))}
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] text-slate-400">
+                uptime: {sysStatusQ.data.uptime_sec}s | kek: {sysStatusQ.data.kek_configured ? 'configured' : 'ephemeral'}
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="text-slate-500">Loading runtime telemetry...</div>
+        )}
       </div>
     </div>
   );

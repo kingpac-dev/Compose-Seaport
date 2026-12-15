@@ -27,6 +27,7 @@ export function TopologyGraph({ graph, height = '380px' }: TopologyGraphProps) {
 
   useEffect(() => {
     let cancelled = false;
+    let rafId = 0;
     const rawNodes = graph?.nodes ?? [];
     const nodeIds = new Set(rawNodes.map((n) => n.id));
     const rawEdges = (graph?.edges ?? []).filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target));
@@ -110,7 +111,7 @@ export function TopologyGraph({ graph, height = '380px' }: TopologyGraphProps) {
 
       setNodes(rfNodes);
       setEdges(rfEdges);
-      requestAnimationFrame(() => {
+      rafId = requestAnimationFrame(() => {
         rfRef.current?.fitView({ padding: 0.18 });
       });
     }
@@ -123,6 +124,7 @@ export function TopologyGraph({ graph, height = '380px' }: TopologyGraphProps) {
     }
     return () => {
       cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, [graph, setNodes, setEdges]);
 

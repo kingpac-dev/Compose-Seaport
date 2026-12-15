@@ -143,16 +143,16 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, claims *a
 		}
 		hasAdmin := false
 		for _, b := range bindings {
-			if b.Role == "superadmin" {
+			if b.Role == "superadmin" && (b.OrgID == "*" || b.OrgID == "") {
 				isGlobalAdmin = true
 				hasAdmin = true
 				break
 			}
-			if b.Role == "org_admin" {
+			if b.Role == "org_admin" && b.ProjectID == "*" && b.EnvID == "*" {
 				hasAdmin = true
 				if b.OrgID == "*" {
 					isGlobalAdmin = true
-				} else {
+				} else if b.OrgID != "" {
 					allowedOrgs[b.OrgID] = true
 				}
 			}
@@ -167,7 +167,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, claims *a
 		id, orgID, name, status string
 	}
 	var nodes []nodeMeta
-	nRows, err := s.Store.Query(r.Context(), `SELECT id, org_id, name, status FROM nodes`)
+	nRows, err := s.Store.Query(r.Context(), `
+		SELECT n.id, n.org_id, n.name, CASE WHEN nm.node_id IS NOT NULL THEN 'maintenance' ELSE n.status END
+		FROM nodes n
+		LEFT JOIN node_maintenance nm ON nm.node_id = n.id`)
 	if err == nil {
 		for nRows.Next() {
 			var nm nodeMeta
@@ -202,7 +205,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, claims *a
 
 	jobCounts := map[string]int{}
 	if isGlobalAdmin {
-		jRows, jErr := s.Store.Query(r.Context(), `SELECT state, COUNT(*) FROM jobs GROUP BY state`)
+		jRows, jErr := s.Store.Query(r.Context(), `SELECT state, COUNT(*) FROM job_queue_leases GROUP BY state`)
 		if jErr == nil {
 			for jRows.Next() {
 				var st string
@@ -212,6 +215,22 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, claims *a
 				}
 			}
 			_ = jRows.Close()
+		}
+	} else {
+		for oid := range allowedOrgs {
+			jRows, jErr := s.Store.Query(r.Context(),
+				`SELECT j.state, COUNT(*) FROM job_queue_leases j JOIN nodes n ON n.id = j.server_partition WHERE n.org_id = ? GROUP BY j.state`, oid,
+			)
+			if jErr == nil {
+				for jRows.Next() {
+					var st string
+					var cnt int
+					if scanErr := jRows.Scan(&st, &cnt); scanErr == nil {
+						jobCounts[st] += cnt
+					}
+				}
+				_ = jRows.Close()
+			}
 		}
 	}
 

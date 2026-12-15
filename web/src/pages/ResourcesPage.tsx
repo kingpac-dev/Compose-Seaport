@@ -1,7 +1,7 @@
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, Check, Copy, Download, FileCode2, FolderOpen, Globe, Network, Play, Plus, RotateCw, ShieldAlert, Sparkles, Square, Terminal, Trash2 } from 'lucide-react';
-import { apiFetch, type ContainerStatsSummary, type DiagnosticsReport, type EndpointItem, type K8sDeploymentItem, type K8sNamespaceItem, type K8sPodItem } from '../api/client';
+import { apiFetch, type ContainerStatsSummary, type DiagnosticsReport, type EndpointItem, type K8sDeploymentItem, type K8sNamespaceItem, type K8sPodItem, type K8sServiceItem } from '../api/client';
 import { copyToClipboard } from '../api/clipboard';
 import { VirtualizedLogViewer } from '../components/VirtualizedLogViewer';
 import { useI18n } from '../i18n';
@@ -43,9 +43,12 @@ interface Props {
 export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectEndpoint, onManageEndpoints }: Props) {
   const { t } = useI18n();
   const [tab, setTab] = useState<'containers' | 'images' | 'volumes' | 'networks' | 'events' | 'audit'>('containers');
-  const [k8sTab, setK8sTab] = useState<'namespaces' | 'pods' | 'deployments'>('pods');
+  const [k8sTab, setK8sTab] = useState<'namespaces' | 'pods' | 'deployments' | 'services'>('pods');
   const [scaleInputs, setScaleInputs] = useState<Record<string, string>>({});
   const [scalingDepKey, setScalingDepKey] = useState('');
+  const [showK8sApply, setShowK8sApply] = useState(false);
+  const [k8sApplyYAML, setK8sApplyYAML] = useState("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\n  namespace: default\ndata:\n  LOG_LEVEL: info\n");
+  const [k8sApplying, setK8sApplying] = useState(false);
   const [uploadName, setUploadName] = useState('');
   const [uploadContent, setUploadContent] = useState('');
   const [ctrDiagReport, setCtrDiagReport] = useState<DiagnosticsReport | null>(null);
@@ -71,8 +74,14 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
   const epId = activeEndpoint?.id || '';
   const epQS = epId ? `?endpoint_id=${encodeURIComponent(epId)}` : '';
   const isK8s = activeEndpoint?.env_type === 'kubernetes';
+  const terminalUnsupported = Boolean(
+    activeEndpoint?.portainer_conn_id ||
+      (activeEndpoint?.node_id && activeEndpoint.node_id !== 'local-node')
+  );
+  const asyncSeqRef = useRef(0);
 
   useEffect(() => {
+    asyncSeqRef.current += 1;
     setInspectId('');
     setInspectMode('');
     setInspectJSON('');
@@ -80,6 +89,7 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     setArchivePath('/');
     setArchiveRes(null);
     setScanResult(null);
+    setK8sNamespace('');
     setK8sPodLogs(null);
     setErrorMsg('');
     setStatusMsg('');
@@ -136,6 +146,14 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     },
     enabled: isK8s && !!epId && k8sTab === 'deployments',
   });
+  const k8sSvcsQ = useQuery({
+    queryKey: ['k8s_services', epId, k8sNamespace],
+    queryFn: () => {
+      const qs = k8sNamespace ? `?namespace=${encodeURIComponent(k8sNamespace)}` : '';
+      return apiFetch<{ items: K8sServiceItem[]; k8s_error?: string }>(`/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/services${qs}`);
+    },
+    enabled: isK8s && !!epId && k8sTab === 'services',
+  });
   const eventsQ = useQuery({
     queryKey: ['events', epId],
     queryFn: () =>
@@ -171,6 +189,7 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
   }
 
   async function openInspect(cid: string) {
+    const seq = ++asyncSeqRef.current;
     setInspectId(cid);
     setInspectMode('inspect');
     setInspectJSON('');
@@ -180,8 +199,10 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       const data = await apiFetch<unknown>(
         `/api/v1/resources/containers/${encodeURIComponent(cid)}/inspect${epQS}`
       );
+      if (asyncSeqRef.current !== seq) return;
       setInspectJSON(JSON.stringify(data, null, 2));
     } catch (err) {
+      if (asyncSeqRef.current !== seq) return;
       setErrorMsg(err instanceof Error ? err.message : 'Failed to inspect container');
     }
   }
@@ -210,6 +231,7 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
   }
 
   async function openContainerLogs(cid: string) {
+    const seq = ++asyncSeqRef.current;
     setInspectId(cid);
     setInspectMode('logs');
     setCtrDiagReport(null);
@@ -217,8 +239,10 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     if (epId && (activeEndpoint?.portainer_conn_id || activeEndpoint?.connect_mode !== 'socket')) {
       try {
         const res = await apiFetch<{ logs: string }>(`/api/v1/endpoints/${encodeURIComponent(epId)}/docker/containers/${encodeURIComponent(cid)}/logs?tail=200`);
+        if (asyncSeqRef.current !== seq) return;
         setPortainerLogs(res.logs || '');
       } catch (err) {
+        if (asyncSeqRef.current !== seq) return;
         setPortainerLogs('');
         setErrorMsg(err instanceof Error ? err.message : 'Failed to load remote container logs');
       }
@@ -228,6 +252,7 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
   }
 
   async function browseFiles(cid: string, p: string) {
+    const seq = ++asyncSeqRef.current;
     const norm = normalizeArchivePath(p);
     setInspectId(cid);
     setInspectMode('files');
@@ -237,8 +262,10 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       const qs = new URLSearchParams({ path: norm });
       if (epId) qs.set('endpoint_id', epId);
       const res = await apiFetch<typeof archiveRes>(`/api/v1/resources/containers/${encodeURIComponent(cid)}/files?${qs.toString()}`);
+      if (asyncSeqRef.current !== seq) return;
       setArchiveRes(res);
     } catch (err) {
+      if (asyncSeqRef.current !== seq) return;
       setErrorMsg(err instanceof Error ? err.message : 'Failed to browse container archive');
     }
   }
@@ -427,7 +454,7 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                   <option key={ns.name} value={ns.name}>{ns.name}</option>
                 ))}
               </select>
-              {(['pods', 'deployments', 'namespaces'] as const).map((kt) => (
+              {(['pods', 'deployments', 'services', 'namespaces'] as const).map((kt) => (
                 <button
                   key={kt}
                   type="button"
@@ -439,13 +466,64 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                   {kt}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={() => setShowK8sApply((v) => !v)}
+                className="seaport-btn-primary py-1 text-xs"
+              >
+                <Plus className="h-3.5 w-3.5" /> Apply YAML
+              </button>
             </div>
           </div>
 
+          {showK8sApply && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setErrorMsg('');
+                setStatusMsg('');
+                setK8sApplying(true);
+                try {
+                  const res = await apiFetch<{ results: Array<{ kind: string; namespace?: string; name: string; action: string }> }>(
+                    `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/apply`,
+                    { method: 'POST', body: JSON.stringify({ namespace: k8sNamespace || 'default', manifest_yaml: k8sApplyYAML }) }
+                  );
+                  const summary = (res.results || []).map((r) => `${r.kind}/${r.name} (${r.action})`).join(', ');
+                  setStatusMsg(`Applied Kubernetes manifest(s): ${summary}`);
+                  setShowK8sApply(false);
+                  void k8sNsQ.refetch();
+                  void k8sPodsQ.refetch();
+                  void k8sDepsQ.refetch();
+                  void k8sSvcsQ.refetch();
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : 'Failed to apply Kubernetes YAML');
+                } finally {
+                  setK8sApplying(false);
+                }
+              }}
+              className="space-y-2 rounded-lg border border-cyan-500/30 bg-slate-950 p-3"
+            >
+              <div className="flex items-center justify-between text-xs text-slate-300">
+                <span className="font-semibold">Apply Multi-Document Kubernetes YAML (Namespace, ConfigMap, Service, Pod, Deployment, StatefulSet, Ingress, CronJob)</span>
+                <button type="button" onClick={() => setShowK8sApply(false)} className="text-slate-400 hover:text-slate-200">Close</button>
+              </div>
+              <textarea
+                className="seaport-input h-36 font-mono text-xs"
+                required
+                value={k8sApplyYAML}
+                onChange={(e) => setK8sApplyYAML(e.target.value)}
+              />
+              <button type="submit" disabled={k8sApplying} className="seaport-btn-primary py-1.5 text-xs disabled:opacity-50">
+                {k8sApplying ? 'Applying...' : 'Apply to Cluster'}
+              </button>
+            </form>
+          )}
+
           {errorMsg && <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2.5 text-rose-200">{errorMsg}</div>}
-          {(k8sNsQ.data?.k8s_error || k8sPodsQ.data?.k8s_error || k8sDepsQ.data?.k8s_error) && (
+          {statusMsg && <div className="rounded border border-cyan-500/30 bg-cyan-500/10 p-2.5 text-cyan-200">{statusMsg}</div>}
+          {(k8sNsQ.data?.k8s_error || k8sPodsQ.data?.k8s_error || k8sDepsQ.data?.k8s_error || k8sSvcsQ.data?.k8s_error) && (
             <div className="rounded border border-amber-500/30 bg-amber-500/10 p-2.5 text-amber-200">
-              {k8sNsQ.data?.k8s_error || k8sPodsQ.data?.k8s_error || k8sDepsQ.data?.k8s_error}
+              {k8sNsQ.data?.k8s_error || k8sPodsQ.data?.k8s_error || k8sDepsQ.data?.k8s_error || k8sSvcsQ.data?.k8s_error}
             </div>
           )}
 
@@ -622,6 +700,38 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
               </table>
             </div>
           )}
+
+          {k8sTab === 'services' && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="py-2">Service</th>
+                    <th>Namespace</th>
+                    <th>Type</th>
+                    <th>Cluster IP</th>
+                    <th>Ports</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(k8sSvcsQ.data?.items || []).map((svc) => (
+                    <tr key={`${svc.namespace}/${svc.name}`} className="border-b border-slate-900">
+                      <td className="py-2 font-mono font-semibold text-slate-200">{svc.name}</td>
+                      <td className="text-cyan-300">{svc.namespace}</td>
+                      <td><span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">{svc.type || 'ClusterIP'}</span></td>
+                      <td className="font-mono text-slate-300">{svc.cluster_ip || '-'}</td>
+                      <td className="font-mono text-emerald-300">{(svc.ports || []).join(', ') || '-'}</td>
+                    </tr>
+                  ))}
+                  {(k8sSvcsQ.data?.items || []).length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="py-4 text-center text-slate-500">No Kubernetes services found in this namespace.</td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       ) : (
         <>
@@ -690,7 +800,15 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                       <button type="button" onClick={() => openContainerLogs(c.id)} className="seaport-btn-secondary px-2 py-1">Logs</button>
                       <button type="button" onClick={() => { setInspectId(c.id); setInspectMode('stats'); }} title="Live Stats" className="seaport-btn-secondary px-2 py-1"><Activity className="h-3 w-3 text-emerald-400" /></button>
                       <button type="button" onClick={() => openInspect(c.id)} title="Inspect JSON" className="seaport-btn-secondary px-2 py-1"><FileCode2 className="h-3 w-3 text-sky-400" /></button>
-                      <button type="button" onClick={() => { setInspectId(c.id); setInspectMode('terminal'); }} title="Terminal" className="seaport-btn-secondary px-2 py-1"><Terminal className="h-3 w-3" /></button>
+                      <button
+                        type="button"
+                        disabled={terminalUnsupported}
+                        onClick={() => { setInspectId(c.id); setInspectMode('terminal'); }}
+                        title={terminalUnsupported ? 'Interactive PTY terminal requires a local socket or direct TCP Docker API endpoint' : 'Terminal'}
+                        className="seaport-btn-secondary px-2 py-1 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Terminal className="h-3 w-3" />
+                      </button>
                       <button type="button" onClick={() => browseFiles(c.id, '/')} title="Files" className="seaport-btn-secondary px-2 py-1"><FolderOpen className="h-3 w-3" /></button>
                       <button type="button" onClick={() => actContainer(c.id, 'remove')} title="Remove" className="seaport-btn-secondary px-2 py-1 text-rose-300"><Trash2 className="h-3 w-3" /></button>
                     </td>
@@ -712,19 +830,19 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="text-slate-400">CPU Usage</div>
-                    <div className="mt-1 text-xl font-bold text-cyan-300">{statsQ.data.cpu_percent.toFixed(2)}%</div>
+                    <div className="mt-1 text-xl font-bold text-cyan-300">{Number(statsQ.data.cpu_percent ?? 0).toFixed(2)}%</div>
                   </div>
                   <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="text-slate-400">Memory Usage</div>
                     <div className="mt-1 text-xl font-bold text-emerald-300">
-                      {(statsQ.data.mem_usage_bytes / (1024 * 1024)).toFixed(1)} MB
-                      <span className="ml-1.5 text-xs font-normal text-slate-400">({statsQ.data.mem_percent.toFixed(1)}%)</span>
+                      {(Number(statsQ.data.mem_usage_bytes ?? 0) / (1024 * 1024)).toFixed(1)} MB
+                      <span className="ml-1.5 text-xs font-normal text-slate-400">({Number(statsQ.data.mem_percent ?? 0).toFixed(1)}%)</span>
                     </div>
                   </div>
                   <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="text-slate-400">Network I/O</div>
                     <div className="mt-1 font-mono text-sm font-semibold text-sky-300">
-                      RX {(statsQ.data.net_rx_bytes / 1024).toFixed(1)} KB / TX {(statsQ.data.net_tx_bytes / 1024).toFixed(1)} KB
+                      RX {(Number(statsQ.data.net_rx_bytes ?? 0) / 1024).toFixed(1)} KB / TX {(Number(statsQ.data.net_tx_bytes ?? 0) / 1024).toFixed(1)} KB
                     </div>
                   </div>
                 </div>
@@ -1089,7 +1207,9 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                 <tbody className="divide-y divide-slate-800/70">
                   {(hostAuditQ.data?.log_drivers || []).map((row) => (
                     <tr key={row.container_id}>
-                      <td className="py-2 font-mono text-cyan-300">{row.container_id.slice(0, 12)}</td>
+                      <td className="py-2 font-mono text-cyan-300">
+                        {/^[a-f0-9]{64}$/i.test(row.container_id) ? row.container_id.slice(0, 12) : row.container_id}
+                      </td>
                       <td className="font-mono">{row.driver || '-'}</td>
                       <td className="font-mono">{row.max_size || 'unbounded'}</td>
                       <td>

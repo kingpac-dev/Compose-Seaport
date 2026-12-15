@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/Dockerfile.seaport
-    image: ghcr.io/kingpac-dev/compose-seaport:latest
+    image: ghcr.io/kingpac-dev/compose-seaport:${SEAPORT_IMAGE_TAG:-latest}
     container_name: compose-seaport
     restart: unless-stopped
     environment:
@@ -20,6 +20,8 @@ services:
       SEAPORT_DEFAULT_PROXY: caddy
       SEAPORT_ALLOW_PRIVATE_URLS: ${SEAPORT_ALLOW_PRIVATE_URLS:-true}
     ports:
+      - "80:80"
+      - "443:443"
       - "8080:8080"
       - "8443:8443"
     volumes:

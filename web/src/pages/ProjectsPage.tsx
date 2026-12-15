@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, Check, Copy, GitBranch, KeyRound, Plus, RefreshCw, Trash2, XCircle } from 'lucide-react';
-import { apiFetch, type GitSourceItem, type ProxyRouteItem, type StackItem } from '../api/client';
+import { apiFetch, type Environment, type GitSourceItem, type Project, type ProxyRouteItem, type StackItem } from '../api/client';
 import { copyToClipboard } from '../api/clipboard';
 import { useI18n } from '../i18n';
 
@@ -49,13 +49,58 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
   const [pxHealthPath, setPxHealthPath] = useState('/healthz');
   const [pxFailoverAddrs, setPxFailoverAddrs] = useState('');
 
+  const [maxStacksInput, setMaxStacksInput] = useState('');
+  const [savingQuota, setSavingQuota] = useState(false);
+
   const orgQS = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+
+  const quotasQ = useQuery({
+    queryKey: ['org_quotas', orgId],
+    queryFn: () =>
+      apiFetch<{
+        org_id: string;
+        org_name: string;
+        org_slug: string;
+        max_stacks: number;
+        current_stacks: number;
+        utilization_pct: number;
+        projects: number;
+        environments: number;
+        nodes: number;
+        endpoints: number;
+        secrets: number;
+      }>(`/api/v1/orgs/${encodeURIComponent(orgId)}/quotas`),
+    enabled: !!orgId,
+  });
+
+  useEffect(() => {
+    setMaxStacksInput(quotasQ.data?.max_stacks != null ? String(quotasQ.data.max_stacks) : '');
+  }, [orgId, quotasQ.data?.max_stacks]);
+
+  const projectsQ = useQuery({
+    queryKey: ['projects', orgId, 'manage'],
+    queryFn: () => apiFetch<Project[]>(`/api/v1/projects?org_id=${encodeURIComponent(orgId)}`),
+    enabled: !!orgId,
+  });
+
+  useEffect(() => {
+    setMaxStacksInput(quotasQ.data?.max_stacks != null ? String(quotasQ.data.max_stacks) : '');
+  }, [orgId, quotasQ.data?.max_stacks]);
+  const envsQ = useQuery({
+    queryKey: ['envs', projectId, 'manage'],
+    queryFn: () => apiFetch<Environment[]>(`/api/v1/environments?project_id=${encodeURIComponent(projectId)}`),
+    enabled: !!projectId,
+  });
 
   const secretsQ = useQuery({
     queryKey: ['secrets', orgId],
     queryFn: () => apiFetch<Array<{ id: string; scope_type: string; key_name: string; key_version: number }>>(`/api/v1/secrets?org_id=${encodeURIComponent(orgId)}`),
     enabled: !!orgId,
   });
+
+  useEffect(() => {
+    setMaxStacksInput(quotasQ.data?.max_stacks != null ? String(quotasQ.data.max_stacks) : '');
+  }, [orgId, quotasQ.data?.max_stacks]);
   const stacksQ = useQuery({ queryKey: ['stacks', orgId], queryFn: () => apiFetch<StackItem[]>(`/api/v1/stacks${orgQS}`) });
   const routesQ = useQuery({
     queryKey: ['proxy_routes', orgId],
@@ -122,6 +167,37 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     }
   }
 
+  async function deleteProject(id: string, name: string) {
+    if (!window.confirm(`Delete project "${name}" and its empty environments? Blocked if active stacks exist.`)) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      setStatusMsg(`Deleted project "${name}".`);
+      await qc.invalidateQueries({ queryKey: ['projects'] });
+      await qc.invalidateQueries({ queryKey: ['projects_list'] });
+      await qc.invalidateQueries({ queryKey: ['envs'] });
+      await qc.invalidateQueries({ queryKey: ['org_quotas'] });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete project');
+    }
+  }
+
+  async function deleteEnvironment(id: string, name: string) {
+    if (!window.confirm(`Delete environment "${name}"? Blocked if active stacks exist.`)) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/environments/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      setStatusMsg(`Deleted environment "${name}".`);
+      await qc.invalidateQueries({ queryKey: ['envs'] });
+      await qc.invalidateQueries({ queryKey: ['envs_list'] });
+      await qc.invalidateQueries({ queryKey: ['org_quotas'] });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete environment');
+    }
+  }
+
   async function saveSecret(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg('');
@@ -138,6 +214,23 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
       void secretsQ.refetch();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save secret');
+    }
+  }
+
+  async function rotateOrgDEK() {
+    if (!orgId) return;
+    if (!window.confirm('Rotate this organization’s Envelope Tenant DEK? All secrets will be re-encrypted with fresh AES-256-GCM nonces cleanly.')) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ key_version: number; rotated_secrets: number }>(
+        `/api/v1/secrets/rotate-dek?org_id=${encodeURIComponent(orgId)}`,
+        { method: 'POST' }
+      );
+      setStatusMsg(`Vault DEK rotated to v${res.key_version} (${res.rotated_secrets} secret(s) re-encrypted).`);
+      void secretsQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to rotate org DEK');
     }
   }
 
@@ -285,6 +378,31 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     }
   }
 
+  async function updateOrgQuota(e: React.FormEvent) {
+    e.preventDefault();
+    if (!orgId) return;
+    const val = Number.parseInt(maxStacksInput || String(quotasQ.data?.max_stacks ?? 100), 10);
+    if (!Number.isFinite(val) || val < 1 || val > 10000) {
+      setErrorMsg('Max stacks must be between 1 and 10000.');
+      return;
+    }
+    setSavingQuota(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/orgs/${encodeURIComponent(orgId)}/quotas`, {
+        method: 'PUT',
+        body: JSON.stringify({ max_stacks: val }),
+      });
+      setStatusMsg(`Updated organization stack quota limit to ${val}.`);
+      await quotasQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update quota');
+    } finally {
+      setSavingQuota(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <h2 className="text-xl font-bold">{t.projects.title}</h2>
@@ -308,11 +426,100 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
             <button type="submit" disabled={!projectId} className="seaport-btn-secondary shrink-0 disabled:opacity-50"><Plus className="h-3.5 w-3.5" /> Env</button>
           </form>
         </div>
+        {((projectsQ.data || []).length > 0 || (envsQ.data || []).length > 0) && (
+          <div className="grid grid-cols-1 gap-3 border-t border-slate-800/80 pt-3 text-[11px] md:grid-cols-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-slate-400">Projects:</span>
+              {(projectsQ.data || []).map((p) => (
+                <span key={p.id} className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 text-slate-300">
+                  {p.name}
+                  <button type="button" onClick={() => void deleteProject(p.id, p.name)} className="text-slate-500 hover:text-rose-400" title={`Delete project ${p.name}`}>
+                    <XCircle className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-slate-400">Environments:</span>
+              {(envsQ.data || []).map((en) => (
+                <span key={en.id} className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5 text-slate-300">
+                  {en.name}
+                  <button type="button" onClick={() => void deleteEnvironment(en.id, en.name)} className="text-slate-500 hover:text-rose-400" title={`Delete environment ${en.name}`}>
+                    <XCircle className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
+
+      {orgId && quotasQ.data && (
+        <div className="seaport-card space-y-3 p-5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-sm">Organization Resource Quotas ({quotasQ.data.org_name})</div>
+            <div className="flex flex-wrap gap-2 font-mono text-[11px] text-slate-300">
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5">projects: {quotasQ.data.projects}</span>
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5">envs: {quotasQ.data.environments}</span>
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5">nodes: {quotasQ.data.nodes}</span>
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5">endpoints: {quotasQ.data.endpoints}</span>
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2 py-0.5">secrets: {quotasQ.data.secrets}</span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-[240px] flex-1 space-y-1.5">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-400">Managed Stacks Allocation</span>
+                <span className="font-mono font-semibold text-slate-200">
+                  {quotasQ.data.current_stacks} / {quotasQ.data.max_stacks} ({quotasQ.data.utilization_pct}%)
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className={`h-full transition-all ${
+                    quotasQ.data.utilization_pct >= 90
+                      ? 'bg-rose-500'
+                      : quotasQ.data.utilization_pct >= 70
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, quotasQ.data.utilization_pct))}%` }}
+                />
+              </div>
+            </div>
+            <form onSubmit={updateOrgQuota} className="flex items-center gap-2">
+              <label className="text-[11px] text-slate-400">Max Stacks</label>
+              <input
+                type="number"
+                min={1}
+                max={10000}
+                className="seaport-input w-24 py-1"
+                placeholder={String(quotasQ.data.max_stacks)}
+                value={maxStacksInput}
+                onChange={(e) => setMaxStacksInput(e.target.value)}
+              />
+              <button type="submit" disabled={savingQuota} className="seaport-btn-secondary py-1">
+                {savingQuota ? 'Saving...' : 'Update Quota'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-4 p-5">
-          <div className="flex items-center gap-2 font-semibold"><KeyRound className="h-4 w-4 text-cyan-400" /> {t.projects.vault}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold"><KeyRound className="h-4 w-4 text-cyan-400" /> {t.projects.vault}</div>
+            <button
+              type="button"
+              disabled={!orgId}
+              onClick={() => void rotateOrgDEK()}
+              className="seaport-btn-secondary py-1 text-[11px] text-amber-300 disabled:opacity-50"
+              title="Rotate Organization Tenant DEK & re-encrypt all secrets"
+            >
+              <RefreshCw className="h-3 w-3" /> Rotate DEK
+            </button>
+          </div>
           <form onSubmit={saveSecret} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
             <select className="seaport-input" value={secScope} onChange={(e) => setSecScope(e.target.value as 'org' | 'project' | 'env')}>
               <option value="org">org</option>
@@ -479,7 +686,11 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
                   <span className="text-slate-500">fifo={j.service_fifo_key}</span>
                   <div className="flex items-center gap-2">
                     <span className={`rounded px-2 py-0.5 ${
-                      j.state === 'failed' ? 'bg-rose-500/15 text-rose-300' : 'bg-slate-800 text-cyan-300'
+                      j.state === 'failed' || j.state === 'error'
+                        ? 'bg-rose-500/15 text-rose-300'
+                        : j.state === 'completed' || j.state === 'succeeded'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'bg-slate-800 text-cyan-300'
                     }`}>{j.state} (try {j.attempt})</span>
                     {(j.state === 'queued' || j.state === 'running') && (
                       <button

@@ -2,26 +2,114 @@
 @import "@xyflow/react/dist/style.css";
 @import "@xterm/xterm/css/xterm.css";
 
+:root {
+  --seaport-bg: #020617;
+  --seaport-surface: rgba(15, 23, 42, 0.72);
+  --seaport-surface-hover: rgba(15, 23, 42, 0.9);
+  --seaport-border: rgba(30, 41, 59, 0.92);
+  --seaport-accent: #06b6d4;
+}
+
 @layer base {
+  html {
+    color-scheme: dark;
+  }
+
   body {
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: var(--seaport-bg);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: rgba(2, 6, 23, 0.6);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(51, 65, 85, 0.75);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(6, 182, 212, 0.5);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
 
 @layer components {
+  .seaport-canvas {
+    background-color: #020617;
+    background-image:
+      radial-gradient(ellipse 80% 50% at 15% -10%, rgba(6, 182, 212, 0.09), transparent 60%),
+      radial-gradient(ellipse 65% 45% at 88% 0%, rgba(56, 189, 248, 0.06), transparent 55%);
+  }
+
+  .seaport-grid-bg {
+    background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+
   .seaport-card {
-    @apply rounded-xl border border-slate-800/80 bg-slate-900/75 backdrop-blur-sm shadow-lg;
+    @apply rounded-2xl border border-slate-800/90 bg-slate-900/70 backdrop-blur-md;
+    box-shadow:
+      0 10px 30px -12px rgba(2, 6, 23, 0.8),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.05);
+  }
+
+  .seaport-card-interactive {
+    @apply rounded-2xl border border-slate-800/90 bg-slate-900/70 backdrop-blur-md transition duration-200 hover:-translate-y-0.5 hover:border-cyan-500/40;
+    box-shadow:
+      0 10px 30px -12px rgba(2, 6, 23, 0.8),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.05);
   }
 
   .seaport-input {
-    @apply w-full rounded-lg border border-slate-700 bg-slate-950/90 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500;
+    @apply w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/30;
   }
 
   .seaport-btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-cyan-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 shadow-sm shadow-cyan-500/20 transition hover:from-cyan-300 hover:to-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .seaport-btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-700/80 disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-800/70 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50 disabled:cursor-not-allowed disabled:opacity-50;
   }
+
+  .seaport-badge-ok {
+    @apply inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300;
+  }
+
+  .seaport-badge-warn {
+    @apply inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300;
+  }
+
+  .seaport-badge-err {
+    @apply inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-medium text-rose-300;
+  }
+
+  .seaport-badge-info {
+    @apply inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-300;
+  }
+
+  .seaport-kbd {
+    @apply rounded-md border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-300;
+  }
+
+  .seaport-pulse-dot {
+    @apply relative inline-flex h-2 w-2 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)];
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }

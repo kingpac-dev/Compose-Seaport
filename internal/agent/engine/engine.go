@@ -545,7 +545,10 @@ func (m *MobyEngine) ListRecentEvents(ctx context.Context, sinceMinutes int) ([]
 	since := fmt.Sprintf("%d", now.Add(-time.Duration(sinceMinutes)*time.Minute).Unix())
 	until := fmt.Sprintf("%d", now.Unix())
 
-	res := m.cli.Events(ctx, client.EventsListOptions{
+	evCtx, evCancel := context.WithCancel(ctx)
+	defer evCancel()
+
+	res := m.cli.Events(evCtx, client.EventsListOptions{
 		Since: since,
 		Until: until,
 	})

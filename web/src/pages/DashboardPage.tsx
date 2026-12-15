@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, Box, CheckCircle2, HardDrive, Layers, Network, Package, RefreshCw, Server } from 'lucide-react';
+import { Activity, ArrowRight, Box, CheckCircle2, Cpu, HardDrive, Layers, Network, Package, RefreshCw, Server } from 'lucide-react';
 import {
   apiFetch,
   type DiscoveredStack,
@@ -16,6 +16,7 @@ interface Props {
   projectSlug: string;
   activeEndpoint?: EndpointItem | null;
   onSelectStack: (id: string) => void;
+  onNavigate?: (page: string) => void;
 }
 
 interface DiscoverResponse {
@@ -24,11 +25,30 @@ interface DiscoverResponse {
   discovered_stacks?: DiscoveredStack[];
 }
 
-export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null, onSelectStack }: Props) {
+export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null, onSelectStack, onNavigate }: Props) {
   const { t } = useI18n();
   const [msg, setMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
   const [adoptingAll, setAdoptingAll] = useState(false);
+  const [fleetDrift, setFleetDrift] = useState<{
+    total: number;
+    in_sync: number;
+    drifted: number;
+    unreachable: number;
+    items: Array<{
+      stack_id: string;
+      stack_name: string;
+      project_slug: string;
+      node_id: string;
+      reachable: boolean;
+      drifted: boolean;
+      compose_drifted: boolean;
+      env_drifted: boolean;
+      latest_revision_num: number;
+      error?: string;
+    }>;
+  } | null>(null);
+  const [scanningDrift, setScanningDrift] = useState(false);
 
   const epId = activeEndpoint?.id || '';
   const epQS = epId ? `?endpoint_id=${encodeURIComponent(epId)}` : '';
@@ -83,6 +103,19 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
     queryKey: ['jobs', orgId],
     queryFn: () => apiFetch<Array<{ id: string; job_type: string; state: string; server_partition: string }>>(`/api/v1/jobs${orgQS}`),
   });
+
+  async function scanFleetDrift() {
+    setScanningDrift(true);
+    setErrMsg('');
+    try {
+      const summary = await apiFetch<NonNullable<typeof fleetDrift>>(`/api/v1/stacks/drift-summary${orgQS}`);
+      setFleetDrift(summary);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to scan fleet drift');
+    } finally {
+      setScanningDrift(false);
+    }
+  }
 
   async function adoptStack(ds: DiscoveredStack, overrideProject = '') {
     setErrMsg('');
@@ -167,39 +200,63 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
   const containers = ctrQ.data?.items || [];
   const runningCtrs = containers.filter((c) => c.state === 'running').length;
   const stoppedCtrs = containers.length - runningCtrs;
+  const containerHealthPct = containers.length > 0 ? Math.round((runningCtrs / containers.length) * 100) : 100;
   const onlineNodes = (nodesQ.data || []).filter((n) => n.status === 'online').length;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-bold">{t.dashboard.title}</h2>
-          {activeEndpoint && (
-            <div className="text-xs text-slate-400">
-              Environment: <span className="font-semibold text-cyan-300">{activeEndpoint.name}</span> ({activeEndpoint.url})
+      {/* Control Plane Command Strip */}
+      <div className="seaport-card seaport-grid-bg flex flex-wrap items-center justify-between gap-4 p-5">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-xl font-bold tracking-tight text-slate-50">{t.dashboard.title}</h2>
+            {activeEndpoint && (
+              <span className={activeEndpoint.status === 'online' ? 'seaport-badge-ok' : 'seaport-badge-warn'}>
+                {activeEndpoint.status === 'online' && <span className="seaport-pulse-dot" />}
+                {activeEndpoint.name}
+              </span>
+            )}
+          </div>
+          {activeEndpoint ? (
+            <div className="font-mono text-xs text-slate-400">
+              {activeEndpoint.env_type} • <span className="text-cyan-300">{activeEndpoint.url}</span>
             </div>
+          ) : (
+            <div className="text-xs text-slate-400">Select an active Environment in the sidebar to inspect live runtime telemetry.</div>
           )}
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            void stacksQ.refetch();
-            void nodesQ.refetch();
-            void jobsQ.refetch();
-            if (isK8s) {
-              void k8sNsQ.refetch();
-            } else {
-              void discoverQ.refetch();
-              void ctrQ.refetch();
-              void imgQ.refetch();
-              void volQ.refetch();
-              void netQ.refetch();
-            }
-          }}
-          className="seaport-btn-secondary py-1.5 text-xs"
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> {t.dashboard.scanBtn}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onNavigate && (
+            <>
+              <button type="button" onClick={() => onNavigate('architecture')} className="seaport-btn-secondary py-1.5 text-xs">
+                <Cpu className="h-3.5 w-3.5 text-cyan-400" /> Architecture
+              </button>
+              <button type="button" onClick={() => onNavigate('stacks')} className="seaport-btn-primary py-1.5 text-xs">
+                Web IDE <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              void stacksQ.refetch();
+              void nodesQ.refetch();
+              void jobsQ.refetch();
+              if (isK8s) {
+                void k8sNsQ.refetch();
+              } else {
+                void discoverQ.refetch();
+                void ctrQ.refetch();
+                void imgQ.refetch();
+                void volQ.refetch();
+                void netQ.refetch();
+              }
+            }}
+            className="seaport-btn-secondary py-1.5 text-xs"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${stacksQ.isFetching || discoverQ.isFetching || ctrQ.isFetching ? 'animate-spin' : ''}`} /> {t.dashboard.scanBtn}
+          </button>
+        </div>
       </div>
 
       {errMsg && (
@@ -266,6 +323,7 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
               label={t.dashboard.containersCount}
               value={String(containers.length)}
               sub={`${runningCtrs} running • ${stoppedCtrs} stopped`}
+              progressPct={containers.length > 0 ? containerHealthPct : undefined}
             />
             <StatCard
               icon={<Package className="h-5 w-5 text-sky-400" />}
@@ -398,35 +456,126 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
         </>
       )}
 
-      <div className="seaport-card p-5">
-        <h3 className="mb-3 flex items-center gap-2 font-semibold">
-          <Activity className="h-4 w-4 text-amber-400" />
-          {t.dashboard.queuedJobs}
-        </h3>
-        <div className="space-y-2">
-          {(jobsQ.data || []).slice(0, 8).map((j) => (
-            <div key={j.id} className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-xs">
-              <span className="font-mono text-slate-200">{j.job_type}</span>
-              <span className="text-slate-400">node: {j.server_partition}</span>
-              <span className="rounded-full bg-slate-800 px-2 py-0.5 font-medium text-cyan-300">{j.state}</span>
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <div className="seaport-card space-y-3 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 font-semibold">
+              <HardDrive className="h-4 w-4 text-cyan-400" />
+              File-First Fleet Drift Health
+            </h3>
+            <button
+              type="button"
+              onClick={() => void scanFleetDrift()}
+              disabled={scanningDrift}
+              className="seaport-btn-secondary py-1 text-xs disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${scanningDrift ? 'animate-spin' : ''}`} />
+              {scanningDrift ? 'Scanning...' : 'Scan Fleet Drift'}
+            </button>
+          </div>
+          {fleetDrift ? (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap gap-2 tabular-nums">
+                <span className="rounded-full border border-slate-800 bg-slate-950/70 px-2.5 py-0.5 text-[11px] text-slate-300">
+                  Total: <strong>{fleetDrift.total}</strong>
+                </span>
+                <span className="seaport-badge-ok">
+                  In Sync: <strong>{fleetDrift.in_sync}</strong>
+                </span>
+                <span className="seaport-badge-warn">
+                  Drifted: <strong>{fleetDrift.drifted}</strong>
+                </span>
+                <span className="seaport-badge-err">
+                  Unreachable: <strong>{fleetDrift.unreachable}</strong>
+                </span>
+              </div>
+              {(fleetDrift.items || []).filter((it) => it.drifted || !it.reachable).length > 0 && (
+                <div className="space-y-1.5">
+                  {fleetDrift.items
+                    .filter((it) => it.drifted || !it.reachable)
+                    .map((it) => (
+                      <button
+                        key={it.stack_id}
+                        type="button"
+                        onClick={() => onSelectStack(it.stack_id)}
+                        className="flex w-full items-center justify-between rounded-xl border border-amber-500/30 bg-slate-950/70 px-3 py-2 text-left transition hover:border-cyan-500/50"
+                      >
+                        <span className="font-mono text-slate-200">{it.project_slug}/{it.stack_name}</span>
+                        <span className="text-[11px] text-amber-300">
+                          {!it.reachable ? `unreachable (${it.error || 'offline'})` : `${it.compose_drifted ? 'compose ' : ''}${it.env_drifted ? '.env ' : ''}modified on host`}
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              )}
             </div>
-          ))}
-          {(jobsQ.data || []).length === 0 && <div className="text-xs text-slate-500">No jobs recorded yet.</div>}
+          ) : (
+            <div className="text-xs text-slate-500">Click "Scan Fleet Drift" to verify File-First disk manifests across all managed stacks.</div>
+          )}
+        </div>
+
+        <div className="seaport-card p-5">
+          <h3 className="mb-3 flex items-center gap-2 font-semibold">
+            <Activity className="h-4 w-4 text-amber-400" />
+            {t.dashboard.queuedJobs}
+          </h3>
+          <div className="space-y-2">
+            {(jobsQ.data || []).slice(0, 8).map((j) => {
+              const badgeCls =
+                j.state === 'completed' || j.state === 'succeeded' || j.state === 'done'
+                  ? 'seaport-badge-ok'
+                  : j.state === 'failed' || j.state === 'error'
+                    ? 'seaport-badge-err'
+                    : j.state === 'running'
+                      ? 'seaport-badge-warn'
+                      : 'seaport-badge-info';
+              return (
+                <div key={j.id} className="flex items-center justify-between rounded-xl border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-xs">
+                  <span className="font-mono text-slate-200">{j.job_type}</span>
+                  <span className="text-slate-400">node: {j.server_partition}</span>
+                  <span className={`${badgeCls} tabular-nums`}>{j.state}</span>
+                </div>
+              );
+            })}
+            {(jobsQ.data || []).length === 0 && <div className="text-xs text-slate-400">No jobs recorded yet.</div>}
+          </div>
         </div>
       </div>
     </div>
   );
 }
 
-function StatCard({ icon, label, value, sub }: { icon: React.ReactNode; label: string; value: string; sub?: string }) {
+function StatCard({
+  icon,
+  label,
+  value,
+  sub,
+  progressPct,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  sub?: string;
+  progressPct?: number;
+}) {
   return (
-    <div className="seaport-card flex items-center gap-3.5 p-4">
-      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-800/90">{icon}</div>
-      <div className="min-w-0">
-        <div className="truncate text-xs text-slate-400">{label}</div>
-        <div className="text-2xl font-bold text-slate-100">{value}</div>
-        {sub && <div className="truncate text-[10px] text-slate-500">{sub}</div>}
+    <div className="seaport-card flex flex-col justify-between gap-2.5 p-4">
+      <div className="flex items-center gap-3.5">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-700/70 bg-slate-800/80">{icon}</div>
+        <div className="min-w-0">
+          <div className="truncate text-[11px] font-medium text-slate-400">{label}</div>
+          <div className="text-2xl font-bold tracking-tight text-slate-100 tabular-nums">{value}</div>
+          {sub && <div className="truncate text-[10px] text-slate-400">{sub}</div>}
+        </div>
       </div>
+      {progressPct !== undefined && (
+        <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
+          <div
+            className={`h-full transition-all ${progressPct >= 80 ? 'bg-emerald-400' : progressPct >= 50 ? 'bg-amber-400' : 'bg-rose-400'}`}
+            style={{ width: `${Math.min(100, Math.max(0, progressPct))}%` }}
+          />
+        </div>
+      )}
     </div>
   );
 }

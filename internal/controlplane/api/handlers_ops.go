@@ -142,19 +142,16 @@ func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusBadRequest, "image required")
 		return
 	}
-	orgID := req.OrgID
+	orgID := strings.TrimSpace(req.OrgID)
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.Enforce(claims, orgID, "*", "*", "endpoint/*", "write") && !s.Auth.RBAC.Enforce(claims, orgID, "*", "*", "stack/*", "write") {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	if orgID == "" && ep != nil {
 		orgID = ep.OrgID
 	}
 	if orgID == "" {
-		if orgs, oerr := s.Org.ListOrganizations(r.Context()); oerr == nil && len(orgs) > 0 {
-			for _, o := range orgs {
-				if s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, o.ID) {
-					orgID = o.ID
-					break
-				}
-			}
-		}
+		orgID = s.resolveDefaultOrgIDForClaims(r, claims)
 	}
 	regAuth := s.resolveRegistryAuthForImage(r.Context(), orgID, req.Image)
 	if ep != nil {
@@ -703,12 +700,20 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request, clai
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	jobs, err := s.Queue.ListJobs(r.Context(), r.URL.Query().Get("node_id"), 50)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if claims.IsSuperAdmin {
+	if claims.IsSuperAdmin && orgID == "" {
+		if jobs == nil {
+			jobs = []queue.Job{}
+		}
 		writeJSON(w, http.StatusOK, jobs)
 		return
 	}
@@ -719,14 +724,19 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request, claims *
 		}
 		_ = json.Unmarshal(j.Payload, &p)
 		if p.StackID != "" {
-			if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, p.StackID, "read"); ok {
-				visible = append(visible, j)
+			if ok, stOrg, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, p.StackID, "read"); ok {
+				if orgID == "" || stOrg == orgID {
+					visible = append(visible, j)
+				}
 			}
 			continue
 		}
 		if j.ServerPartition != "" {
 			if n, nerr := s.Store.GetNode(r.Context(), j.ServerPartition); nerr == nil {
-				if s.Auth.RBAC.Enforce(claims, n.OrgID, "*", "*", "node/*", "read") {
+				if orgID != "" && n.OrgID != orgID {
+					continue
+				}
+				if claims.IsSuperAdmin || s.Auth.RBAC.Enforce(claims, n.OrgID, "*", "*", "node/*", "read") {
 					visible = append(visible, j)
 				}
 			}
@@ -768,6 +778,11 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, claims 
 }
 
 func (s *Server) handleListGitSources(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	sources, err := s.GitOps.ListGitSources(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -775,7 +790,10 @@ func (s *Server) handleListGitSources(w http.ResponseWriter, r *http.Request, cl
 	}
 	visible := make([]gitops.GitSource, 0, len(sources))
 	for _, gs := range sources {
-		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, gs.StackID, "read"); ok {
+		if ok, stOrg, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, gs.StackID, "read"); ok {
+			if orgID != "" && stOrg != orgID {
+				continue
+			}
 			gs.WebhookSecret = ""
 			visible = append(visible, gs)
 		}
@@ -895,6 +913,10 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 		if evType == "" {
 			evType = "push"
 		}
+		if evType != "push" && evType != "pull_request" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": "event ignored"})
+			return
+		}
 		ev, err = gitops.ParseGitHubPayload(evType, body)
 	}
 	if err != nil {
@@ -925,6 +947,11 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListProxyRoutes(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	rows, err := s.Store.Query(r.Context(), `
 		SELECT r.id, r.stack_id, r.driver, r.domains_json, r.upstream_addrs_json, r.enable_tls, r.challenge_type, r.dns_provider,
 		       COALESCE(p.geo_region, 'global'), COALESCE(p.lb_policy, 'first'), COALESCE(p.health_path, ''),
@@ -957,7 +984,8 @@ func (s *Server) handleListProxyRoutes(w http.ResponseWriter, r *http.Request, c
 	}
 	_ = rows.Close()
 	for _, rr := range scanned {
-		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rr.sid, "read"); !ok {
+		ok, stOrg, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rr.sid, "read")
+		if !ok || (orgID != "" && stOrg != orgID) {
 			continue
 		}
 		doms, ups, failovers := []string{}, []string{}, []string{}
@@ -1120,7 +1148,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request, claims 
 	for _, n := range nodes {
 		if s.Auth.RBAC.Enforce(claims, n.OrgID, "*", "*", "node/*", "read") {
 			if s.Hub != nil && n.ID != "local-node" {
-				if s.Hub.IsConnected(n.ID) {
+				if s.Hub.IsConnected(n.ID) && n.Status != "maintenance" {
 					n.Status = "online"
 				}
 			}
@@ -1241,6 +1269,11 @@ func (s *Server) handleNodeTelemetry(w http.ResponseWriter, r *http.Request, cla
 }
 
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	rows, err := s.Store.Query(r.Context(), `SELECT id, stack_id, schedule_cron, s3_endpoint, s3_bucket, retention_days, db_type, db_service, created_at FROM backup_configs ORDER BY created_at DESC`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1261,7 +1294,8 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, claim
 	_ = rows.Close()
 	out := []map[string]any{}
 	for _, rc := range scanned {
-		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rc.sid, "read"); !ok {
+		ok, stOrg, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rc.sid, "read")
+		if !ok || (orgID != "" && stOrg != orgID) {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -1273,6 +1307,11 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, claim
 }
 
 func (s *Server) handleListBackupRuns(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := strings.TrimSpace(r.URL.Query().Get("org_id"))
+	if orgID != "" && !claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	rows, err := s.Store.Query(r.Context(),
 		`SELECT r.id, r.config_id, c.stack_id, r.kind, r.status, r.snapshot_id, r.size_bytes, r.duration_ms, r.message, r.created_at
 		 FROM backup_runs r JOIN backup_configs c ON r.config_id = c.id ORDER BY r.created_at DESC LIMIT 50`,
@@ -1295,7 +1334,8 @@ func (s *Server) handleListBackupRuns(w http.ResponseWriter, r *http.Request, cl
 	_ = rows.Close()
 	out := []map[string]any{}
 	for _, rr := range scanned {
-		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rr.stackID, "read"); !ok {
+		ok, stOrg, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rr.stackID, "read")
+		if !ok || (orgID != "" && stOrg != orgID) {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -1325,6 +1365,14 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 	if err != nil || !ok {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	if strings.TrimSpace(req.DBService) != "" {
+		svc := strings.TrimSpace(req.DBService)
+		if strings.HasPrefix(svc, "-") || strings.ContainsAny(svc, " \t\r\n/\\\x00") {
+			writeError(w, http.StatusBadRequest, "invalid db_service name")
+			return
+		}
+		req.DBService = svc
 	}
 	if req.ScheduleCron == "" {
 		req.ScheduleCron = "0 2 * * *"
@@ -1371,9 +1419,9 @@ func (s *Server) handleDeleteBackupConfig(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	configID := r.PathValue("id")
-	var stackID, dbType, dbSvc, s3Bucket string
-	err := s.Store.QueryRow(r.Context(), `SELECT stack_id, db_type, db_service, s3_bucket FROM backup_configs WHERE id = ?`, configID).
-		Scan(&stackID, &dbType, &dbSvc, &s3Bucket)
+	var stackID, dbType, dbSvc, s3Endpoint, s3Bucket string
+	err := s.Store.QueryRow(r.Context(), `SELECT stack_id, db_type, db_service, COALESCE(s3_endpoint, ''), s3_bucket FROM backup_configs WHERE id = ?`, configID).
+		Scan(&stackID, &dbType, &dbSvc, &s3Endpoint, &s3Bucket)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "backup config not found")
 		return
@@ -1396,7 +1444,11 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, claims 
 			dumpCmd = bin + " " + strings.Join(args, " ")
 		}
 	}
-	resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs("s3:"+s3Bucket, s.Cfg.StacksDir), " ")
+	resticTarget := "s3:" + s3Bucket
+	if ep := strings.TrimSpace(s3Endpoint); ep != "" {
+		resticTarget = "s3:" + strings.TrimSuffix(ep, "/") + "/" + s3Bucket
+	}
+	resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs(resticTarget, s.Cfg.StacksDir), " ")
 	runID := db.NewID()
 	_, _ = s.Store.Exec(r.Context(),
 		`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'dual_path', 'queued', ?, ?, ?)`,
@@ -1407,12 +1459,13 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, claims 
 		ServiceFIFOKey:  nodeID + ":backup:" + stackID,
 		JobType:         "backup_run",
 		Payload: map[string]string{
-			"run_id":     runID,
-			"config_id":  configID,
-			"stack_id":   stackID,
-			"db_type":    dbType,
-			"db_service": dbSvc,
-			"s3_bucket":  s3Bucket,
+			"run_id":      runID,
+			"config_id":   configID,
+			"stack_id":    stackID,
+			"db_type":     dbType,
+			"db_service":  dbSvc,
+			"s3_endpoint": s3Endpoint,
+			"s3_bucket":   s3Bucket,
 		},
 	})
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
@@ -1574,6 +1627,20 @@ func (s *Server) handlePortainerTakeover(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if existingStacks, lerr := s.Store.ListStacks(r.Context(), ""); lerr == nil {
+		for _, ex := range existingStacks {
+			if ex.NodeID == req.TargetNodeID && strings.EqualFold(ex.Name, req.StackSlug) && ex.EnvID != req.TargetEnvID {
+				writeError(w, http.StatusConflict, fmt.Sprintf("stack %q already exists on node %s in another environment", req.StackSlug, req.TargetNodeID))
+				return
+			}
+		}
+	}
+	if yamlContent, yErr := s.Bridge.GetStackFile(r.Context(), req.OrgID, req.ConnectionID, req.PortainerStackID); yErr == nil {
+		if verr := security.ValidateComposeSecurity(yamlContent, claims.IsSuperAdmin); verr != nil {
+			writeError(w, http.StatusForbidden, verr.Error())
+			return
+		}
+	}
 	st, err := s.Bridge.ExecuteFileFirstTakeover(r.Context(), req.OrgID, req.TakeoverRequest, s)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1650,6 +1717,14 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if existingStacks, lerr := s.Store.ListStacks(r.Context(), ""); lerr == nil {
+		for _, ex := range existingStacks {
+			if ex.NodeID == req.NodeID && strings.EqualFold(ex.Name, req.StackName) && ex.EnvID != req.EnvID {
+				writeError(w, http.StatusConflict, fmt.Sprintf("stack %q already exists on node %s in another environment", req.StackName, req.NodeID))
+				return
+			}
+		}
+	}
 	tpl := req.Template
 	if tpl == nil {
 		for _, item := range templates.BuiltinCatalog() {
@@ -1658,6 +1733,18 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 				tpl = &c
 				break
 			}
+		}
+	}
+	if tpl == nil && req.TemplateID != "" {
+		var it types.TemplateItem
+		var varsJSON string
+		if qerr := s.Store.QueryRow(r.Context(),
+			`SELECT id, name, description, category, compose_yaml, variables_json FROM custom_templates WHERE id = ? AND org_id = ?`,
+			req.TemplateID, orgID,
+		).Scan(&it.ID, &it.Name, &it.Description, &it.Category, &it.ComposeYAML, &varsJSON); qerr == nil {
+			it.Format = "custom"
+			_ = json.Unmarshal([]byte(varsJSON), &it.Variables)
+			tpl = &it
 		}
 	}
 	if tpl == nil {
@@ -1858,6 +1945,20 @@ func (s *Server) handleConfigureOIDC(w http.ResponseWriter, r *http.Request, cla
 	if err := decodeJSON(r, &cfg); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
+	}
+	if strings.TrimSpace(cfg.ClientSecret) == "" {
+		if raw, serr := s.Store.GetSetting(r.Context(), "oidc_config"); serr == nil && raw != "" {
+			var prev auth.OIDCConfig
+			if json.Unmarshal([]byte(raw), &prev) == nil && prev.ClientSecret != "" {
+				secret := prev.ClientSecret
+				if strings.HasPrefix(secret, "gcm:") && s.Vault != nil {
+					if plain, verr := s.Vault.OpenString(secret); verr == nil {
+						secret = plain
+					}
+				}
+				cfg.ClientSecret = secret
+			}
+		}
 	}
 	if err := s.Auth.OIDC.Configure(r.Context(), cfg); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

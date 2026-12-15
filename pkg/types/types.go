@@ -385,6 +385,24 @@ type K8sDeploymentSummary struct {
 	CreatedAt         string   `json:"created_at,omitempty"`
 }
 
+// K8sServiceSummary describes a Kubernetes Service returned from K8s CoreV1 API.
+type K8sServiceSummary struct {
+	Name      string   `json:"name"`
+	Namespace string   `json:"namespace"`
+	Type      string   `json:"type"`
+	ClusterIP string   `json:"cluster_ip"`
+	Ports     []string `json:"ports"`
+	CreatedAt string   `json:"created_at,omitempty"`
+}
+
+// K8sApplyResult reports the outcome for a single document applied via K8s YAML manifest apply.
+type K8sApplyResult struct {
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
+	Action    string `json:"action"` // created, updated
+}
+
 // DiscoveredStack represents a live Compose/Swarm/Portainer stack detected on an environment.
 type DiscoveredStack struct {
 	Name             string   `json:"name"`

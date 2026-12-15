@@ -204,6 +204,14 @@ function buildLocalWizardCommands(
     };
   }
 
+  if (method === 'kubernetes_api') {
+    const k8sURL = address || 'https://10.0.0.10:6443';
+    return {
+      linux_wsl: `# Configure direct Kubernetes API HTTPS endpoint (${k8sURL})\nkubectl cluster-info --server='${k8sURL}'\nkubectl config view --minify --raw`,
+      windows_wcs: `# Configure direct Kubernetes API HTTPS endpoint (${k8sURL})\nkubectl cluster-info --server='${k8sURL}'`,
+    };
+  }
+
   return {
     join_token: token,
     linux_wsl: [
@@ -218,7 +226,7 @@ function buildLocalWizardCommands(
       `  -e SEAPORT_NODE_NAME='${nodeLabel}' \\`,
       '  -v /var/run/docker.sock:/var/run/docker.sock \\',
       '  -v /opt/stacks:/opt/stacks \\',
-      '  ghcr.io/kingpac-dev/seaport-agent:latest',
+      '  ghcr.io/kingpac-dev/compose-seaport-agent:latest',
     ].join('\n'),
     windows_wcs: [
       'docker run -d `',
@@ -229,7 +237,7 @@ function buildLocalWizardCommands(
       `  -e SEAPORT_JOIN_TOKEN='${tok}' \``,
       `  -e SEAPORT_NODE_NAME='${nodeLabel}' \``,
       '  -v //./pipe/docker_engine://./pipe/docker_engine `',
-      '  ghcr.io/kingpac-dev/seaport-agent:latest',
+      '  ghcr.io/kingpac-dev/compose-seaport-agent:latest',
     ].join('\n'),
   };
 }
@@ -316,6 +324,19 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
   const [newTagName, setNewTagName] = useState('');
 
   useEffect(() => {
+    setSearch('');
+    setGroupFilter('');
+    setPageIdx(0);
+    setSelectedIds([]);
+    setInspectedEndpoint(null);
+    setEditingEp(null);
+    setAccessEp(null);
+    setWizCreatedList([]);
+    setPreviewJoinToken('');
+    setBanner(null);
+  }, [orgId]);
+
+  useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedWizName(wizName);
       setDebouncedWizAddress(wizAddress);
@@ -387,6 +408,15 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
     const start = pageIdx * pageSize;
     return allEndpoints.slice(start, start + pageSize);
   }, [allEndpoints, pageIdx, pageSize]);
+
+  useEffect(() => {
+    if (pageSize > 0) {
+      const maxPage = Math.max(0, Math.ceil(allEndpoints.length / pageSize) - 1);
+      if (pageIdx > maxPage) {
+        setPageIdx(maxPage);
+      }
+    }
+  }, [allEndpoints.length, pageSize, pageIdx]);
 
   const anySelectedFromPortainer = useMemo(
     () => allEndpoints.some((e) => selectedIds.includes(e.id) && !!e.portainer_conn_id),
@@ -734,9 +764,14 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
 
   async function saveEditGroup(id: string) {
     try {
+      const existing = (groupsQ.data || []).find((g) => g.id === id);
       await apiFetch(`/api/v1/endpoint-groups/${encodeURIComponent(id)}?org_id=${encodeURIComponent(orgId)}`, {
         method: 'PUT',
-        body: JSON.stringify({ name: editGroupName.trim(), description: editGroupDesc.trim() }),
+        body: JSON.stringify({
+          name: editGroupName.trim(),
+          description: editGroupDesc.trim(),
+          tags: existing?.tags ?? [],
+        }),
       });
       setEditingGroupId('');
       setBanner({ kind: 'ok', text: `Updated group "${editGroupName.trim()}".` });
@@ -771,7 +806,7 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
     publicURL,
     previewJoinToken
   );
-  const activeCmds = previewJoinToken ? localCmds : wizCmdQ.data ?? localCmds;
+  const activeCmds = wizCmdQ.data ?? localCmds;
   const commandText = activeCmds[wizOS] || '';
   const commandLines = commandText.split('\n');
 
@@ -1593,7 +1628,7 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                         </div>
 
                         <div className="flex items-center gap-2">
-                          {wizMethod === 'seaport_agent' && (
+                          {(wizMethod === 'seaport_agent' || wizMethod === 'edge_agent') && (
                             <button
                               type="button"
                               disabled={mintingToken}
@@ -1649,18 +1684,18 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                       </label>
                       <label className="block space-y-1">
                         <span className="font-semibold text-slate-200">
-                          Environment address{wizMethod === 'seaport_agent' ? ' (optional)' : '*'}
+                          Environment address{wizMethod === 'seaport_agent' || wizMethod === 'edge_agent' ? ' (optional)' : '*'}
                         </span>
                         <input
                           className="seaport-input font-mono"
                           placeholder={
-                            wizMethod === 'seaport_agent'
+                            wizMethod === 'seaport_agent' || wizMethod === 'edge_agent'
                               ? 'Auto-connect via mTLS tunnel (or host/IP note)'
                               : wizMethod === 'socket'
                               ? 'unix:///var/run/docker.sock'
                               : 'e.g. 10.0.0.10:9001 or tcp://192.168.1.80:2376'
                           }
-                          required={wizMethod !== 'socket' && wizMethod !== 'seaport_agent'}
+                          required={wizMethod !== 'socket' && wizMethod !== 'seaport_agent' && wizMethod !== 'edge_agent'}
                           value={wizAddress}
                           onChange={(e) => setWizAddress(e.target.value)}
                         />

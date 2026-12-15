@@ -3,11 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
+	"github.com/kingpac-dev/compose-seaport/internal/agent/streammux"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/diagnostics"
+	"github.com/kingpac-dev/compose-seaport/pkg/rpc"
 	"github.com/kingpac-dev/compose-seaport/pkg/security"
 )
 
@@ -137,8 +140,38 @@ func (s *Server) handleAnalyzeDiagnostics(w http.ResponseWriter, r *http.Request
 			req.LogsText = depLogs
 		}
 	} else if req.EndpointID != "" {
-		if _, ok := s.authorizeResourceEndpoint(w, r, claims, req.EndpointID, "read"); !ok {
+		ep, ok := s.authorizeResourceEndpoint(w, r, claims, req.EndpointID, "read")
+		if !ok {
 			return
+		}
+		if strings.TrimSpace(req.LogsText) == "" && strings.TrimSpace(req.ContainerID) != "" {
+			if logs, lerr := s.Endpoints.ContainerLogs(r.Context(), ep, strings.TrimSpace(req.ContainerID), "200"); lerr == nil {
+				req.LogsText = logs
+			}
+		}
+	} else if strings.TrimSpace(req.LogsText) == "" && strings.TrimSpace(req.ContainerID) != "" {
+		ep, ok := s.authorizeResourceEndpoint(w, r, claims, "", "read")
+		if !ok {
+			return
+		}
+		cid := strings.TrimSpace(req.ContainerID)
+		if ep != nil {
+			if logs, lerr := s.Endpoints.ContainerLogs(r.Context(), ep, cid, "200"); lerr == nil {
+				req.LogsText = logs
+			}
+		} else if eng, eerr := s.activeEngine(); eerr == nil {
+			if rc, hasTTY, lerr := eng.ContainerLogs(r.Context(), cid, false, "200"); lerr == nil {
+				defer rc.Close()
+				if !hasTTY {
+					var lines []string
+					_ = streammux.DemuxLogs(r.Context(), io.LimitReader(rc, 512*1024), false, s.Vault.Redactor(), func(ev rpc.LogEvent) {
+						lines = append(lines, ev.Line)
+					})
+					req.LogsText = strings.Join(lines, "\n")
+				} else if raw, rerr := io.ReadAll(io.LimitReader(rc, 512*1024)); rerr == nil {
+					req.LogsText = string(raw)
+				}
+			}
 		}
 	}
 

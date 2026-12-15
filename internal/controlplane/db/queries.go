@@ -326,10 +326,14 @@ func (d *DB) UpsertNode(ctx context.Context, n *types.Node) error {
 }
 
 func (d *DB) ListNodes(ctx context.Context, orgID string) ([]types.Node, error) {
-	q := `SELECT id, org_id, name, role, status, cert_fingerprint, metadata_json, last_seen_at FROM nodes`
+	q := `SELECT n.id, n.org_id, n.name, n.role,
+	      CASE WHEN nm.node_id IS NOT NULL THEN 'maintenance' ELSE n.status END,
+	      n.cert_fingerprint, n.metadata_json, n.last_seen_at
+	      FROM nodes n
+	      LEFT JOIN node_maintenance nm ON nm.node_id = n.id`
 	var args []any
 	if orgID != "" {
-		q += ` WHERE org_id = ?`
+		q += ` WHERE n.org_id = ?`
 		args = append(args, orgID)
 	}
 	rows, err := d.Query(ctx, q, args...)
@@ -360,7 +364,12 @@ func (d *DB) GetNode(ctx context.Context, id string) (*types.Node, error) {
 	var fp, metaJSON sql.NullString
 	var lastSeen sql.NullInt64
 	err := d.QueryRow(ctx,
-		`SELECT id, org_id, name, role, status, cert_fingerprint, metadata_json, last_seen_at FROM nodes WHERE id = ?`, id,
+		`SELECT n.id, n.org_id, n.name, n.role,
+		 CASE WHEN nm.node_id IS NOT NULL THEN 'maintenance' ELSE n.status END,
+		 n.cert_fingerprint, n.metadata_json, n.last_seen_at
+		 FROM nodes n
+		 LEFT JOIN node_maintenance nm ON nm.node_id = n.id
+		 WHERE n.id = ?`, id,
 	).Scan(&n.ID, &n.OrgID, &n.Name, &n.Role, &n.Status, &fp, &metaJSON, &lastSeen)
 	if err != nil {
 		return nil, err
@@ -409,6 +418,10 @@ func (d *DB) UpsertStack(ctx context.Context, s *types.Stack) error {
 	)
 	if err != nil {
 		return fmt.Errorf("upsert stack: %w", err)
+	}
+	var persistedID string
+	if qerr := d.QueryRow(ctx, `SELECT id FROM stacks WHERE node_id = ? AND name = ?`, s.NodeID, s.Name).Scan(&persistedID); qerr == nil && persistedID != "" {
+		s.ID = persistedID
 	}
 	return nil
 }

@@ -46,6 +46,7 @@ type Server struct {
 	brokersMu    sync.Mutex
 	brokers      map[string]*streammux.LogBroker
 	loginLimiter *loginRateLimiter
+	startedAt    time.Time
 	mux          *http.ServeMux
 }
 
@@ -77,6 +78,7 @@ func NewServer(
 		LocalAgent:   localAgent,
 		brokers:      map[string]*streammux.LogBroker{},
 		loginLimiter: newLoginRateLimiter(10, 5*time.Minute),
+		startedAt:    time.Now(),
 		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
@@ -158,10 +160,15 @@ func (s *Server) registerRoutes() {
 	// Org / Project / Environment / Users & RBAC
 	s.mux.HandleFunc("GET /api/v1/orgs", s.requireAuth(s.handleListOrgs))
 	s.mux.HandleFunc("POST /api/v1/orgs", s.requireAuth(s.handleCreateOrg))
+	s.mux.HandleFunc("GET /api/v1/orgs/{id}/quotas", s.requireAuth(s.handleGetOrgQuotas))
+	s.mux.HandleFunc("PUT /api/v1/orgs/{id}/quotas", s.requireAuth(s.handleUpdateOrgQuotas))
+	s.mux.HandleFunc("GET /api/v1/orgs/{id}/snapshot", s.requireAuth(s.handleExportOrgSnapshot))
 	s.mux.HandleFunc("GET /api/v1/projects", s.requireAuth(s.handleListProjects))
 	s.mux.HandleFunc("POST /api/v1/projects", s.requireAuth(s.handleCreateProject))
+	s.mux.HandleFunc("DELETE /api/v1/projects/{id}", s.requireAuth(s.handleDeleteProject))
 	s.mux.HandleFunc("GET /api/v1/environments", s.requireAuth(s.handleListEnvs))
 	s.mux.HandleFunc("POST /api/v1/environments", s.requireAuth(s.handleCreateEnv))
+	s.mux.HandleFunc("DELETE /api/v1/environments/{id}", s.requireAuth(s.handleDeleteEnv))
 	s.mux.HandleFunc("GET /api/v1/users", s.requireAuth(s.handleListUsers))
 	s.mux.HandleFunc("POST /api/v1/users", s.requireAuth(s.handleCreateUser))
 	s.mux.HandleFunc("DELETE /api/v1/users/{id}", s.requireAuth(s.handleDeleteUser))
@@ -170,6 +177,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/tokens", s.requireAuth(s.handleCreateAPIToken))
 	s.mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.requireAuth(s.handleRevokeAPIToken))
 	s.mux.HandleFunc("POST /api/v1/rbac/bindings", s.requireAuth(s.handleUpsertRoleBinding))
+	s.mux.HandleFunc("DELETE /api/v1/rbac/bindings/{id}", s.requireAuth(s.handleDeleteRoleBinding))
 
 	// Stacks (File-First + CLI Discovery + Resolved Preview + SSE Logs + Rollout)
 	s.mux.HandleFunc("GET /api/v1/stacks", s.requireAuth(s.handleListStacks))
@@ -177,9 +185,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/stacks/discover", s.requireAuth(s.handleDiscoverStacks))
 	s.mux.HandleFunc("POST /api/v1/stacks/adopt-cli", s.requireAuth(s.handleAdoptCLIStack))
 	s.mux.HandleFunc("POST /api/v1/stacks/adopt-all", s.requireAuth(s.handleAdoptAllCLIStacks))
+	s.mux.HandleFunc("POST /api/v1/stacks/import", s.requireAuth(s.handleImportStackBundle))
+	s.mux.HandleFunc("POST /api/v1/stacks/bulk-action", s.requireAuth(s.handleBulkStackAction))
+	s.mux.HandleFunc("GET /api/v1/stacks/drift-summary", s.requireAuth(s.handleFleetDriftSummary))
 	s.mux.HandleFunc("GET /api/v1/stacks/{id}", s.requireAuth(s.handleGetStack))
 	s.mux.HandleFunc("PUT /api/v1/stacks/{id}", s.requireAuth(s.handleUpdateStack))
 	s.mux.HandleFunc("DELETE /api/v1/stacks/{id}", s.requireAuth(s.handleDeleteStack))
+	s.mux.HandleFunc("POST /api/v1/stacks/{id}/clone", s.requireAuth(s.handleCloneStack))
+	s.mux.HandleFunc("GET /api/v1/stacks/{id}/export", s.requireAuth(s.handleExportStack))
+	s.mux.HandleFunc("GET /api/v1/stacks/{id}/drift", s.requireAuth(s.handleCheckStackDrift))
+	s.mux.HandleFunc("POST /api/v1/stacks/{id}/sync-disk", s.requireAuth(s.handleSyncStackFromDisk))
 	s.mux.HandleFunc("POST /api/v1/stacks/{id}/resolved", s.requireAuth(s.handleResolvedPreview))
 	s.mux.HandleFunc("POST /api/v1/stacks/{id}/action", s.requireAuth(s.handleStackAction))
 	s.mux.HandleFunc("GET /api/v1/stacks/{id}/deployments", s.requireAuth(s.handleListStackDeployments))
@@ -213,6 +228,7 @@ func (s *Server) registerRoutes() {
 	// Secrets Vault, Job Queue, GitOps, Proxy Routes
 	s.mux.HandleFunc("GET /api/v1/secrets", s.requireAuth(s.handleListSecrets))
 	s.mux.HandleFunc("POST /api/v1/secrets", s.requireAuth(s.handleSetSecret))
+	s.mux.HandleFunc("POST /api/v1/secrets/rotate-dek", s.requireAuth(s.handleRotateOrgDEK))
 	s.mux.HandleFunc("DELETE /api/v1/secrets/{id}", s.requireAuth(s.handleDeleteSecret))
 	s.mux.HandleFunc("GET /api/v1/jobs", s.requireAuth(s.handleListJobs))
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
@@ -228,6 +244,8 @@ func (s *Server) registerRoutes() {
 	// Nodes, Telemetry, Backups
 	s.mux.HandleFunc("GET /api/v1/nodes", s.requireAuth(s.handleListNodes))
 	s.mux.HandleFunc("POST /api/v1/nodes/tokens", s.requireAuth(s.handleCreateJoinToken))
+	s.mux.HandleFunc("PUT /api/v1/nodes/{id}/maintenance", s.requireAuth(s.handleNodeMaintenance))
+	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireAuth(s.handleDeleteNode))
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/telemetry", s.requireAuth(s.handleNodeTelemetry))
 	s.mux.HandleFunc("GET /api/v1/backups/configs", s.requireAuth(s.handleListBackups))
 	s.mux.HandleFunc("GET /api/v1/backups/runs", s.requireAuth(s.handleListBackupRuns))
@@ -273,6 +291,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/namespaces", s.requireAuth(s.handleEndpointK8sNamespaces))
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/pods", s.requireAuth(s.handleEndpointK8sPods))
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/deployments", s.requireAuth(s.handleEndpointK8sDeployments))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/services", s.requireAuth(s.handleEndpointK8sServices))
+	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/k8s/apply", s.requireAuth(s.handleEndpointK8sApply))
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/pods/{namespace}/{name}/logs", s.requireAuth(s.handleEndpointK8sPodLogs))
 	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}/k8s/pods/{namespace}/{name}", s.requireAuth(s.handleEndpointK8sDeletePod))
 	s.mux.HandleFunc("PATCH /api/v1/endpoints/{id}/k8s/deployments/{namespace}/{name}/scale", s.requireAuth(s.handleEndpointK8sScaleDeployment))
@@ -299,9 +319,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/templates/deploy", s.requireAuth(s.handleDeployTemplate))
 	s.mux.HandleFunc("POST /api/v1/security/lint", s.requireAuth(s.handleLintCompose))
 	s.mux.HandleFunc("POST /api/v1/security/scan-image", s.requireAuth(s.handleScanImage))
+	s.mux.HandleFunc("GET /api/v1/security/posture", s.requireAuth(s.handleSecurityPosture))
 	s.mux.HandleFunc("GET /api/v1/audit", s.requireAuth(s.handleListAuditLogs))
 	s.mux.HandleFunc("GET /api/v1/notifications", s.requireAuth(s.handleListNotifications))
 	s.mux.HandleFunc("POST /api/v1/notifications", s.requireAuth(s.handleAddNotification))
+	s.mux.HandleFunc("PATCH /api/v1/notifications/{id}", s.requireAuth(s.handleToggleNotification))
 	s.mux.HandleFunc("POST /api/v1/notifications/{id}/test", s.requireAuth(s.handleTestNotification))
 	s.mux.HandleFunc("DELETE /api/v1/notifications/{id}", s.requireAuth(s.handleDeleteNotification))
 	s.mux.HandleFunc("GET /api/v1/settings/oidc", s.requireAuth(s.handleGetOIDC))
@@ -317,6 +339,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/finops/recommendations", s.requireAuth(s.handleFinOpsRecommendations))
 	s.mux.HandleFunc("GET /api/v1/metrics", s.requireAuth(s.handleMetrics))
 	s.mux.HandleFunc("GET /api/v1/iac/export", s.requireAuth(s.handleExportIaCHCL))
+	s.mux.HandleFunc("GET /api/v1/system/status", s.requireAuth(s.handleSystemStatus))
 
 	// Embedded React SPA Fallback
 	distFS, err := fs.Sub(web.DistFS, "dist")
@@ -358,6 +381,10 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 				return
 			}
 		} else if claims.TokenScope == "read_only" {
+			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || strings.Contains(r.URL.Path, "/terminal") {
+				writeError(w, http.StatusForbidden, "token scope read_only denies interactive terminal sessions")
+				return
+			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 				writeError(w, http.StatusForbidden, "token scope read_only denies mutating requests")
 				return

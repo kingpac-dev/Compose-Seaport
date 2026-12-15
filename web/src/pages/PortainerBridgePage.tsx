@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRightLeft, CheckCircle2, Link2, ShieldAlert } from 'lucide-react';
 import { apiFetch, type EndpointItem, type NodeItem } from '../api/client';
@@ -37,6 +37,14 @@ export function PortainerBridgePage({ orgId, envId, projectSlug, activeEndpoint 
   } | null>(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    setSelectedConn('');
+    setTargetNodeId('');
+    setAuditReport(null);
+    setStatusMsg('');
+    setErrorMsg('');
+  }, [orgId]);
 
   const connsQ = useQuery({
     queryKey: ['portainer_conns', orgId],

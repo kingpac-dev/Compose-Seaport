@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Compose Seaport v1.5 — Ubuntu 26.04 LTS Automated Setup & Docker Hardening Script
+# Compose Seaport v2.0 — Ubuntu 26.04 LTS Automated Setup & Docker Hardening Script
 # Usage:
 #   sudo bash scripts/install-ubuntu-26.04.sh [--mode single-node|cluster-control-plane] [--public-url https://seaport.example.com] [--configure-ufw]
 
@@ -162,7 +162,7 @@ docker compose -f "${COMPOSE_FILE}" up -d --build
 
 echo ""
 echo "=================================================================="
-echo " Compose Seaport v1.5 is starting on Ubuntu 26.04 LTS!"
+echo " Compose Seaport v2.0 is starting on Ubuntu 26.04 LTS!"
 echo " Web UI / Setup Wizard : ${PUBLIC_URL}"
 echo " Health Check          : curl -fsS http://127.0.0.1:8080/api/v1/health"
 echo " Env Credentials File  : ${ENV_FILE}"

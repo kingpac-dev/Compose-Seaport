@@ -5,6 +5,7 @@ export const th: TranslationDict = {
   tagline: 'แพลตฟอร์มจัดการ Docker Compose แบบ File-First และ PaaS',
   nav: {
     dashboard: 'ภาพรวมระบบ',
+    architecture: 'สถาปัตยกรรมระบบ',
     stacks: 'Stacks & Web IDE',
     resources: 'ทรัพยากร Docker',
     projects: 'โปรเจกต์ & PaaS',
@@ -15,6 +16,12 @@ export const th: TranslationDict = {
     templates: 'คลังเทมเพลต',
     settings: 'สิทธิ์องค์กร & ตั้งค่า',
     logout: 'ออกจากระบบ',
+  },
+  navGroups: {
+    overview: 'ภาพรวมระบบ',
+    compute: 'การประมวลผลและเวิร์กโหลด',
+    delivery: 'การส่งมอบและคลัสเตอร์',
+    governance: 'การกำกับดูแลและความปลอดภัย',
   },
   setup: {
     title: 'ยินดีต้อนรับสู่ Compose Seaport',

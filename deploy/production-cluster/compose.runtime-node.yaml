@@ -6,6 +6,9 @@ services:
     image: ghcr.io/kingpac-dev/compose-seaport-agent:latest
     container_name: seaport-agent
     restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
     environment:
       SEAPORT_CONTROL_URL: ${SEAPORT_CONTROL_URL:?Set Control Plane URL}
       SEAPORT_JOIN_TOKEN: ${SEAPORT_JOIN_TOKEN:-}

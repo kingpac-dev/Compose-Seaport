@@ -21,7 +21,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/Dockerfile.seaport
-    image: ghcr.io/kingpac-dev/compose-seaport:latest
+    image: ghcr.io/kingpac-dev/compose-seaport:${SEAPORT_IMAGE_TAG:-latest}
     container_name: seaport-control-plane
     restart: unless-stopped
     depends_on:

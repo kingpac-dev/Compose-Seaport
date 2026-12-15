@@ -1,0 +1,12 @@
+.git
+.env
+*.db
+*.db-wal
+*.db-shm
+*.exe
+data/
+dist/
+web/node_modules/
+web/dist/
+.vscode/
+.idea/

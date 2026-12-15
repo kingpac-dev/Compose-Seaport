@@ -70,9 +70,13 @@ func (s *Server) handleListRegistries(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
 
-	out := []types.RegistryItem{}
+	type rawRegistryRow struct {
+		item   types.RegistryItem
+		hasSec bool
+		skip   bool
+	}
+	var scanned []rawRegistryRow
 	for rows.Next() {
 		var item types.RegistryItem
 		var sec string
@@ -80,11 +84,22 @@ func (s *Server) handleListRegistries(w http.ResponseWriter, r *http.Request, cl
 		if err := rows.Scan(&item.ID, &item.OrgID, &item.Name, &item.Provider, &item.URL, &item.Username, &sec, &skipInt, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			continue
 		}
+		scanned = append(scanned, rawRegistryRow{
+			item:   item,
+			hasSec: sec != "",
+			skip:   skipInt != 0,
+		})
+	}
+	_ = rows.Close()
+
+	out := []types.RegistryItem{}
+	for _, row := range scanned {
+		item := row.item
 		if orgID == "" && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, item.OrgID) && !s.Auth.RBAC.Enforce(claims, item.OrgID, "*", "*", "project/*", "read") {
 			continue
 		}
-		item.HasSecret = sec != ""
-		item.TLSSkipVerify = skipInt != 0
+		item.HasSecret = row.hasSec
+		item.TLSSkipVerify = row.skip
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)

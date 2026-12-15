@@ -66,12 +66,19 @@ func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.OrgID = strings.TrimSpace(req.OrgID)
 	if req.OrgID == "" {
 		req.OrgID = s.resolveDefaultOrgIDForClaims(r, claims)
 	}
 	if !s.Auth.RBAC.Enforce(claims, req.OrgID, "*", "*", "endpoint/*", "write") {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	if strings.TrimSpace(req.NodeID) != "" {
+		if err := s.verifyNodeBelongsToOrg(r.Context(), req.OrgID, strings.TrimSpace(req.NodeID), claims.IsSuperAdmin); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 	req.IsSuperAdmin = claims.IsSuperAdmin
 	req.EnforceSocketAdmin = true
@@ -309,6 +316,7 @@ func (s *Server) handleCreateEndpointGroup(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.OrgID = strings.TrimSpace(req.OrgID)
 	if req.OrgID == "" {
 		req.OrgID = s.resolveDefaultOrgIDForClaims(r, claims)
 	}
@@ -386,6 +394,7 @@ func (s *Server) handleCreateEndpointTag(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	req.OrgID = strings.TrimSpace(req.OrgID)
 	if req.OrgID == "" {
 		req.OrgID = s.resolveDefaultOrgIDForClaims(r, claims)
 	}
@@ -505,7 +514,8 @@ func (s *Server) handleEndpointPullImage(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, "image required")
 		return
 	}
-	if err := s.Endpoints.PullImage(r.Context(), ep, req.Image); err != nil {
+	regAuth := s.resolveRegistryAuthForImage(r.Context(), ep.OrgID, req.Image)
+	if err := s.Endpoints.PullImageWithAuth(r.Context(), ep, req.Image, regAuth); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -780,4 +790,53 @@ func (s *Server) handleEndpointK8sScaleDeployment(w http.ResponseWriter, r *http
 		DiffText: fmt.Sprintf("replicas=%d", req.Replicas),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "scaled", "replicas": req.Replicas})
+}
+
+func (s *Server) handleEndpointK8sServices(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, r.PathValue("id"), "read")
+	if endpoints.ParseErrIsNotFound(err) {
+		writeError(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	items, err := s.Endpoints.ListK8sServices(r.Context(), ep, r.URL.Query().Get("namespace"))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []types.K8sServiceSummary{}, "k8s_error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleEndpointK8sApply(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, r.PathValue("id"), "operate")
+	if endpoints.ParseErrIsNotFound(err) {
+		writeError(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	var req struct {
+		Namespace    string `json:"namespace"`
+		ManifestYAML string `json:"manifest_yaml"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	results, err := s.Endpoints.ApplyK8sManifest(r.Context(), ep, req.Namespace, req.ManifestYAML)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = s.Audit.Record(r.Context(), types.AuditLog{
+		OrgID: ep.OrgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
+		Action: "k8s.manifest.apply", ResourceType: "k8s_endpoint", ResourceID: ep.ID,
+		DiffText: fmt.Sprintf("applied=%d", len(results)),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }

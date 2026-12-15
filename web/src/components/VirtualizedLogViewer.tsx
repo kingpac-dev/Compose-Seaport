@@ -53,9 +53,9 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
     if (!q) return logs;
     return logs.filter(
       (item) =>
-        item.line.toLowerCase().includes(q) ||
-        item.stream.toLowerCase().includes(q) ||
-        String(item.seq_id).includes(q)
+        (item.line || '').toLowerCase().includes(q) ||
+        (item.stream || '').toLowerCase().includes(q) ||
+        String(item.seq_id ?? '').includes(q)
     );
   }, [logs, filterText]);
 
@@ -146,6 +146,7 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
           <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
             {virtualizer.getVirtualItems().map((row) => {
               const item = filteredLogs[row.index];
+              if (!item) return null;
               const color =
                 item.stream === 'stderr'
                   ? 'text-rose-300'
