@@ -29,7 +29,33 @@ function ensureMonacoSetup() {
         schema: {
           type: 'object',
           properties: {
-            services: { type: 'object', additionalProperties: { type: 'object' } },
+            name: { type: 'string' },
+            version: { type: 'string' },
+            services: {
+              type: 'object',
+              additionalProperties: {
+                type: 'object',
+                properties: {
+                  image: { type: 'string' },
+                  build: { type: ['string', 'object'] },
+                  container_name: { type: 'string' },
+                  command: { type: ['string', 'array'] },
+                  entrypoint: { type: ['string', 'array'] },
+                  ports: { type: 'array', items: { type: ['string', 'object'] } },
+                  expose: { type: 'array', items: { type: ['string', 'number'] } },
+                  volumes: { type: 'array', items: { type: ['string', 'object'] } },
+                  environment: { type: ['object', 'array'] },
+                  env_file: { type: ['string', 'array'] },
+                  depends_on: { type: ['array', 'object'] },
+                  networks: { type: ['array', 'object'] },
+                  restart: { type: 'string', enum: ['no', 'always', 'on-failure', 'unless-stopped'] },
+                  healthcheck: { type: 'object' },
+                  deploy: { type: 'object' },
+                  labels: { type: ['object', 'array'] },
+                  logging: { type: 'object' },
+                },
+              },
+            },
             networks: { type: 'object' },
             volumes: { type: 'object' },
             secrets: { type: 'object' },
@@ -71,7 +97,7 @@ export function MonacoComposeIDE({
 
     const uri = monaco.Uri.parse(`file:///stacks/${stackId}/${filename}`);
     let model = monaco.editor.getModel(uri);
-    if (!model) {
+    if (!model || model.isDisposed()) {
       model = monaco.editor.createModel(value, language, uri);
     } else if (model.getValue() !== value) {
       model.setValue(value);
@@ -97,18 +123,27 @@ export function MonacoComposeIDE({
     return () => {
       sub.dispose();
       editor.dispose();
+      if (model && !model.isDisposed()) {
+        model.dispose();
+      }
       editorRef.current = null;
     };
   }, [stackId, filename, language, readOnly]);
 
   useEffect(() => {
     const ed = editorRef.current;
-    if (!ed) return;
+    if (!ed || ed.hasTextFocus()) return;
     const model = ed.getModel();
-    if (model && model.getValue() !== value) {
-      model.setValue(value);
+    if (model && !model.isDisposed() && model.getValue() !== value) {
+      if (readOnly) {
+        model.setValue(value);
+      } else {
+        ed.pushUndoStop();
+        ed.executeEdits('sync-value', [{ range: model.getFullModelRange(), text: value }]);
+        ed.pushUndoStop();
+      }
     }
-  }, [value]);
+  }, [value, readOnly]);
 
   return (
     <div
@@ -118,3 +153,5 @@ export function MonacoComposeIDE({
     />
   );
 }
+
+export default MonacoComposeIDE;

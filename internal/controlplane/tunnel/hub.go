@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,11 +41,13 @@ type AgentEnrollResult struct {
 
 // Hub terminates outbound mTLS + yamux connections from Managed Runtime & Build Agents.
 type Hub struct {
-	store    *db.DB
-	CA       *InternalCA
-	mu       sync.RWMutex
-	sessions map[string]*yamux.Session
-	listener net.Listener
+	store     *db.DB
+	CA        *InternalCA
+	mu        sync.RWMutex
+	sessions  map[string]*yamux.Session
+	listener  net.Listener
+	serverDNS []string
+	serverIPs []net.IP
 }
 
 func NewHub(store *db.DB, ca *InternalCA) *Hub {
@@ -55,9 +58,21 @@ func NewHub(store *db.DB, ca *InternalCA) *Hub {
 	}
 }
 
+// SetServerSANs configures custom DNS names and IPs embedded into the Tunnel Hub mTLS server certificate.
+func (h *Hub) SetServerSANs(dns []string, ips []net.IP) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.serverDNS = append([]string{}, dns...)
+	h.serverIPs = append([]net.IP{}, ips...)
+}
+
 // ListenAndServe starts the mTLS + yamux server accepting outbound agent connections.
 func (h *Hub) ListenAndServe(ctx context.Context, addr string) error {
-	serverCert, err := h.CA.IssueServerCert(nil, nil)
+	h.mu.RLock()
+	dns := append([]string{}, h.serverDNS...)
+	ips := append([]net.IP{}, h.serverIPs...)
+	h.mu.RUnlock()
+	serverCert, err := h.CA.IssueServerCert(dns, ips)
 	if err != nil {
 		return fmt.Errorf("issue hub server cert: %w", err)
 	}
@@ -123,6 +138,13 @@ func (h *Hub) handleConn(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	peerSum := sha256.Sum256(state.PeerCertificates[0].Raw)
+	peerFP := hex.EncodeToString(peerSum[:])
+	nodeRec, nerr := h.store.GetNode(ctx, nodeID)
+	if nerr != nil || nodeRec.CertFingerprint == "" || nodeRec.CertFingerprint != peerFP {
+		_ = tlsConn.Close()
+		return
+	}
 
 	ycfg := yamux.DefaultConfig()
 	ycfg.EnableKeepAlive = true
@@ -142,11 +164,13 @@ func (h *Hub) handleConn(ctx context.Context, conn net.Conn) {
 	h.sessions[nodeID] = sess
 	h.mu.Unlock()
 
+	now := db.NowMillis()
 	if node, err := h.store.GetNode(ctx, nodeID); err == nil {
 		node.Status = "online"
-		node.LastSeenAt = db.NowMillis()
+		node.LastSeenAt = now
 		_ = h.store.UpsertNode(ctx, node)
 	}
+	_, _ = h.store.Exec(ctx, `UPDATE endpoints SET status = 'online', last_check_at = ?, updated_at = ? WHERE node_id = ?`, now, now, nodeID)
 
 	// Wait until session closes
 	<-sess.CloseChan()
@@ -161,6 +185,7 @@ func (h *Hub) handleConn(ctx context.Context, conn net.Conn) {
 		node.Status = "offline"
 		_ = h.store.UpsertNode(context.Background(), node)
 	}
+	_, _ = h.store.Exec(context.Background(), `UPDATE endpoints SET status = 'offline', updated_at = ? WHERE node_id = ?`, db.NowMillis(), nodeID)
 }
 
 // IsConnected reports whether an active mTLS+yamux session exists for nodeID.
@@ -188,6 +213,8 @@ func (h *Hub) CallRPC(ctx context.Context, nodeID, method string, params any, re
 
 	if dl, ok := ctx.Deadline(); ok {
 		_ = stream.SetDeadline(dl)
+	} else if strings.HasPrefix(method, "compose.") || method == "docker.image_pull" || strings.HasPrefix(method, "backup.") {
+		_ = stream.SetDeadline(time.Now().Add(5 * time.Minute))
 	} else {
 		_ = stream.SetDeadline(time.Now().Add(30 * time.Second))
 	}
@@ -310,6 +337,10 @@ func (h *Hub) EnrollAgent(ctx context.Context, rawToken, tunnelAddr string) (*Ag
 		return nil, err
 	}
 	_, _ = h.store.Exec(ctx, `UPDATE join_tokens SET used_at = ? WHERE id = ?`, db.NowMillis(), tokID)
+	var linkedEpID string
+	if err := h.store.QueryRow(ctx, `SELECT endpoint_id FROM endpoint_join_links WHERE token_id = ?`, tokID).Scan(&linkedEpID); err == nil && linkedEpID != "" {
+		_, _ = h.store.Exec(ctx, `UPDATE endpoints SET node_id = ?, updated_at = ? WHERE id = ?`, nodeID, db.NowMillis(), linkedEpID)
+	}
 
 	return &AgentEnrollResult{
 		NodeID:          nodeID,

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	agentclient "github.com/kingpac-dev/compose-seaport/internal/agent/client"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/engine"
@@ -42,9 +43,10 @@ type Server struct {
 	Endpoints  *endpoints.Service
 	LocalAgent *agentclient.LocalAgent
 
-	brokersMu sync.Mutex
-	brokers   map[string]*streammux.LogBroker
-	mux       *http.ServeMux
+	brokersMu    sync.Mutex
+	brokers      map[string]*streammux.LogBroker
+	loginLimiter *loginRateLimiter
+	mux          *http.ServeMux
 }
 
 func NewServer(
@@ -72,16 +74,17 @@ func NewServer(
 		Audit:      auditSvc,
 		Bridge:     bridgeSvc,
 		Endpoints:  endpoints.NewService(store, v, hub, bridgeSvc, localAgent, cfg),
-		LocalAgent: localAgent,
-		brokers:    map[string]*streammux.LogBroker{},
-		mux:        http.NewServeMux(),
+		LocalAgent:   localAgent,
+		brokers:      map[string]*streammux.LogBroker{},
+		loginLimiter: newLoginRateLimiter(10, 5*time.Minute),
+		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return securityHeadersMiddleware(s.mux)
 }
 
 func (s *Server) getLogBroker(key string) *streammux.LogBroker {
@@ -161,6 +164,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/environments", s.requireAuth(s.handleCreateEnv))
 	s.mux.HandleFunc("GET /api/v1/users", s.requireAuth(s.handleListUsers))
 	s.mux.HandleFunc("POST /api/v1/users", s.requireAuth(s.handleCreateUser))
+	s.mux.HandleFunc("DELETE /api/v1/users/{id}", s.requireAuth(s.handleDeleteUser))
+	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.requireAuth(s.handleChangePassword))
+	s.mux.HandleFunc("GET /api/v1/tokens", s.requireAuth(s.handleListAPITokens))
+	s.mux.HandleFunc("POST /api/v1/tokens", s.requireAuth(s.handleCreateAPIToken))
+	s.mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.requireAuth(s.handleRevokeAPIToken))
 	s.mux.HandleFunc("POST /api/v1/rbac/bindings", s.requireAuth(s.handleUpsertRoleBinding))
 
 	// Stacks (File-First + CLI Discovery + Resolved Preview + SSE Logs + Rollout)
@@ -168,18 +176,26 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/stacks", s.requireAuth(s.handleSaveStack))
 	s.mux.HandleFunc("GET /api/v1/stacks/discover", s.requireAuth(s.handleDiscoverStacks))
 	s.mux.HandleFunc("POST /api/v1/stacks/adopt-cli", s.requireAuth(s.handleAdoptCLIStack))
+	s.mux.HandleFunc("POST /api/v1/stacks/adopt-all", s.requireAuth(s.handleAdoptAllCLIStacks))
 	s.mux.HandleFunc("GET /api/v1/stacks/{id}", s.requireAuth(s.handleGetStack))
 	s.mux.HandleFunc("PUT /api/v1/stacks/{id}", s.requireAuth(s.handleUpdateStack))
 	s.mux.HandleFunc("DELETE /api/v1/stacks/{id}", s.requireAuth(s.handleDeleteStack))
 	s.mux.HandleFunc("POST /api/v1/stacks/{id}/resolved", s.requireAuth(s.handleResolvedPreview))
 	s.mux.HandleFunc("POST /api/v1/stacks/{id}/action", s.requireAuth(s.handleStackAction))
+	s.mux.HandleFunc("GET /api/v1/stacks/{id}/deployments", s.requireAuth(s.handleListStackDeployments))
+	s.mux.HandleFunc("GET /api/v1/stacks/{id}/revisions", s.requireAuth(s.handleListStackRevisions))
+	s.mux.HandleFunc("POST /api/v1/stacks/{id}/revisions/{revId}/restore", s.requireAuth(s.handleRestoreStackRevision))
+	s.mux.HandleFunc("POST /api/v1/stacks/{id}/build", s.requireAuth(s.handleBuildStack))
 	s.mux.HandleFunc("GET /api/v1/stacks/{id}/logs", s.requireAuth(s.handleStackLogsSSE))
 
 	// Docker Engine v29 Resources (Containers, Images, Volumes + Archive File Browser, Networks)
 	s.mux.HandleFunc("GET /api/v1/resources/containers", s.requireAuth(s.handleListContainers))
 	s.mux.HandleFunc("POST /api/v1/resources/containers/{id}/{action}", s.requireAuth(s.handleContainerAction))
+	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/inspect", s.requireAuth(s.handleInspectContainer))
+	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/stats", s.requireAuth(s.handleContainerStats))
 	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/logs", s.requireAuth(s.handleContainerLogsSSE))
 	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/terminal", s.requireAuth(s.handleContainerTerminalWS))
+	s.mux.HandleFunc("POST /api/v1/resources/prune", s.requireAuth(s.handlePruneResources))
 	s.mux.HandleFunc("GET /api/v1/resources/images", s.requireAuth(s.handleListImages))
 	s.mux.HandleFunc("POST /api/v1/resources/images/pull", s.requireAuth(s.handlePullImage))
 	s.mux.HandleFunc("DELETE /api/v1/resources/images/{id}", s.requireAuth(s.handleRemoveImage))
@@ -187,6 +203,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/resources/volumes", s.requireAuth(s.handleCreateVolume))
 	s.mux.HandleFunc("DELETE /api/v1/resources/volumes/{name}", s.requireAuth(s.handleRemoveVolume))
 	s.mux.HandleFunc("GET /api/v1/resources/containers/{id}/files", s.requireAuth(s.handleBrowseArchive))
+	s.mux.HandleFunc("POST /api/v1/resources/containers/{id}/files", s.requireAuth(s.handleWriteContainerArchive))
+	s.mux.HandleFunc("GET /api/v1/resources/events", s.requireAuth(s.handleDockerEvents))
+	s.mux.HandleFunc("GET /api/v1/resources/host-audit", s.requireAuth(s.handleHostAudit))
 	s.mux.HandleFunc("GET /api/v1/resources/networks", s.requireAuth(s.handleListNetworks))
 	s.mux.HandleFunc("POST /api/v1/resources/networks", s.requireAuth(s.handleCreateNetwork))
 	s.mux.HandleFunc("DELETE /api/v1/resources/networks/{id}", s.requireAuth(s.handleRemoveNetwork))
@@ -197,16 +216,24 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/secrets/{id}", s.requireAuth(s.handleDeleteSecret))
 	s.mux.HandleFunc("GET /api/v1/jobs", s.requireAuth(s.handleListJobs))
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(s.handleCancelJob))
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/retry", s.requireAuth(s.handleRetryJob))
+	s.mux.HandleFunc("GET /api/v1/gitops/sources", s.requireAuth(s.handleListGitSources))
 	s.mux.HandleFunc("POST /api/v1/gitops/sources", s.requireAuth(s.handleSaveGitSource))
+	s.mux.HandleFunc("POST /api/v1/gitops/sources/{id}/sync", s.requireAuth(s.handleSyncGitSource))
+	s.mux.HandleFunc("DELETE /api/v1/gitops/sources/{id}", s.requireAuth(s.handleDeleteGitSource))
 	s.mux.HandleFunc("GET /api/v1/proxy/routes", s.requireAuth(s.handleListProxyRoutes))
 	s.mux.HandleFunc("POST /api/v1/proxy/routes", s.requireAuth(s.handleApplyProxyRoute))
+	s.mux.HandleFunc("DELETE /api/v1/proxy/routes/{id}", s.requireAuth(s.handleDeleteProxyRoute))
 
 	// Nodes, Telemetry, Backups
 	s.mux.HandleFunc("GET /api/v1/nodes", s.requireAuth(s.handleListNodes))
 	s.mux.HandleFunc("POST /api/v1/nodes/tokens", s.requireAuth(s.handleCreateJoinToken))
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/telemetry", s.requireAuth(s.handleNodeTelemetry))
 	s.mux.HandleFunc("GET /api/v1/backups/configs", s.requireAuth(s.handleListBackups))
+	s.mux.HandleFunc("GET /api/v1/backups/runs", s.requireAuth(s.handleListBackupRuns))
+	s.mux.HandleFunc("GET /api/v1/backups/runs/{id}/restore-plan", s.requireAuth(s.handleBackupRestorePlan))
 	s.mux.HandleFunc("POST /api/v1/backups/configs", s.requireAuth(s.handleCreateBackupConfig))
+	s.mux.HandleFunc("DELETE /api/v1/backups/configs/{id}", s.requireAuth(s.handleDeleteBackupConfig))
 	s.mux.HandleFunc("POST /api/v1/backups/{id}/run", s.requireAuth(s.handleRunBackup))
 
 	// Portainer.io Bridge & Migration
@@ -244,6 +271,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/docker/networks", s.requireAuth(s.handleEndpointCreateNetwork))
 	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}/docker/networks/{netId}", s.requireAuth(s.handleEndpointRemoveNetwork))
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/namespaces", s.requireAuth(s.handleEndpointK8sNamespaces))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/pods", s.requireAuth(s.handleEndpointK8sPods))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/deployments", s.requireAuth(s.handleEndpointK8sDeployments))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/pods/{namespace}/{name}/logs", s.requireAuth(s.handleEndpointK8sPodLogs))
+	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}/k8s/pods/{namespace}/{name}", s.requireAuth(s.handleEndpointK8sDeletePod))
+	s.mux.HandleFunc("PATCH /api/v1/endpoints/{id}/k8s/deployments/{namespace}/{name}/scale", s.requireAuth(s.handleEndpointK8sScaleDeployment))
 
 	s.mux.HandleFunc("GET /api/v1/endpoint-groups", s.requireAuth(s.handleListEndpointGroups))
 	s.mux.HandleFunc("POST /api/v1/endpoint-groups", s.requireAuth(s.handleCreateEndpointGroup))
@@ -253,8 +285,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/endpoint-tags", s.requireAuth(s.handleCreateEndpointTag))
 	s.mux.HandleFunc("DELETE /api/v1/endpoint-tags/{id}", s.requireAuth(s.handleDeleteEndpointTag))
 
-	// Templates, Security Scanner, Audit, Notifications, OIDC, Swarm, Self-Upgrade
+	// Templates, Security Scanner, Audit, Notifications, OIDC, Swarm, Self-Upgrade, Registries
+	s.mux.HandleFunc("GET /api/v1/registries", s.requireAuth(s.handleListRegistries))
+	s.mux.HandleFunc("POST /api/v1/registries", s.requireAuth(s.handleCreateRegistry))
+	s.mux.HandleFunc("PUT /api/v1/registries/{id}", s.requireAuth(s.handleUpdateRegistry))
+	s.mux.HandleFunc("DELETE /api/v1/registries/{id}", s.requireAuth(s.handleDeleteRegistry))
+	s.mux.HandleFunc("POST /api/v1/registries/{id}/test", s.requireAuth(s.handleTestRegistry))
 	s.mux.HandleFunc("GET /api/v1/templates", s.requireAuth(s.handleListTemplates))
+	s.mux.HandleFunc("GET /api/v1/templates/custom", s.requireAuth(s.handleListCustomTemplates))
+	s.mux.HandleFunc("POST /api/v1/templates/custom", s.requireAuth(s.handleCreateCustomTemplate))
+	s.mux.HandleFunc("DELETE /api/v1/templates/custom/{id}", s.requireAuth(s.handleDeleteCustomTemplate))
 	s.mux.HandleFunc("POST /api/v1/templates/parse-portainer", s.requireAuth(s.handleParsePortainerCatalog))
 	s.mux.HandleFunc("POST /api/v1/templates/deploy", s.requireAuth(s.handleDeployTemplate))
 	s.mux.HandleFunc("POST /api/v1/security/lint", s.requireAuth(s.handleLintCompose))
@@ -262,11 +302,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/audit", s.requireAuth(s.handleListAuditLogs))
 	s.mux.HandleFunc("GET /api/v1/notifications", s.requireAuth(s.handleListNotifications))
 	s.mux.HandleFunc("POST /api/v1/notifications", s.requireAuth(s.handleAddNotification))
+	s.mux.HandleFunc("POST /api/v1/notifications/{id}/test", s.requireAuth(s.handleTestNotification))
 	s.mux.HandleFunc("DELETE /api/v1/notifications/{id}", s.requireAuth(s.handleDeleteNotification))
 	s.mux.HandleFunc("GET /api/v1/settings/oidc", s.requireAuth(s.handleGetOIDC))
 	s.mux.HandleFunc("POST /api/v1/settings/oidc", s.requireAuth(s.handleConfigureOIDC))
+	s.mux.HandleFunc("GET /api/v1/settings/ai", s.requireAuth(s.handleGetAIConfig))
+	s.mux.HandleFunc("POST /api/v1/settings/ai", s.requireAuth(s.handleSaveAIConfig))
+	s.mux.HandleFunc("POST /api/v1/diagnostics/analyze", s.requireAuth(s.handleAnalyzeDiagnostics))
 	s.mux.HandleFunc("GET /api/v1/swarm/status", s.requireAuth(s.handleSwarmStatus))
 	s.mux.HandleFunc("POST /api/v1/upgrade/check", s.requireAuth(s.handleUpgradePlan))
+
+	// v1.3 FinOps 30-Day Telemetry, Prometheus Metrics & OpenTofu/Terraform HCL Exporter
+	s.mux.HandleFunc("GET /api/v1/nodes/{id}/telemetry/history", s.requireAuth(s.handleNodeTelemetryHistory))
+	s.mux.HandleFunc("GET /api/v1/finops/recommendations", s.requireAuth(s.handleFinOpsRecommendations))
+	s.mux.HandleFunc("GET /api/v1/metrics", s.requireAuth(s.handleMetrics))
+	s.mux.HandleFunc("GET /api/v1/iac/export", s.requireAuth(s.handleExportIaCHCL))
 
 	// Embedded React SPA Fallback
 	distFS, err := fs.Sub(web.DistFS, "dist")
@@ -301,6 +351,17 @@ func (s *Server) requireAuth(next authedHandler) http.HandlerFunc {
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
+		}
+		if claims.TokenScope == "metrics_only" {
+			if r.Method != http.MethodGet || (r.URL.Path != "/api/v1/metrics" && r.URL.Path != "/api/v1/health") {
+				writeError(w, http.StatusForbidden, "token scope metrics_only restricts access to GET /api/v1/metrics")
+				return
+			}
+		} else if claims.TokenScope == "read_only" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+				writeError(w, http.StatusForbidden, "token scope read_only denies mutating requests")
+				return
+			}
 		}
 		next(w, r, claims)
 	}

@@ -108,7 +108,8 @@ func LintComposeSecurity(composeYAML string, isSuperAdmin bool) ([]LintFinding, 
 
 // ScanImage executes Trivy or Grype (if installed on host) via exec.CommandContext (zero sh -c).
 func ScanImage(ctx context.Context, imageRef string) (*ImageScanReport, error) {
-	if imageRef == "" || strings.ContainsAny(imageRef, " \t\n;|&$`") {
+	imageRef = strings.TrimSpace(imageRef)
+	if imageRef == "" || strings.HasPrefix(imageRef, "-") || strings.ContainsAny(imageRef, " \t\r\n;|&$`\"'\\") {
 		return nil, fmt.Errorf("invalid image reference %q", imageRef)
 	}
 	if trivyBin, err := exec.LookPath("trivy"); err == nil {

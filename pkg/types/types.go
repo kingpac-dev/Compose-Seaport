@@ -359,3 +359,72 @@ type K8sNamespaceSummary struct {
 	Status    string `json:"status"`
 	CreatedAt string `json:"created_at,omitempty"`
 }
+
+// K8sPodSummary describes a Kubernetes Pod returned from K8s CoreV1 API.
+type K8sPodSummary struct {
+	Name            string   `json:"name"`
+	Namespace       string   `json:"namespace"`
+	Phase           string   `json:"phase"`
+	NodeName        string   `json:"node_name,omitempty"`
+	PodIP           string   `json:"pod_ip,omitempty"`
+	Restarts        int      `json:"restarts"`
+	ReadyContainers int      `json:"ready_containers"`
+	TotalContainers int      `json:"total_containers"`
+	Images          []string `json:"images"`
+	CreatedAt       string   `json:"created_at,omitempty"`
+}
+
+// K8sDeploymentSummary describes a Kubernetes Deployment returned from K8s AppsV1 API.
+type K8sDeploymentSummary struct {
+	Name              string   `json:"name"`
+	Namespace         string   `json:"namespace"`
+	Replicas          int      `json:"replicas"`
+	ReadyReplicas     int      `json:"ready_replicas"`
+	AvailableReplicas int      `json:"available_replicas"`
+	Images            []string `json:"images"`
+	CreatedAt         string   `json:"created_at,omitempty"`
+}
+
+// DiscoveredStack represents a live Compose/Swarm/Portainer stack detected on an environment.
+type DiscoveredStack struct {
+	Name             string   `json:"name"`
+	Source           string   `json:"source"` // docker_compose, docker_swarm, portainer
+	Status           string   `json:"status"` // running, partial, stopped
+	DiskPath         string   `json:"disk_path,omitempty"`
+	ConfigFiles      string   `json:"config_files,omitempty"`
+	Services         []string `json:"services,omitempty"`
+	ContainerCount   int      `json:"container_count"`
+	RunningCount     int      `json:"running_count"`
+	Managed          bool     `json:"managed"`
+	ManagedStackID   string   `json:"managed_stack_id,omitempty"`
+	PortainerConnID  string   `json:"portainer_conn_id,omitempty"`
+	PortainerStackID int      `json:"portainer_stack_id,omitempty"`
+	EndpointID       string   `json:"endpoint_id,omitempty"`
+}
+
+// RegistryItem describes a private OCI / Docker container registry entry (never exposes plaintext credentials).
+type RegistryItem struct {
+	ID            string `json:"id"`
+	OrgID         string `json:"org_id"`
+	Name          string `json:"name"`
+	Provider      string `json:"provider"` // dockerhub, ghcr, harbor, gitlab, ecr, custom
+	URL           string `json:"url"`
+	Username      string `json:"username"`
+	HasSecret     bool   `json:"has_secret"`
+	TLSSkipVerify bool   `json:"tls_skip_verify"`
+	CreatedAt     int64  `json:"created_at"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
+// DeploymentItem records a manual, GitOps, or Zone 3 build execution for a stack.
+type DeploymentItem struct {
+	ID          string `json:"id"`
+	StackID     string `json:"stack_id"`
+	TriggerType string `json:"trigger_type"`
+	CommitSHA   string `json:"commit_sha,omitempty"`
+	PRNumber    int    `json:"pr_number,omitempty"`
+	Status      string `json:"status"`
+	LogsText    string `json:"logs_text,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+	FinishedAt  int64  `json:"finished_at,omitempty"`
+}

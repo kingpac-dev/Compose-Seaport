@@ -11,6 +11,9 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -19,7 +22,11 @@ import (
 	"github.com/kingpac-dev/compose-seaport/internal/agent/hostops"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/proxy"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/securefs"
+	"github.com/kingpac-dev/compose-seaport/internal/agent/streammux"
+	"github.com/kingpac-dev/compose-seaport/internal/builder/pipeline"
+	"github.com/kingpac-dev/compose-seaport/internal/builder/scanner"
 	"github.com/kingpac-dev/compose-seaport/pkg/rpc"
+	"github.com/kingpac-dev/compose-seaport/pkg/security"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 )
 
@@ -114,7 +121,7 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 		if err := json.Unmarshal(rawParams, &opts); err != nil {
 			return nil, err
 		}
-		var lines []string
+		lines := []string{}
 		err := a.Compose.Up(ctx, opts, func(line string) { lines = append(lines, line) })
 		return map[string]any{"logs": lines}, err
 
@@ -128,11 +135,122 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 		}
 		return map[string]string{"status": "down"}, a.Compose.Down(ctx, p.Options, p.RemoveVolumes)
 
+	case "compose.pull":
+		var opts composeclient.DeployOptions
+		if err := json.Unmarshal(rawParams, &opts); err != nil {
+			return nil, err
+		}
+		lines := []string{}
+		err := a.Compose.Pull(ctx, opts, func(line string) { lines = append(lines, line) })
+		return map[string]any{"logs": lines}, err
+
+	case "compose.restart":
+		var opts composeclient.DeployOptions
+		if err := json.Unmarshal(rawParams, &opts); err != nil {
+			return nil, err
+		}
+		lines := []string{}
+		err := a.Compose.Restart(ctx, opts, func(line string) { lines = append(lines, line) })
+		return map[string]any{"logs": lines}, err
+
+	case "compose.ps":
+		var opts composeclient.DeployOptions
+		if err := json.Unmarshal(rawParams, &opts); err != nil {
+			return nil, err
+		}
+		return a.Compose.Ps(ctx, opts)
+
 	case "docker.containers":
 		if a.Engine == nil {
 			return []types.ContainerSummary{}, nil
 		}
 		return a.Engine.ListContainers(ctx, true)
+
+	case "docker.container_logs":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID   string `json:"id"`
+			Tail string `json:"tail"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if p.Tail == "" {
+			p.Tail = "200"
+		}
+		rc, hasTTY, err := a.Engine.ContainerLogs(ctx, p.ID, false, p.Tail)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		if !hasTTY {
+			var lines []string
+			_ = streammux.DemuxLogs(ctx, io.LimitReader(rc, 512*1024), false, nil, func(ev rpc.LogEvent) {
+				lines = append(lines, ev.Line)
+			})
+			return map[string]string{"logs": strings.Join(lines, "\n")}, nil
+		}
+		raw, _ := io.ReadAll(io.LimitReader(rc, 512*1024))
+		return map[string]string{"logs": string(raw)}, nil
+
+	case "docker.container_files":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID   string `json:"id"`
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		entries, content, err := a.Engine.BrowseContainerArchive(ctx, p.ID, p.Path)
+		if err != nil {
+			return nil, err
+		}
+		if entries == nil {
+			entries = []types.ArchiveEntry{}
+		}
+		return map[string]any{"entries": entries, "content": content}, nil
+
+	case "docker.container_file_write":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID       string `json:"id"`
+			Dir      string `json:"dir"`
+			Filename string `json:"filename"`
+			Content  string `json:"content"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "written"}, a.Engine.WriteContainerArchiveFile(ctx, p.ID, p.Dir, p.Filename, []byte(p.Content))
+
+	case "docker.events":
+		if a.Engine == nil {
+			return []map[string]any{}, nil
+		}
+		var p struct {
+			SinceMinutes int `json:"since_minutes"`
+		}
+		_ = json.Unmarshal(rawParams, &p)
+		if ev, ok := a.Engine.(interface {
+			ListRecentEvents(context.Context, int) ([]map[string]any, error)
+		}); ok {
+			return ev.ListRecentEvents(ctx, p.SinceMinutes)
+		}
+		return []map[string]any{}, nil
+
+	case "docker.host_audit":
+		diags, err := engine.AuditLogDrivers(ctx, a.Engine)
+		if err != nil {
+			return map[string]any{"host": hostops.HostSummary(), "log_drivers": []hostops.LogDriverDiagnostic{}, "error": err.Error()}, nil
+		}
+		return map[string]any{"host": hostops.HostSummary(), "log_drivers": diags}, nil
 
 	case "docker.container_action":
 		if a.Engine == nil {
@@ -169,12 +287,62 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 			return nil, fmt.Errorf("docker engine unavailable")
 		}
 		var p struct {
-			Image string `json:"image"`
+			Image        string `json:"image"`
+			RegistryAuth string `json:"registry_auth"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
+		if p.RegistryAuth != "" {
+			if ap, ok := a.Engine.(interface {
+				PullImageWithAuth(context.Context, string, string) error
+			}); ok {
+				return map[string]string{"status": "pulled"}, ap.PullImageWithAuth(ctx, p.Image, p.RegistryAuth)
+			}
+		}
 		return map[string]string{"status": "pulled"}, a.Engine.PullImage(ctx, p.Image)
+
+	case "docker.container_inspect":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return a.Engine.InspectContainer(ctx, p.ID)
+
+	case "docker.container_stats":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return a.Engine.ContainerStatsOnce(ctx, p.ID)
+
+	case "docker.prune":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		pe, ok := a.Engine.(interface {
+			PruneResources(context.Context, string) (map[string]any, error)
+		})
+		if !ok {
+			return nil, fmt.Errorf("engine does not support prune")
+		}
+		return pe.PruneResources(ctx, p.Kind)
 
 	case "docker.image_remove":
 		if a.Engine == nil {
@@ -270,6 +438,83 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 			return nil, err
 		}
 		return map[string]string{"status": "applied"}, a.Proxy.ApplyRoute(ctx, spec)
+
+	case "proxy.delete_route":
+		if a.Proxy == nil {
+			return nil, fmt.Errorf("no proxy driver configured on node")
+		}
+		var p struct {
+			RouteID string `json:"route_id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "deleted"}, a.Proxy.RemoveRoute(ctx, p.RouteID)
+
+	case "build.execute":
+		var p struct {
+			pipeline.BuildRequest
+			ScanAfter bool `json:"scan_after"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		red := security.NewSecretRedactor()
+		var logs []string
+		res, err := pipeline.Execute(ctx, p.BuildRequest, red, func(line string) {
+			logs = append(logs, line)
+		})
+		if err != nil {
+			return map[string]any{"logs": logs}, err
+		}
+		var scanRep *scanner.ImageScanReport
+		if p.ScanAfter && p.ImageTag != "" {
+			if rep, serr := scanner.ScanImage(ctx, p.ImageTag); serr == nil {
+				scanRep = rep
+			}
+		}
+		return map[string]any{
+			"build": res,
+			"scan":  scanRep,
+			"logs":  logs,
+		}, nil
+
+	case "backup.run":
+		var p struct {
+			StackDir  string `json:"stack_dir"`
+			DBType    string `json:"db_type"`
+			DBService string `json:"db_service"`
+			S3Bucket  string `json:"s3_bucket"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		var dumpSize int64
+		var msgs []string
+		if p.DBType != "" && p.DBType != "none" && p.DBService != "" {
+			dumpPath := filepath.Join(a.FS.StacksRoot(), ".backups", fmt.Sprintf("dump-%d.bak", time.Now().Unix()))
+			sz, derr := hostops.RunLogicalDump(ctx, hostops.LogicalDumpSpec{
+				DBType: p.DBType, ContainerName: p.DBService, OutputPath: dumpPath,
+			})
+			if derr != nil {
+				msgs = append(msgs, "logical dump: "+derr.Error())
+			} else {
+				dumpSize = sz
+				msgs = append(msgs, fmt.Sprintf("logical dump ok (%d bytes)", sz))
+			}
+		}
+		if resticBin, rerr := exec.LookPath("restic"); rerr == nil && p.S3Bucket != "" && p.StackDir != "" {
+			args := hostops.BuildResticBackupArgs("s3:"+p.S3Bucket, p.StackDir)
+			out, berr := exec.CommandContext(ctx, resticBin, args...).CombinedOutput()
+			if berr != nil {
+				msgs = append(msgs, fmt.Sprintf("restic: %v (%s)", berr, strings.TrimSpace(string(out))))
+			} else {
+				msgs = append(msgs, "restic backup ok")
+			}
+		} else if p.S3Bucket != "" {
+			msgs = append(msgs, "restic binary not installed on host; dry-run planned")
+		}
+		return map[string]any{"size_bytes": dumpSize, "message": strings.Join(msgs, "; ")}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown agent rpc method %q", method)

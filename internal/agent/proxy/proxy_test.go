@@ -90,3 +90,68 @@ func TestTraefikDriverDynamicYAML(t *testing.T) {
 		t.Fatalf("unexpected Traefik dynamic YAML:\n%s", string(raw))
 	}
 }
+
+func TestCaddyAndTraefikFailoverHealthCheckConfig(t *testing.T) {
+	var lastCaddyPayload string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		lastCaddyPayload = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	caddyDrv, err := proxy.NewCaddyDriver(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := proxy.RouteSpec{
+		RouteID:           "geo-api",
+		Domains:           []string{"geo.example.com"},
+		UpstreamAddrs:     []string{"10.0.1.10:8080"},
+		FailoverAddrs:     []string{"10.0.2.10:8080"},
+		GeoRegion:         "ap-southeast-1",
+		LBPolicy:          "first",
+		HealthCheckPath:   "/healthz",
+		HealthIntervalSec: 10,
+		EnableTLS:         true,
+		ChallengeType:     "http-01",
+	}
+	if err := caddyDrv.ApplyRoute(context.Background(), spec); err != nil {
+		t.Fatalf("Caddy ApplyRoute with failover failed: %v", err)
+	}
+	for _, want := range []string{`"10.0.1.10:8080"`, `"10.0.2.10:8080"`, `"/healthz"`, `"10s"`, `"first"`, `"load_balancing"`} {
+		if !strings.Contains(lastCaddyPayload, want) {
+			t.Fatalf("expected Caddy config to contain %s, got: %s", want, lastCaddyPayload)
+		}
+	}
+
+	// Reject invalid policy or health path
+	bad := spec
+	bad.LBPolicy = "invalid_algo"
+	if err := caddyDrv.ApplyRoute(context.Background(), bad); err == nil {
+		t.Fatalf("expected unsupported LBPolicy to be rejected")
+	}
+	bad2 := spec
+	bad2.HealthCheckPath = "no-leading-slash"
+	if err := caddyDrv.ApplyRoute(context.Background(), bad2); err == nil {
+		t.Fatalf("expected invalid HealthCheckPath to be rejected")
+	}
+
+	dir := t.TempDir()
+	traefikDrv, err := proxy.NewTraefikDriver(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := traefikDrv.ApplyRoute(context.Background(), spec); err != nil {
+		t.Fatalf("Traefik ApplyRoute with failover failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "geo-api.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"10.0.1.10:8080", "10.0.2.10:8080", "/healthz", "10s", "healthCheck"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("expected Traefik dynamic YAML to contain %s:\n%s", want, string(raw))
+		}
+	}
+}

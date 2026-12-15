@@ -113,6 +113,8 @@ func dispatch(ctx context.Context, method string, p callParams, logSink func(str
 		return ComposePs(ctx, p.Options)
 	case "pull":
 		return map[string]string{"status": "ok"}, ComposePull(ctx, p.Options, logSink)
+	case "restart":
+		return map[string]string{"status": "ok"}, ComposeRestart(ctx, p.Options, logSink)
 	default:
 		return nil, fmt.Errorf("unknown method %q", method)
 	}

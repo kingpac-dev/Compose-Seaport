@@ -1,31 +1,35 @@
-import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   ArrowDownUp,
-  Box,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Cloud,
   Copy,
   Edit3,
+  Eye,
   FolderKanban,
   Globe,
   KeyRound,
-  Layers,
-  Link2,
-  Network,
+  LifeBuoy,
+  Lock,
+  Plug,
   Plus,
   RefreshCw,
   Search,
   Server,
   Shield,
+  ShieldCheck,
   Tag,
+  Terminal,
   Trash2,
   Users,
+  Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -35,11 +39,14 @@ import {
   type EndpointTagItem,
   type WizardCommands,
 } from '../api/client';
+import { PlatformBadgeIcon } from '../components/PlatformIcons';
+import { copyToClipboard } from '../api/clipboard';
 import { useI18n } from '../i18n';
 
 interface Props {
   orgId: string;
   activeEndpointId: string;
+  publicURL?: string;
   onSelectEndpoint: (ep: EndpointItem | null) => void;
   onOpenResources: (ep: EndpointItem) => void;
 }
@@ -66,7 +73,7 @@ interface PortainerConn {
 function envTypeLabel(envType: string): string {
   switch (envType) {
     case 'docker_standalone':
-      return 'Docker';
+      return 'Docker Standalone';
     case 'docker_swarm':
       return 'Docker Swarm';
     case 'podman':
@@ -80,7 +87,154 @@ function envTypeLabel(envType: string): string {
   }
 }
 
-export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpenResources }: Props) {
+function sanitizeNodeLabel(name: string): string {
+  const cleaned = name
+    .toLowerCase()
+    .trim()
+    .replace(/[\s.]+/g, '-')
+    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'seaport-node-01';
+}
+
+function buildLocalWizardCommands(
+  platform: PlatformKind,
+  method: ConnectMethod,
+  name: string,
+  address: string,
+  publicURL: string,
+  token: string
+): WizardCommands {
+  const pub = (publicURL || window.location.origin).replace(/\/+$/, '');
+  let hostOnly = 'seaport-host';
+  try {
+    hostOnly = new URL(pub).hostname || hostOnly;
+  } catch {
+    hostOnly = window.location.hostname || hostOnly;
+  }
+  const tunnelHost = `${hostOnly}:8443`;
+  const tok = token || '<JOIN_TOKEN_AUTO_GENERATED_ON_CONNECT>';
+  const nodeLabel = sanitizeNodeLabel(name);
+
+  if (method === 'portainer_agent') {
+    if (platform === 'kubernetes') {
+      return {
+        join_token: token,
+        linux_wsl: 'kubectl apply -n portainer -f https://downloads.portainer.io/ce-latest/portainer-agent-k8s-nodeport.yaml',
+        windows_wcs: 'kubectl apply -n portainer -f https://downloads.portainer.io/ce-latest/portainer-agent-k8s-lb.yaml',
+      };
+    }
+    if (platform === 'docker_swarm') {
+      return {
+        join_token: token,
+        linux_wsl: [
+          'docker network create --driver overlay portainer_agent_network',
+          'docker service create \\',
+          '  --name portainer_agent \\',
+          '  --network portainer_agent_network \\',
+          '  -p 9001:9001/tcp \\',
+          '  --mode global \\',
+          '  --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \\',
+          '  --mount type=bind,src=/var/lib/docker/volumes,dst=/var/lib/docker/volumes \\',
+          '  portainer/agent:2.21.5',
+        ].join('\n'),
+        windows_wcs: 'docker service create --name portainer_agent -p 9001:9001/tcp --mode global portainer/agent:2.21.5',
+      };
+    }
+    return {
+      join_token: token,
+      linux_wsl: [
+        'docker run -d \\',
+        '  -p 9001:9001 \\',
+        '  --name portainer_agent \\',
+        '  --restart=always \\',
+        '  -v /var/run/docker.sock:/var/run/docker.sock \\',
+        '  -v /var/lib/docker/volumes:/var/lib/docker/volumes \\',
+        '  -v /:/host \\',
+        '  portainer/agent:2.21.5',
+      ].join('\n'),
+      windows_wcs: [
+        'docker run -d `',
+        '  -p 9001:9001 `',
+        '  --name portainer_agent `',
+        '  --restart=always `',
+        '  -v //./pipe/docker_engine://./pipe/docker_engine `',
+        '  -v C:\\ProgramData\\docker\\volumes:C:\\ProgramData\\docker\\volumes `',
+        '  portainer/agent:2.21.5',
+      ].join('\n'),
+    };
+  }
+
+  if (method === 'socket') {
+    if (platform === 'podman') {
+      return {
+        linux_wsl: 'systemctl --user enable --now podman.socket\n# Socket URL: unix:///run/podman/podman.sock',
+        windows_wcs: '# Podman machine pipe: npipe:////./pipe/podman-machine-default',
+      };
+    }
+    return {
+      linux_wsl: 'unix:///var/run/docker.sock  # Mounted directly into Compose Seaport container/host',
+      windows_wcs: 'npipe:////./pipe/docker_engine  # Docker Desktop Windows Named Pipe',
+    };
+  }
+
+  if (method === 'docker_api') {
+    if (platform === 'aci') {
+      return {
+        linux_wsl: 'az ad sp create-for-rbac --name seaport-aci --role Contributor',
+        windows_wcs: 'az ad sp create-for-rbac --name seaport-aci --role Contributor',
+      };
+    }
+    if (platform === 'podman') {
+      return {
+        linux_wsl: `podman system service --time=0 tcp://0.0.0.0:8888\n# Connect via tcp://${address || '10.0.0.10'}:8888`,
+        windows_wcs: `# Expose Podman API or use Seaport Outbound mTLS Agent on ${address || '10.0.0.10'}`,
+      };
+    }
+    if (platform === 'kubernetes') {
+      return {
+        linux_wsl: 'kubectl cluster-info && kubectl get nodes -o wide',
+        windows_wcs: 'kubectl cluster-info ; kubectl get nodes -o wide',
+      };
+    }
+    return {
+      linux_wsl: `# Enable Docker TLS API (port 2376) on ${address || '0.0.0.0'} and paste ca.pem / cert.pem / key.pem below.\ndockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2376 --tlsverify`,
+      windows_wcs: `# Enable Docker Engine TLS on TCP 2376 on ${address || '10.0.0.10'} (or use Outbound Seaport Agent for zero open ports).`,
+    };
+  }
+
+  return {
+    join_token: token,
+    linux_wsl: [
+      `curl -fsSL '${pub}/api/v1/nodes/install.sh?token=${tok}' | sudo sh`,
+      '# Or run as Docker container:',
+      'docker run -d \\',
+      '  --name seaport-agent \\',
+      '  --restart=always \\',
+      `  -e SEAPORT_CONTROL_URL='${pub}' \\`,
+      `  -e SEAPORT_TUNNEL_ADDR='${tunnelHost}' \\`,
+      `  -e SEAPORT_JOIN_TOKEN='${tok}' \\`,
+      `  -e SEAPORT_NODE_NAME='${nodeLabel}' \\`,
+      '  -v /var/run/docker.sock:/var/run/docker.sock \\',
+      '  -v /opt/stacks:/opt/stacks \\',
+      '  ghcr.io/kingpac-dev/seaport-agent:latest',
+    ].join('\n'),
+    windows_wcs: [
+      'docker run -d `',
+      '  --name seaport-agent `',
+      '  --restart=always `',
+      `  -e SEAPORT_CONTROL_URL='${pub}' \``,
+      `  -e SEAPORT_TUNNEL_ADDR='${tunnelHost}' \``,
+      `  -e SEAPORT_JOIN_TOKEN='${tok}' \``,
+      `  -e SEAPORT_NODE_NAME='${nodeLabel}' \``,
+      '  -v //./pipe/docker_engine://./pipe/docker_engine `',
+      '  ghcr.io/kingpac-dev/seaport-agent:latest',
+    ].join('\n'),
+  };
+}
+
+export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelectEndpoint, onOpenResources }: Props) {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<SubTab>('environments');
 
@@ -102,12 +256,18 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
   const [syncing, setSyncing] = useState(false);
 
   // Modals: Edit & Manage Access
+  const qc = useQueryClient();
   const [editingEp, setEditingEp] = useState<EndpointItem | null>(null);
   const [editName, setEditName] = useState('');
   const [editURL, setEditURL] = useState('');
   const [editPublicURL, setEditPublicURL] = useState('');
   const [editGroupId, setEditGroupId] = useState('');
   const [editTags, setEditTags] = useState<string[]>([]);
+  const [editTLS, setEditTLS] = useState(false);
+  const [editTLSSkip, setEditTLSSkip] = useState(false);
+  const [editCA, setEditCA] = useState('');
+  const [editCert, setEditCert] = useState('');
+  const [editKey, setEditKey] = useState('');
   const [editSyncPortainer, setEditSyncPortainer] = useState(true);
 
   const [accessEp, setAccessEp] = useState<EndpointItem | null>(null);
@@ -120,9 +280,12 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
   const [wizOS, setWizOS] = useState<'linux_wsl' | 'windows_wcs'>('linux_wsl');
   const [wizName, setWizName] = useState('');
   const [wizAddress, setWizAddress] = useState('');
+  const [debouncedWizName, setDebouncedWizName] = useState('');
+  const [debouncedWizAddress, setDebouncedWizAddress] = useState('');
   const [wizPublicURL, setWizPublicURL] = useState('');
   const [wizGroupId, setWizGroupId] = useState('');
   const [wizTags, setWizTags] = useState<string[]>([]);
+  const [quickTagInput, setQuickTagInput] = useState('');
   const [wizTLS, setWizTLS] = useState(false);
   const [wizTLSSkip, setWizTLSSkip] = useState(false);
   const [wizCA, setWizCA] = useState('');
@@ -130,7 +293,11 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
   const [wizKey, setWizKey] = useState('');
   const [wizMoreOpen, setWizMoreOpen] = useState(false);
   const [wizPortainerRegConnId, setWizPortainerRegConnId] = useState('');
+  const [wizAccessDraft, setWizAccessDraft] = useState<Array<{ user_id: string; role: string }>>([]);
+  const [previewJoinToken, setPreviewJoinToken] = useState('');
+  const [mintingToken, setMintingToken] = useState(false);
   const [wizCopied, setWizCopied] = useState(false);
+  const [copiedCardId, setCopiedCardId] = useState('');
   const [wizCreatedList, setWizCreatedList] = useState<Array<{ ep: EndpointItem; commands: WizardCommands }>>([]);
 
   // Portainer link inline inside Wizard
@@ -143,7 +310,18 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
   // Groups & Tags forms
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
+  const [editingGroupId, setEditingGroupId] = useState('');
+  const [editGroupName, setEditGroupName] = useState('');
+  const [editGroupDesc, setEditGroupDesc] = useState('');
   const [newTagName, setNewTagName] = useState('');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedWizName(wizName);
+      setDebouncedWizAddress(wizAddress);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [wizName, wizAddress]);
 
   // Queries
   const endpointsQ = useQuery({
@@ -182,24 +360,27 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
 
   const usersQ = useQuery({
     queryKey: ['users'],
-    queryFn: () => apiFetch<UserSummary[]>('/api/v1/users'),
-    enabled: !!accessEp,
+    queryFn: () => apiFetch<{ users: UserSummary[] }>('/api/v1/users'),
+    enabled: !!accessEp || (subTab === 'wizard' && wizStep === 2),
+    retry: false,
   });
 
   const wizCmdQ = useQuery({
-    queryKey: ['wizard_cmds', wizPlatform, wizMethod, wizName, wizAddress],
+    queryKey: ['wizard_cmds', wizPlatform, wizMethod, debouncedWizName, debouncedWizAddress, previewJoinToken],
     queryFn: () => {
       const qs = new URLSearchParams({
         env_type: wizPlatform === 'portainer_sync' ? 'docker_standalone' : wizPlatform,
         connect_mode: wizMethod,
-        name: wizName,
-        url: wizAddress,
+        name: debouncedWizName,
+        url: debouncedWizAddress,
+        token: previewJoinToken,
       });
       return apiFetch<WizardCommands>(`/api/v1/endpoints/wizard-commands?${qs.toString()}`);
     },
     enabled: subTab === 'wizard' && wizStep === 2 && wizPlatform !== 'portainer_sync',
   });
 
+  const orgUsers = usersQ.data?.users || [];
   const allEndpoints = endpointsQ.data || [];
   const paginatedEndpoints = useMemo(() => {
     if (pageSize <= 0) return allEndpoints;
@@ -238,6 +419,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
 
   async function handleBulkRemove() {
     if (selectedIds.length === 0) return;
+    if (!window.confirm(`Remove ${selectedIds.length} selected environment(s)?`)) return;
     try {
       const res = await apiFetch<{ deleted: number }>('/api/v1/endpoints/bulk-delete', {
         method: 'POST',
@@ -257,6 +439,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
       setDeleteOnPortainer(false);
       setBanner({ kind: 'ok', text: `Removed ${res.deleted} environment(s).` });
       void endpointsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
@@ -276,6 +459,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
       }
       setBanner({ kind: 'ok', text: `Checked "${refreshed.name}": status=${refreshed.status}` });
       void endpointsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
     } catch (err) {
       setBanner({ kind: 'err', text: String(err) });
     } finally {
@@ -307,6 +491,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
         });
       }
       void endpointsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
@@ -323,6 +508,11 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
     setEditPublicURL(ep.public_url || '');
     setEditGroupId(ep.group_id);
     setEditTags(ep.tags || []);
+    setEditTLS(Boolean(ep.tls_enabled));
+    setEditTLSSkip(Boolean(ep.tls_skip_verify));
+    setEditCA('');
+    setEditCert('');
+    setEditKey('');
     setEditSyncPortainer(true);
   }
 
@@ -338,6 +528,11 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
           public_url: editPublicURL,
           group_id: editGroupId,
           tags: editTags,
+          tls_enabled: editTLS,
+          tls_skip_verify: editTLSSkip,
+          ...(editCA.trim() ? { tls_ca_pem: editCA.trim() } : {}),
+          ...(editCert.trim() ? { tls_cert_pem: editCert.trim() } : {}),
+          ...(editKey.trim() ? { tls_key_pem: editKey.trim() } : {}),
           sync_to_portainer: editSyncPortainer,
         }),
       });
@@ -346,6 +541,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
       setEditingEp(null);
       setBanner({ kind: 'ok', text: `Updated environment "${updated.name}".` });
       void endpointsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
@@ -380,14 +576,67 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
   }
 
   function startWizard() {
+    setPreviewJoinToken('');
     if (wizPlatform === 'kubernetes') {
-      setWizMethod('portainer_agent');
+      setWizMethod('kubernetes_api');
     } else if (wizPlatform === 'podman' || wizPlatform === 'aci') {
       setWizMethod('docker_api');
     } else {
       setWizMethod('seaport_agent');
     }
+    setWizAddress('');
     setWizStep(2);
+  }
+
+  function selectConnectMethod(m: ConnectMethod) {
+    setWizMethod(m);
+    if (m === 'socket') {
+      setWizAddress(wizPlatform === 'podman' ? 'unix:///run/podman/podman.sock' : 'unix:///var/run/docker.sock');
+    } else if (wizAddress === 'unix:///var/run/docker.sock' || wizAddress === 'unix:///run/podman/podman.sock') {
+      setWizAddress('');
+    }
+  }
+
+  async function handleMintPreviewToken() {
+    setMintingToken(true);
+    try {
+      const res = await apiFetch<{ token: string }>('/api/v1/nodes/tokens', {
+        method: 'POST',
+        body: JSON.stringify({
+          org_id: orgId,
+          node_name: sanitizeNodeLabel(wizName),
+          role: 'runtime',
+        }),
+      });
+      setPreviewJoinToken(res.token);
+      setBanner({ kind: 'ok', text: 'One-time Join Token generated directly in command block.' });
+    } catch (err) {
+      setBanner({ kind: 'err', text: String(err) });
+    } finally {
+      setMintingToken(false);
+    }
+  }
+
+  async function handleAddQuickTag() {
+    const trimmed = quickTagInput.trim();
+    if (!trimmed) return;
+    try {
+      await apiFetch('/api/v1/endpoint-tags', {
+        method: 'POST',
+        body: JSON.stringify({ org_id: orgId, name: trimmed }),
+      });
+      setQuickTagInput('');
+      if (!wizTags.includes(trimmed)) {
+        setWizTags((prev) => [...prev, trimmed]);
+      }
+      void tagsQ.refetch();
+    } catch {
+      // Tag may already exist — select it directly
+      if (!wizTags.includes(trimmed)) {
+        setWizTags((prev) => [...prev, trimmed]);
+      }
+      setQuickTagInput('');
+    }
   }
 
   async function handleWizardConnect(e: React.FormEvent) {
@@ -409,15 +658,22 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
           tls_ca_pem: wizCA,
           tls_cert_pem: wizCert,
           tls_key_pem: wizKey,
+          join_token: previewJoinToken,
           register_on_portainer_conn_id: wizPortainerRegConnId,
+          access_policies: wizAccessDraft,
         }),
       });
       setWizCreatedList((prev) => [{ ep: res.endpoint, commands: res.commands }, ...prev]);
       setWizName('');
-      setWizAddress('');
+      if (wizMethod !== 'socket') {
+        setWizAddress('');
+      }
       setWizPublicURL('');
+      setPreviewJoinToken('');
+      setWizAccessDraft([]);
       setBanner({ kind: 'ok', text: `Environment "${res.endpoint.name}" registered (${res.endpoint.status}).` });
       void endpointsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
@@ -476,13 +732,48 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
     }
   }
 
-  function copyText(txt: string) {
-    void navigator.clipboard.writeText(txt);
-    setWizCopied(true);
-    setTimeout(() => setWizCopied(false), 1800);
+  async function saveEditGroup(id: string) {
+    try {
+      await apiFetch(`/api/v1/endpoint-groups/${encodeURIComponent(id)}?org_id=${encodeURIComponent(orgId)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name: editGroupName.trim(), description: editGroupDesc.trim() }),
+      });
+      setEditingGroupId('');
+      setBanner({ kind: 'ok', text: `Updated group "${editGroupName.trim()}".` });
+      void groupsQ.refetch();
+      void endpointsQ.refetch();
+    } catch (err) {
+      setBanner({ kind: 'err', text: String(err) });
+    }
   }
 
-  const commandText = wizCmdQ.data ? wizCmdQ.data[wizOS] : '';
+  async function copyText(txt: string, cardId = '') {
+    if (!txt) return;
+    const ok = await copyToClipboard(txt);
+    if (!ok) {
+      setBanner({ kind: 'err', text: 'Clipboard copy failed — copy the command manually.' });
+      return;
+    }
+    if (cardId) {
+      setCopiedCardId(cardId);
+      setTimeout(() => setCopiedCardId(''), 1800);
+    } else {
+      setWizCopied(true);
+      setTimeout(() => setWizCopied(false), 1800);
+    }
+  }
+
+  const localCmds = buildLocalWizardCommands(
+    wizPlatform,
+    wizMethod,
+    wizName,
+    wizAddress,
+    publicURL,
+    previewJoinToken
+  );
+  const activeCmds = previewJoinToken ? localCmds : wizCmdQ.data ?? localCmds;
+  const commandText = activeCmds[wizOS] || '';
+  const commandLines = commandText.split('\n');
 
   return (
     <div className="space-y-5">
@@ -630,7 +921,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                     setGroupFilter('');
                     setPageIdx(0);
                   }}
-                  className={`rounded-full px-2.5 py-0.5 border ${
+                  className={`rounded-full border px-2.5 py-0.5 ${
                     groupFilter === ''
                       ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
                       : 'border-slate-800 bg-slate-950 text-slate-400'
@@ -646,7 +937,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                       setGroupFilter(g.id);
                       setPageIdx(0);
                     }}
-                    className={`rounded-full px-2.5 py-0.5 border ${
+                    className={`rounded-full border px-2.5 py-0.5 ${
                       groupFilter === g.id
                         ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
                         : 'border-slate-800 bg-slate-950 text-slate-400'
@@ -765,14 +1056,8 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                         </td>
                         <td>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="flex items-center gap-1 text-slate-200">
-                              {ep.env_type === 'kubernetes' ? (
-                                <Network className="h-3.5 w-3.5 text-sky-400" />
-                              ) : ep.env_type === 'aci' ? (
-                                <Cloud className="h-3.5 w-3.5 text-indigo-400" />
-                              ) : (
-                                <Box className="h-3.5 w-3.5 text-cyan-400" />
-                              )}
+                            <span className="flex items-center gap-1.5 text-slate-200">
+                              <PlatformBadgeIcon envType={ep.env_type} className="h-4 w-4" />
                               {envTypeLabel(ep.env_type)}
                             </span>
                             {ep.portainer_conn_id ? (
@@ -911,7 +1196,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
             <div className="seaport-card space-y-3 border-cyan-500/30 p-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Server className="h-4 w-4 text-cyan-400" />
+                  <PlatformBadgeIcon envType={inspectedEndpoint.env_type} className="h-5 w-5" />
                   <span className="text-sm font-bold text-slate-100">{inspectedEndpoint.name}</span>
                   <span className="font-mono text-slate-400">({inspectedEndpoint.url})</span>
                 </div>
@@ -982,9 +1267,50 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
         </div>
       )}
 
-      {/* ==================== TAB 2: QUICK SETUP WIZARD ==================== */}
+      {/* ==================== TAB 2: 2-STEP QUICK SETUP WIZARD & MANAGE ACCESS ==================== */}
       {subTab === 'wizard' && (
         <div className="space-y-4">
+          {/* Visual 3-Stage Stepper matching Diagram */}
+          <div className="seaport-card flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setWizStep(1)}
+                className={`flex items-center gap-2 rounded-lg px-2.5 py-1 font-semibold transition ${
+                  wizStep === 1 ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-500/40' : 'text-emerald-300'
+                }`}
+              >
+                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-cyan-500 text-[11px] font-bold text-slate-950">
+                  {wizStep === 2 ? <Check className="h-3 w-3" /> : '1'}
+                </span>
+                Step 1: Select Platform
+              </button>
+              <ArrowRight className="h-3.5 w-3.5 text-slate-600" />
+              <div
+                className={`flex items-center gap-2 rounded-lg px-2.5 py-1 font-semibold ${
+                  wizStep === 2 ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-500/40' : 'text-slate-400'
+                }`}
+              >
+                <span
+                  className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold ${
+                    wizStep === 2 ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  2
+                </span>
+                Step 2: Connect &amp; Copy Command
+              </div>
+              <ArrowRight className="h-3.5 w-3.5 text-slate-600" />
+              <div className="flex items-center gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 font-semibold text-indigo-300">
+                <Shield className="h-3.5 w-3.5" />
+                Manage Access — CWE-639 RBAC
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-300">
+              <Lock className="h-3 w-3" /> Envelope Vault AES-256-GCM
+            </div>
+          </div>
+
           {wizStep === 1 ? (
             <div className="seaport-card space-y-5 p-6">
               <div>
@@ -999,37 +1325,31 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                       key: 'docker_standalone',
                       title: 'Docker Standalone',
                       desc: 'Connect to Docker Standalone via Outbound mTLS Agent, Portainer Agent (:9001), API or Socket',
-                      icon: <Box className="h-7 w-7 text-cyan-400" />,
                     },
                     {
                       key: 'docker_swarm',
                       title: 'Docker Swarm',
                       desc: 'Connect to Docker Swarm cluster manager via URL/IP, Agent or Socket',
-                      icon: <Layers className="h-7 w-7 text-sky-400" />,
                     },
                     {
                       key: 'podman',
                       title: 'Podman',
                       desc: 'Connect to Podman rootless/rootful engine via URL/IP or Socket',
-                      icon: <Server className="h-7 w-7 text-purple-400" />,
                     },
                     {
                       key: 'kubernetes',
                       title: 'Kubernetes',
                       desc: 'Connect to a Kubernetes environment via URL/IP, Agent, or Portainer Sync',
-                      icon: <Network className="h-7 w-7 text-blue-400" />,
                     },
                     {
                       key: 'aci',
                       title: 'ACI',
                       desc: 'Connect to Azure Container Instances environment via API',
-                      icon: <Cloud className="h-7 w-7 text-indigo-400" />,
                     },
                     {
                       key: 'portainer_sync',
                       title: 'Portainer.io Sync',
                       desc: 'Import & manage all Docker/Kubernetes Environments, Groups & Tags directly from Portainer.io',
-                      icon: <Link2 className="h-7 w-7 text-emerald-400" />,
                     },
                   ] as const
                 ).map((card) => {
@@ -1039,14 +1359,16 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                       key={card.key}
                       type="button"
                       onClick={() => setWizPlatform(card.key)}
-                      className={`relative flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition ${
+                      className={`relative flex flex-col items-start gap-2.5 rounded-xl border p-4 text-left transition ${
                         selected
                           ? 'border-cyan-500 bg-cyan-500/10 ring-1 ring-cyan-500/40'
                           : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
                       }`}
                     >
                       <div className="flex w-full items-center justify-between">
-                        {card.icon}
+                        <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-800 bg-slate-900/90">
+                          <PlatformBadgeIcon envType={card.key} className="h-7 w-7" />
+                        </div>
                         <span
                           className={`flex h-4 w-4 items-center justify-center rounded border ${
                             selected ? 'border-cyan-400 bg-cyan-500 text-slate-950' : 'border-slate-600'
@@ -1067,31 +1389,31 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                   {t.endpoints.closeBtn}
                 </button>
                 <button type="button" onClick={startWizard} className="seaport-btn-primary text-xs">
-                  {t.endpoints.startWizard}
+                  {t.endpoints.startWizard} <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              {/* Left 8 Columns: Wizard Step 2 Connection Config */}
+              {/* Left 8 Columns: Step 2 Connect & Copy Command */}
               <div className="seaport-card space-y-5 p-6 lg:col-span-8">
                 <div className="flex items-center justify-between">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-cyan-300">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-cyan-500 font-bold text-slate-950">
-                        1
-                      </span>
-                      <span>
-                        {wizPlatform === 'portainer_sync' ? 'Portainer.io Sync' : envTypeLabel(wizPlatform)}
-                      </span>
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-800 bg-slate-950">
+                      <PlatformBadgeIcon envType={wizPlatform} className="h-7 w-7" />
                     </div>
-                    <h3 className="mt-1 text-base font-bold text-slate-100">{t.endpoints.wizardStep2Title}</h3>
+                    <div>
+                      <div className="text-xs font-semibold text-cyan-300">
+                        {wizPlatform === 'portainer_sync' ? 'Portainer.io Sync' : envTypeLabel(wizPlatform)}
+                      </div>
+                      <h3 className="text-base font-bold text-slate-100">{t.endpoints.wizardStep2Title}</h3>
+                    </div>
                   </div>
                 </div>
 
                 {wizPlatform === 'portainer_sync' ? (
                   <div className="space-y-4 text-xs">
-                    <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-4 space-y-3">
+                    <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/80 p-4">
                       <div className="font-semibold text-slate-200">Sync from existing Portainer.io Connection</div>
                       <div className="flex flex-wrap gap-2">
                         {(portainerQ.data || []).map((c) => (
@@ -1120,13 +1442,13 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                           className="seaport-btn-primary"
                         >
                           <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                          Sync Environments, Groups & Tags
+                          Sync Environments, Groups &amp; Tags
                         </button>
                       )}
                     </div>
 
-                    <form onSubmit={handleWizardLinkPortainer} className="rounded-lg border border-slate-800 bg-slate-950/80 p-4 space-y-3">
-                      <div className="font-semibold text-slate-200">Or Link a New Portainer.io Server & Import Now</div>
+                    <form onSubmit={handleWizardLinkPortainer} className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/80 p-4">
+                      <div className="font-semibold text-slate-200">Or Link a New Portainer.io Server &amp; Import Now</div>
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                         <input
                           className="seaport-input"
@@ -1161,95 +1483,160 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                           Allow self-signed TLS / Private LAN Portainer
                         </label>
                         <button type="submit" className="seaport-btn-primary">
-                          Link & Sync All Environments
+                          Link &amp; Sync All Environments
                         </button>
                       </div>
                     </form>
                   </div>
                 ) : (
                   <form onSubmit={handleWizardConnect} className="space-y-5 text-xs">
-                    {/* 4 Connection Method Cards (Matching Screenshot 3) */}
+                    {/* 4 Connection Method Cards with Authentic Icons */}
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                       {(
-                        [
-                          {
-                            k: 'seaport_agent',
-                            title: 'Seaport Agent (mTLS)',
-                            sub: 'Outbound mTLS + yamux',
-                          },
-                          {
-                            k: 'portainer_agent',
-                            title: 'Portainer Agent',
-                            sub: 'agent :9001 compatible',
-                          },
-                          {
-                            k: 'docker_api',
-                            title: 'API',
-                            sub: 'Direct TCP / TLS :2376',
-                          },
-                          {
-                            k: 'socket',
-                            title: 'Socket',
-                            sub: '/var/run/docker.sock',
-                          },
-                        ] as const
+                        (wizPlatform === 'kubernetes'
+                          ? [
+                              {
+                                k: 'kubernetes_api' as ConnectMethod,
+                                title: 'Kubernetes API',
+                                sub: 'Direct HTTPS :6443 / kubeconfig',
+                                icon: <Globe className="h-5 w-5 text-sky-400" />,
+                              },
+                              {
+                                k: 'portainer_agent' as ConnectMethod,
+                                title: 'Portainer Agent',
+                                sub: 'NodePort :30778 / :9001',
+                                icon: <Zap className="h-5 w-5 text-emerald-400" />,
+                              },
+                              {
+                                k: 'seaport_agent' as ConnectMethod,
+                                title: 'Seaport Agent',
+                                sub: 'mTLS 1.3 + yamux',
+                                icon: <ShieldCheck className="h-5 w-5 text-cyan-400" />,
+                              },
+                              {
+                                k: 'edge_agent' as ConnectMethod,
+                                title: 'Edge Agent',
+                                sub: 'Outbound tunnel',
+                                icon: <Terminal className="h-5 w-5 text-indigo-400" />,
+                              },
+                            ]
+                          : [
+                              {
+                                k: 'seaport_agent' as ConnectMethod,
+                                title: 'Seaport Agent',
+                                sub: 'mTLS 1.3 + yamux',
+                                icon: <ShieldCheck className="h-5 w-5 text-cyan-400" />,
+                              },
+                              {
+                                k: 'portainer_agent' as ConnectMethod,
+                                title: 'Portainer Agent',
+                                sub: 'Port :9001 compatible',
+                                icon: <Zap className="h-5 w-5 text-emerald-400" />,
+                              },
+                              {
+                                k: 'docker_api' as ConnectMethod,
+                                title: 'API',
+                                sub: 'Direct TCP / TLS :2376',
+                                icon: <Globe className="h-5 w-5 text-sky-400" />,
+                              },
+                              {
+                                k: 'socket' as ConnectMethod,
+                                title: 'Socket',
+                                sub: '/var/run/docker.sock',
+                                icon: <Plug className="h-5 w-5 text-indigo-400" />,
+                              },
+                            ]) as Array<{ k: ConnectMethod; title: string; sub: string; icon: ReactNode }>
                       ).map((m) => (
                         <button
                           key={m.k}
                           type="button"
-                          onClick={() => {
-                            setWizMethod(m.k);
-                            if (m.k === 'socket' && !wizAddress) setWizAddress('unix:///var/run/docker.sock');
-                          }}
-                          className={`rounded-xl border p-3 text-left transition ${
+                          onClick={() => selectConnectMethod(m.k)}
+                          className={`flex flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
                             wizMethod === m.k
-                              ? 'border-sky-500 bg-sky-500/20 text-sky-100'
+                              ? 'border-cyan-500 bg-cyan-500/15 text-slate-100 ring-1 ring-cyan-500/40'
                               : 'border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700'
                           }`}
                         >
+                          <div className="flex items-center justify-between">
+                            {m.icon}
+                            {wizMethod === m.k && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400" />}
+                          </div>
                           <div className="font-semibold">{m.title}</div>
-                          <div className="mt-0.5 text-[10px] text-slate-400">{m.sub}</div>
+                          <div className="text-[10px] text-slate-400">{m.sub}</div>
                         </button>
                       ))}
                     </div>
 
-                    {/* Linux & Windows WSL / Windows WCS Tabs + Dark Command Block */}
-                    <div className="space-y-2">
-                      <div className="flex gap-4 border-b border-slate-800 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setWizOS('linux_wsl')}
-                          className={`border-b-2 pb-1.5 font-semibold ${
-                            wizOS === 'linux_wsl' ? 'border-cyan-400 text-cyan-300' : 'border-transparent text-slate-400'
-                          }`}
-                        >
-                          Linux & Windows WSL
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setWizOS('windows_wcs')}
-                          className={`border-b-2 pb-1.5 font-semibold ${
-                            wizOS === 'windows_wcs' ? 'border-cyan-400 text-cyan-300' : 'border-transparent text-slate-400'
-                          }`}
-                        >
-                          Windows WCS
-                        </button>
+                    {/* Numbered Terminal Command Frame with Integrated Tabs + Copy & Token Generator */}
+                    <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2">
+                        <div className="flex items-center gap-3">
+                          <Terminal className="h-3.5 w-3.5 text-cyan-400" />
+                          <button
+                            type="button"
+                            onClick={() => setWizOS('linux_wsl')}
+                            className={`border-b-2 py-0.5 font-semibold ${
+                              wizOS === 'linux_wsl' ? 'border-cyan-400 text-cyan-300' : 'border-transparent text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Linux &amp; Windows WSL
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWizOS('windows_wcs')}
+                            className={`border-b-2 py-0.5 font-semibold ${
+                              wizOS === 'windows_wcs' ? 'border-cyan-400 text-cyan-300' : 'border-transparent text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Windows WCS
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {wizMethod === 'seaport_agent' && (
+                            <button
+                              type="button"
+                              disabled={mintingToken}
+                              onClick={handleMintPreviewToken}
+                              className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              {mintingToken ? 'Generating...' : previewJoinToken ? 'Regenerate Token' : 'Generate Join Token'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => copyText(commandText)}
+                            className="flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-500 hover:text-cyan-300"
+                          >
+                            {wizCopied ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                            {wizCopied ? t.endpoints.copied : t.endpoints.copyCommand}
+                          </button>
+                        </div>
                       </div>
-                      <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-[11px] leading-relaxed text-slate-200">
-                        {commandText}
-                      </pre>
-                      <button
-                        type="button"
-                        onClick={() => copyText(commandText)}
-                        className="seaport-btn-secondary py-1 text-xs"
-                      >
-                        {wizCopied ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                        {wizCopied ? t.endpoints.copied : t.endpoints.copyCommand}
-                      </button>
+
+                      <div className="max-h-64 overflow-x-auto p-3 font-mono text-[11px] leading-relaxed">
+                        {commandLines.map((line, i) => (
+                          <div key={i} className="flex gap-3">
+                            <span className="w-5 shrink-0 select-none text-right text-slate-600">{i + 1}</span>
+                            <span
+                              className={
+                                line.trimStart().startsWith('#')
+                                  ? 'text-slate-500'
+                                  : line.includes('-e ') || line.includes('curl ')
+                                  ? 'text-cyan-200'
+                                  : 'text-emerald-300'
+                              }
+                            >
+                              {line || ' '}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
 
                     {/* Name & Environment Address */}
-                    <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label className="block space-y-1">
                         <span className="font-semibold text-slate-200">Name*</span>
                         <input
@@ -1261,18 +1648,26 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                         />
                       </label>
                       <label className="block space-y-1">
-                        <span className="font-semibold text-slate-200">Environment address*</span>
+                        <span className="font-semibold text-slate-200">
+                          Environment address{wizMethod === 'seaport_agent' ? ' (optional)' : '*'}
+                        </span>
                         <input
                           className="seaport-input font-mono"
-                          placeholder="e.g. 10.0.0.10:9001, tcp://192.168.1.80:2376, or unix:///var/run/docker.sock"
-                          required={wizMethod !== 'socket'}
+                          placeholder={
+                            wizMethod === 'seaport_agent'
+                              ? 'Auto-connect via mTLS tunnel (or host/IP note)'
+                              : wizMethod === 'socket'
+                              ? 'unix:///var/run/docker.sock'
+                              : 'e.g. 10.0.0.10:9001 or tcp://192.168.1.80:2376'
+                          }
+                          required={wizMethod !== 'socket' && wizMethod !== 'seaport_agent'}
                           value={wizAddress}
                           onChange={(e) => setWizAddress(e.target.value)}
                         />
                       </label>
                     </div>
 
-                    {/* Expandable More Settings */}
+                    {/* Expandable More Settings (Group, #tags + inline quick tag, Public URL, TLS, Portainer push) */}
                     <div className="border-t border-slate-800 pt-3">
                       <button
                         type="button"
@@ -1280,7 +1675,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                         className="flex items-center gap-1.5 font-semibold text-slate-300 hover:text-slate-100"
                       >
                         {wizMoreOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-                        {t.endpoints.moreSettings}
+                        {t.endpoints.moreSettings} (Group, #tags, TLS, Portainer Sync)
                       </button>
 
                       {wizMoreOpen && (
@@ -1305,17 +1700,17 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                               <span className="text-slate-300">Public IP / URL</span>
                               <input
                                 className="seaport-input"
-                                placeholder="e.g. https://apps.example.com"
+                                placeholder="e.g. https://apps.kingpac-th.com"
                                 value={wizPublicURL}
                                 onChange={(e) => setWizPublicURL(e.target.value)}
                               />
                             </label>
                           </div>
 
-                          {/* Tags Picker */}
-                          <div className="space-y-1">
+                          {/* Tags Picker + Quick Add Tag */}
+                          <div className="space-y-1.5">
                             <span className="text-slate-300">Tags</span>
-                            <div className="flex flex-wrap gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               {(tagsQ.data || []).map((tg) => {
                                 const active = wizTags.includes(tg.name);
                                 return (
@@ -1337,6 +1732,39 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                                   </button>
                                 );
                               })}
+                              {wizTags
+                                .filter((tn) => !(tagsQ.data || []).some((tg) => tg.name === tn))
+                                .map((tn) => (
+                                  <button
+                                    key={tn}
+                                    type="button"
+                                    onClick={() => setWizTags((prev) => prev.filter((x) => x !== tn))}
+                                    className="rounded-full border border-cyan-500 bg-cyan-500/20 px-2.5 py-0.5 text-cyan-200"
+                                  >
+                                    #{tn} ×
+                                  </button>
+                                ))}
+                              <div className="flex items-center gap-1">
+                                <input
+                                  className="seaport-input w-32 py-0.5 text-xs"
+                                  placeholder="New #tag..."
+                                  value={quickTagInput}
+                                  onChange={(e) => setQuickTagInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleAddQuickTag();
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={handleAddQuickTag}
+                                  className="seaport-btn-secondary px-2 py-0.5 text-xs"
+                                >
+                                  + Tag
+                                </button>
+                              </div>
                             </div>
                           </div>
 
@@ -1431,37 +1859,138 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                 )}
               </div>
 
-              {/* Right 4 Columns: New Environments Session Summary (Matching Screenshot 3) */}
-              <div className="seaport-card space-y-3 p-5 text-xs lg:col-span-4">
-                <div className="flex items-center gap-2 font-bold text-slate-200">
-                  <Plus className="h-4 w-4 text-cyan-400" />
-                  {t.endpoints.newEnvironments}
-                </div>
-                {wizCreatedList.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center text-slate-500">
-                    Newly connected environments in this wizard session will appear here with their Join Token & install commands.
+              {/* Right 4 Columns: New Environments + Manage Access — CWE-639 RBAC Panel */}
+              <div className="space-y-4 lg:col-span-4">
+                {/* Panel A: New Environments Session Card */}
+                <div className="seaport-card space-y-3 p-5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-bold text-slate-200">
+                      <Plus className="h-4 w-4 text-cyan-400" />
+                      {t.endpoints.newEnvironments}
+                    </div>
+                    <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400">
+                      {wizCreatedList.length} added
+                    </span>
                   </div>
-                ) : (
-                  <div className="space-y-3">
-                    {wizCreatedList.map((item) => (
-                      <div key={item.ep.id} className="space-y-2 rounded-lg border border-slate-800 bg-slate-950 p-3">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-cyan-300">{item.ep.name}</span>
-                          <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
-                            {item.ep.status}
-                          </span>
-                        </div>
-                        <div className="font-mono text-[11px] text-slate-400">{item.ep.url}</div>
-                        {item.commands.join_token && (
-                          <div className="rounded border border-amber-500/30 bg-amber-500/10 p-2 font-mono text-[10px] text-amber-200">
-                            <div className="mb-1 flex items-center gap-1 font-semibold">
-                              <KeyRound className="h-3 w-3" /> One-Time Agent Command:
-                            </div>
-                            <div className="break-all">{item.commands.linux_wsl}</div>
+                  {wizCreatedList.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center text-slate-500">
+                      Newly connected environments in this wizard session will appear here with live status &amp; Join Token commands.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {wizCreatedList.map((item) => (
+                        <div key={item.ep.id} className="space-y-2 rounded-lg border border-slate-800 bg-slate-950 p-3">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-cyan-300">{item.ep.name}</span>
+                            <span
+                              className={`flex items-center gap-1 rounded px-2 py-0.5 text-[10px] ${
+                                item.ep.status === 'online'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                              }`}
+                            >
+                              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                              {item.ep.status}
+                            </span>
                           </div>
+                          <div className="font-mono text-[11px] text-slate-400">{item.ep.url}</div>
+                          {item.commands.join_token && (
+                            <div className="space-y-1 rounded border border-amber-500/30 bg-amber-500/10 p-2 font-mono text-[10px] text-amber-200">
+                              <div className="flex items-center justify-between font-semibold">
+                                <span className="flex items-center gap-1">
+                                  <KeyRound className="h-3 w-3" /> One-Time Agent Command ({wizOS === 'windows_wcs' ? 'Windows WCS' : 'Linux/WSL'})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void copyText(item.commands[wizOS] || item.commands.linux_wsl, item.ep.id)}
+                                  className="text-cyan-300 hover:underline"
+                                >
+                                  {copiedCardId === item.ep.id ? t.endpoints.copied : 'Copy'}
+                                </button>
+                              </div>
+                              <div className="break-all">{item.commands[wizOS] || item.commands.linux_wsl}</div>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Panel B: Manage Access — CWE-639 RBAC + Envelope Vault Card */}
+                {wizPlatform !== 'portainer_sync' && (
+                  <div className="seaport-card space-y-3 border-indigo-500/30 p-5 text-xs">
+                    <div className="flex items-center gap-2 font-bold text-slate-100">
+                      <Shield className="h-4 w-4 text-indigo-400" />
+                      Manage Access — CWE-639 RBAC
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2 text-cyan-200">
+                        <KeyRound className="h-3.5 w-3.5 shrink-0" />
+                        <span className="font-medium">Endpoint Admin</span>
+                      </div>
+                      <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 text-emerald-200">
+                        <Wrench className="h-3.5 w-3.5 shrink-0" />
+                        <span className="font-medium">Operator</span>
+                      </div>
+                      <div className="flex items-center gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-2 text-indigo-200">
+                        <LifeBuoy className="h-3.5 w-3.5 shrink-0" />
+                        <span className="font-medium">Helpdesk</span>
+                      </div>
+                      <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-slate-300">
+                        <Eye className="h-3.5 w-3.5 shrink-0" />
+                        <span className="font-medium">Read-Only</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 border-t border-slate-800 pt-2">
+                      <div className="text-[11px] text-slate-400">
+                        Pre-assign initial user access (leave unassigned to inherit Org RBAC):
+                      </div>
+                      <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                        {orgUsers.map((u) => {
+                          const entry = wizAccessDraft.find((d) => d.user_id === u.id);
+                          return (
+                            <div
+                              key={u.id}
+                              className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950 px-2.5 py-1.5"
+                            >
+                              <span className="truncate text-slate-200" title={u.email}>
+                                {u.display_name || u.email}
+                              </span>
+                              <select
+                                className="seaport-input w-32 py-0.5 text-[11px]"
+                                value={entry?.role || ''}
+                                onChange={(e) => {
+                                  const role = e.target.value;
+                                  setWizAccessDraft((prev) => {
+                                    const without = prev.filter((x) => x.user_id !== u.id);
+                                    return role ? [...without, { user_id: u.id, role }] : without;
+                                  });
+                                }}
+                              >
+                                <option value="">Inherit Org</option>
+                                <option value="endpoint_admin">Endpoint Admin</option>
+                                <option value="operator">Operator</option>
+                                <option value="helpdesk">Helpdesk</option>
+                                <option value="read_only">Read-Only</option>
+                              </select>
+                            </div>
+                          );
+                        })}
+                        {orgUsers.length === 0 && (
+                          <div className="text-[11px] text-slate-500">Additional users can be granted access anytime.</div>
                         )}
                       </div>
-                    ))}
+                    </div>
+
+                    <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+                      <span className="flex items-center gap-1.5 font-semibold">
+                        <Lock className="h-3.5 w-3.5" /> Envelope Vault AES-256-GCM
+                      </span>
+                      <span>Active</span>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1507,8 +2036,28 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
               <tbody>
                 {(groupsQ.data || []).map((g) => (
                   <tr key={g.id} className="border-b border-slate-900">
-                    <td className="py-2.5 font-semibold text-slate-200">{g.name}</td>
-                    <td className="text-slate-400">{g.description || '-'}</td>
+                    <td className="py-2.5 font-semibold text-slate-200">
+                      {editingGroupId === g.id ? (
+                        <input
+                          className="seaport-input py-1 text-xs"
+                          value={editGroupName}
+                          onChange={(e) => setEditGroupName(e.target.value)}
+                        />
+                      ) : (
+                        g.name
+                      )}
+                    </td>
+                    <td className="text-slate-400">
+                      {editingGroupId === g.id ? (
+                        <input
+                          className="seaport-input py-1 text-xs"
+                          value={editGroupDesc}
+                          onChange={(e) => setEditGroupDesc(e.target.value)}
+                        />
+                      ) : (
+                        g.description || '-'
+                      )}
+                    </td>
                     <td>{g.endpoint_count}</td>
                     <td>
                       {g.portainer_conn_id ? (
@@ -1517,19 +2066,58 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                         <span className="text-slate-500">Local</span>
                       )}
                     </td>
-                    <td className="text-right">
+                    <td className="space-x-2 text-right">
                       {g.name.toLowerCase() !== 'unassigned' && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await apiFetch(`/api/v1/endpoint-groups/${g.id}?org_id=${orgId}`, { method: 'DELETE' });
-                            void groupsQ.refetch();
-                            void endpointsQ.refetch();
-                          }}
-                          className="text-rose-400 hover:text-rose-300"
-                        >
-                          <Trash2 className="inline h-3.5 w-3.5" />
-                        </button>
+                        editingGroupId === g.id ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void saveEditGroup(g.id)}
+                              className="text-emerald-400 hover:text-emerald-300"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingGroupId('')}
+                              className="text-slate-400 hover:text-slate-200"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingGroupId(g.id);
+                                setEditGroupName(g.name);
+                                setEditGroupDesc(g.description || '');
+                              }}
+                              className="text-cyan-400 hover:text-cyan-300"
+                              title="Edit group"
+                            >
+                              <Edit3 className="inline h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!window.confirm(`Delete group "${g.name}"?`)) return;
+                                try {
+                                  await apiFetch(`/api/v1/endpoint-groups/${encodeURIComponent(g.id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+                                  void groupsQ.refetch();
+                                  void endpointsQ.refetch();
+                                } catch (err) {
+                                  setBanner({ kind: 'err', text: String(err) });
+                                }
+                              }}
+                              className="text-rose-400 hover:text-rose-300"
+                              title="Delete group"
+                            >
+                              <Trash2 className="inline h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        )
                       )}
                     </td>
                   </tr>
@@ -1583,9 +2171,14 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/v1/endpoint-tags/${tg.id}?org_id=${orgId}`, { method: 'DELETE' });
-                          void tagsQ.refetch();
-                          void endpointsQ.refetch();
+                          if (!window.confirm(`Delete tag "#${tg.name}"?`)) return;
+                          try {
+                            await apiFetch(`/api/v1/endpoint-tags/${encodeURIComponent(tg.id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+                            void tagsQ.refetch();
+                            void endpointsQ.refetch();
+                          } catch (err) {
+                            setBanner({ kind: 'err', text: String(err) });
+                          }
                         }}
                         className="text-rose-400 hover:text-rose-300"
                       >
@@ -1610,7 +2203,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
       {/* ==================== MODAL: EDIT ENVIRONMENT ==================== */}
       {editingEp && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
-          <form onSubmit={saveEditModal} className="seaport-card w-full max-w-lg space-y-4 p-6 text-xs">
+          <form onSubmit={saveEditModal} className="seaport-card max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto p-6 text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-100">Edit Environment: {editingEp.name}</h3>
               <button type="button" onClick={() => setEditingEp(null)} className="text-slate-400 hover:text-slate-200">
@@ -1665,6 +2258,42 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                 })}
               </div>
             </div>
+            <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <div className="flex flex-wrap gap-4">
+                <label className="flex items-center gap-2 text-slate-300">
+                  <input type="checkbox" checked={editTLS} onChange={(e) => setEditTLS(e.target.checked)} />
+                  Connect with TLS (Encrypted in Vault)
+                </label>
+                {editTLS && (
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input type="checkbox" checked={editTLSSkip} onChange={(e) => setEditTLSSkip(e.target.checked)} />
+                    Skip TLS server verification
+                  </label>
+                )}
+              </div>
+              {editTLS && (
+                <div className="grid grid-cols-1 gap-2 pt-1">
+                  <textarea
+                    className="seaport-input h-14 font-mono text-[11px]"
+                    placeholder="New TLS CA Certificate PEM (leave empty to keep existing)"
+                    value={editCA}
+                    onChange={(e) => setEditCA(e.target.value)}
+                  />
+                  <textarea
+                    className="seaport-input h-14 font-mono text-[11px]"
+                    placeholder="New Client Certificate PEM (leave empty to keep existing)"
+                    value={editCert}
+                    onChange={(e) => setEditCert(e.target.value)}
+                  />
+                  <textarea
+                    className="seaport-input h-14 font-mono text-[11px]"
+                    placeholder="New Client Private Key PEM (leave empty to keep existing)"
+                    value={editKey}
+                    onChange={(e) => setEditKey(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
             {editingEp.portainer_conn_id && (
               <label className="flex items-center gap-2 rounded border border-indigo-500/30 bg-indigo-500/10 p-2.5 text-indigo-200">
                 <input
@@ -1704,7 +2333,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
               When one or more user policies are assigned below, only Org Admins and listed users can view or operate this environment (CWE-639 guarded). Leave empty to inherit Org-level Casbin RBAC.
             </p>
             <div className="max-h-64 space-y-2 overflow-y-auto">
-              {(usersQ.data || []).map((u) => {
+              {orgUsers.map((u) => {
                 const entry = accessDraft.find((d) => d.user_id === u.id);
                 return (
                   <div
@@ -1716,7 +2345,7 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                       <div className="text-[11px] text-slate-500">{u.email}</div>
                     </div>
                     <select
-                      className="seaport-input w-40 py-1 text-xs"
+                      className="seaport-input w-44 py-1 text-xs"
                       value={entry?.role || ''}
                       onChange={(e) => {
                         const role = e.target.value;
@@ -1735,6 +2364,11 @@ export function EndpointsPage({ orgId, activeEndpointId, onSelectEndpoint, onOpe
                   </div>
                 );
               })}
+              {orgUsers.length === 0 && (
+                <div className="rounded border border-slate-800 bg-slate-950 p-3 text-slate-400">
+                  No users returned yet (Superadmin privileges required to list all organization users).
+                </div>
+              )}
             </div>
             <div className="flex justify-between pt-2">
               <button

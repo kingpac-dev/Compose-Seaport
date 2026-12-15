@@ -18,8 +18,14 @@ services:
     restart: unless-stopped
     environment:
       BUILDKIT_HOST: tcp://buildkitd:1234
+      SEAPORT_BUILDER_DATA_DIR: /var/lib/seaport-builder
+      SEAPORT_CONTROL_URL: ${SEAPORT_CONTROL_URL:-}
+      SEAPORT_TUNNEL_ADDR: ${SEAPORT_TUNNEL_ADDR:-}
+      SEAPORT_JOIN_TOKEN: ${SEAPORT_JOIN_TOKEN:-}
+      SEAPORT_INSECURE_TLS: ${SEAPORT_INSECURE_TLS:-false}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - builder_data:/var/lib/seaport-builder
     depends_on:
       - buildkitd
     networks:
@@ -27,6 +33,7 @@ services:
 
 volumes:
   buildkit_cache:
+  builder_data:
 
 networks:
   build_net:

@@ -20,13 +20,14 @@ import (
 
 // DeployOptions describes parameters for Compose lifecycle actions.
 type DeployOptions struct {
-	StackDir       string         `json:"stack_dir"`
-	ProjectName    string         `json:"project_name"`
-	ComposeFiles   []string       `json:"compose_files"`
-	EnvFiles       []string       `json:"env_files"`
-	PullPolicy     string         `json:"pull_policy"` // always, missing, never
-	RemoveOrphans  bool           `json:"remove_orphans"`
-	ScaleOverrides map[string]int `json:"scale_overrides,omitempty"`
+	StackDir       string            `json:"stack_dir"`
+	ProjectName    string            `json:"project_name"`
+	ComposeFiles   []string          `json:"compose_files"`
+	EnvFiles       []string          `json:"env_files"`
+	PullPolicy     string            `json:"pull_policy"` // always, missing, never
+	RemoveOrphans  bool              `json:"remove_orphans"`
+	ScaleOverrides map[string]int    `json:"scale_overrides,omitempty"`
+	ExtraEnv       map[string]string `json:"extra_env,omitempty"`
 }
 
 // ComposeDeployer isolates Compose v5 / compose-go execution from the main Agent process.
@@ -36,6 +37,7 @@ type ComposeDeployer interface {
 	Down(ctx context.Context, opts DeployOptions, removeVolumes bool) error
 	Ps(ctx context.Context, opts DeployOptions) ([]types.ServiceStatus, error)
 	Pull(ctx context.Context, opts DeployOptions, logSink func(line string)) error
+	Restart(ctx context.Context, opts DeployOptions, logSink func(line string)) error
 }
 
 // SubprocessDeployer communicates with the isolated seaport-compose binary via JSON-RPC over stdin/stdout.
@@ -184,6 +186,10 @@ func (d *SubprocessDeployer) Pull(ctx context.Context, opts DeployOptions, logSi
 	return d.call(ctx, "pull", opts, false, logSink, nil)
 }
 
+func (d *SubprocessDeployer) Restart(ctx context.Context, opts DeployOptions, logSink func(line string)) error {
+	return d.call(ctx, "restart", opts, false, logSink, nil)
+}
+
 var varRefPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
 // fallbackResolveCompose safely parses compose.yaml + .env via SafeStackFS when the subprocess binary is unavailable.
@@ -233,8 +239,13 @@ func fallbackResolveCompose(opts DeployOptions) (*types.ResolvedComposeResult, e
 		return nil, fmt.Errorf("parse compose yaml: %w", err)
 	}
 	res := &types.ResolvedComposeResult{
-		ResolvedYAML: interpolated,
+		ResolvedYAML:     interpolated,
+		EnvPrecedence:    []types.EnvPrecedenceEntry{},
+		PreFlightIssues:  []types.PreFlightIssue{},
+		BindMountSources: []string{},
 	}
+	res.Topology.Nodes = []types.TopologyNode{}
+	res.Topology.Edges = []types.TopologyEdge{}
 	ExtractTopologyAndPreflight(doc, dotEnvMap, res)
 	return res, nil
 }

@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     is_superadmin INTEGER NOT NULL DEFAULT 0,
     oidc_subject TEXT,
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS organizations (
@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS organizations (
     name TEXT NOT NULL,
     slug TEXT NOT NULL UNIQUE,
     max_stacks INTEGER NOT NULL DEFAULT 100,
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS role_bindings (
@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS role_bindings (
     project_id TEXT NOT NULL DEFAULT '*',
     env_id TEXT NOT NULL DEFAULT '*',
     role TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
     UNIQUE(user_id, org_id, project_id, env_id)
 );
 
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS projects (
     org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     slug TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
     UNIQUE(org_id, slug)
 );
 
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS environments (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     slug TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
     UNIQUE(project_id, slug)
 );
 
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     status TEXT NOT NULL CHECK (status IN ('pending', 'online', 'offline', 'degraded')),
     cert_fingerprint TEXT UNIQUE,
     metadata_json TEXT NOT NULL DEFAULT '{}',
-    last_seen_at INTEGER
+    last_seen_at BIGINT
 );
 
 CREATE TABLE IF NOT EXISTS join_tokens (
@@ -62,9 +62,9 @@ CREATE TABLE IF NOT EXISTS join_tokens (
     node_name TEXT NOT NULL,
     role TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
-    expires_at INTEGER NOT NULL,
-    used_at INTEGER,
-    created_at INTEGER NOT NULL
+    expires_at BIGINT NOT NULL,
+    used_at BIGINT,
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS stacks (
@@ -81,8 +81,8 @@ CREATE TABLE IF NOT EXISTS stacks (
     rollout_strategy TEXT NOT NULL DEFAULT 'zero_downtime',
     status TEXT NOT NULL,
     adopted_from_cli INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
     UNIQUE(node_id, name)
 );
 
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS org_deks (
     encrypted_dek BLOB NOT NULL,
     nonce BLOB NOT NULL,
     key_version INTEGER NOT NULL DEFAULT 1,
-    updated_at INTEGER NOT NULL
+    updated_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS secrets (
@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS secrets (
     nonce BLOB NOT NULL,
     ciphertext BLOB NOT NULL,
     key_version INTEGER NOT NULL DEFAULT 1,
-    updated_at INTEGER NOT NULL,
+    updated_at BIGINT NOT NULL,
     UNIQUE(scope_type, scope_id, key_name)
 );
 
@@ -116,12 +116,12 @@ CREATE TABLE IF NOT EXISTS job_queue_leases (
     payload_json TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
     worker_id TEXT,
-    lease_expires_at INTEGER,
+    lease_expires_at BIGINT,
     attempt INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3,
     last_error TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_job_queue_poll ON job_queue_leases(server_partition, state, created_at);
 
@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS git_sources (
     watch_paths_json TEXT NOT NULL DEFAULT '[]',
     webhook_secret_enc TEXT NOT NULL DEFAULT '',
     pr_preview_enabled INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS deployments (
@@ -145,8 +145,8 @@ CREATE TABLE IF NOT EXISTS deployments (
     pr_number INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     logs_text TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    finished_at INTEGER
+    created_at BIGINT NOT NULL,
+    finished_at BIGINT
 );
 
 CREATE TABLE IF NOT EXISTS proxy_routes (
@@ -158,8 +158,8 @@ CREATE TABLE IF NOT EXISTS proxy_routes (
     enable_tls INTEGER NOT NULL DEFAULT 1,
     challenge_type TEXT NOT NULL DEFAULT 'http-01',
     dns_provider TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS backup_configs (
@@ -171,7 +171,7 @@ CREATE TABLE IF NOT EXISTS backup_configs (
     retention_days INTEGER NOT NULL DEFAULT 14,
     db_type TEXT NOT NULL DEFAULT 'none',
     db_service TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS backup_runs (
@@ -180,10 +180,10 @@ CREATE TABLE IF NOT EXISTS backup_runs (
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     snapshot_id TEXT NOT NULL DEFAULT '',
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    duration_ms INTEGER NOT NULL DEFAULT 0,
+    size_bytes BIGINT NOT NULL DEFAULT 0,
+    duration_ms BIGINT NOT NULL DEFAULT 0,
     message TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS portainer_connections (
@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS portainer_connections (
     api_key_secret_id TEXT NOT NULL,
     allow_insecure_tls INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -207,7 +207,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     resource_type TEXT NOT NULL,
     resource_id TEXT NOT NULL,
     diff_text TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS notification_channels (
@@ -217,11 +217,11 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     name TEXT NOT NULL,
     target_url TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at BIGINT NOT NULL
 );

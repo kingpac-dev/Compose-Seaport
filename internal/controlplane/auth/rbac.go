@@ -47,7 +47,22 @@ func NewRBAC(store *db.DB) (*RBAC, error) {
 	}
 
 	// Built-in role capabilities
-	policies := [][]string{
+	for _, p := range builtinPolicies() {
+		if _, err := e.AddPolicy(p[0], p[1], p[2], p[3]); err != nil {
+			return nil, fmt.Errorf("seed casbin policy: %w", err)
+		}
+	}
+
+	r := &RBAC{enforcer: e, store: store}
+	if err := r.Reload(context.Background()); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// builtinPolicies returns the static capability matrix for built-in roles.
+func builtinPolicies() [][]string {
+	return [][]string{
 		{"role:superadmin", "*", "*", "*"},
 		{"role:org_admin", "*", "stack/*", "*"},
 		{"role:org_admin", "*", "project/*", "*"},
@@ -65,23 +80,39 @@ func NewRBAC(store *db.DB) (*RBAC, error) {
 		{"role:developer", "*", "secret/*", "write"},
 		{"role:developer", "*", "endpoint/*", "read"},
 		{"role:developer", "*", "backup/*", "read"},
+		{"role:developer", "*", "project/*", "read"},
+		{"role:developer", "*", "env/*", "read"},
+		{"role:developer", "*", "node/*", "read"},
 		{"role:viewer", "*", "stack/*", "read"},
 		{"role:viewer", "*", "project/*", "read"},
+		{"role:viewer", "*", "env/*", "read"},
 		{"role:viewer", "*", "node/*", "read"},
 		{"role:viewer", "*", "endpoint/*", "read"},
 		{"role:viewer", "*", "audit/*", "read"},
 	}
-	for _, p := range policies {
-		if _, err := e.AddPolicy(p[0], p[1], p[2], p[3]); err != nil {
-			return nil, fmt.Errorf("seed casbin policy: %w", err)
+}
+
+// ValidRoles lists the built-in assignable roles.
+var ValidRoles = map[string]bool{"superadmin": true, "org_admin": true, "developer": true, "viewer": true}
+
+// HasAnyOrgRole reports whether claims has any binding inside orgID (at any project/env scope).
+func (r *RBAC) HasAnyOrgRole(ctx context.Context, claims *Claims, orgID string) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.IsSuperAdmin {
+		return true
+	}
+	bindings, err := r.store.ListRoleBindings(ctx, claims.UserID)
+	if err != nil {
+		return false
+	}
+	for _, b := range bindings {
+		if b.OrgID == orgID {
+			return true
 		}
 	}
-
-	r := &RBAC{enforcer: e, store: store}
-	if err := r.Reload(context.Background()); err != nil {
-		return nil, err
-	}
-	return r, nil
+	return false
 }
 
 // Domain builds a normalized org:project:env domain string.
@@ -109,31 +140,7 @@ func (r *RBAC) Reload(ctx context.Context) error {
 	r.enforcer.ClearPolicy()
 
 	// Re-add static role policies
-	policies := [][]string{
-		{"role:superadmin", "*", "*", "*"},
-		{"role:org_admin", "*", "stack/*", "*"},
-		{"role:org_admin", "*", "project/*", "*"},
-		{"role:org_admin", "*", "env/*", "*"},
-		{"role:org_admin", "*", "node/*", "*"},
-		{"role:org_admin", "*", "secret/*", "*"},
-		{"role:org_admin", "*", "bridge/*", "*"},
-		{"role:org_admin", "*", "endpoint/*", "*"},
-		{"role:org_admin", "*", "backup/*", "*"},
-		{"role:org_admin", "*", "audit/*", "read"},
-		{"role:developer", "*", "stack/*", "read"},
-		{"role:developer", "*", "stack/*", "write"},
-		{"role:developer", "*", "stack/*", "deploy"},
-		{"role:developer", "*", "secret/*", "read"},
-		{"role:developer", "*", "secret/*", "write"},
-		{"role:developer", "*", "endpoint/*", "read"},
-		{"role:developer", "*", "backup/*", "read"},
-		{"role:viewer", "*", "stack/*", "read"},
-		{"role:viewer", "*", "project/*", "read"},
-		{"role:viewer", "*", "node/*", "read"},
-		{"role:viewer", "*", "endpoint/*", "read"},
-		{"role:viewer", "*", "audit/*", "read"},
-	}
-	for _, p := range policies {
+	for _, p := range builtinPolicies() {
 		_, _ = r.enforcer.AddPolicy(p[0], p[1], p[2], p[3])
 	}
 	for _, b := range bindings {

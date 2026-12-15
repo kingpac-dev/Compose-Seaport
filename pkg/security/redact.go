@@ -1,6 +1,7 @@
 package security
 
 import (
+	"sort"
 	"strings"
 	"sync"
 )
@@ -33,6 +34,8 @@ func (r *SecretRedactor) Add(secret string) {
 		}
 	}
 	r.secrets = append(r.secrets, secret)
+	// Keep longest-first ordering so overlapping substrings never leak partial secrets.
+	sort.SliceStable(r.secrets, func(i, j int) bool { return len(r.secrets[i]) > len(r.secrets[j]) })
 }
 
 // Redact replaces every registered secret in input with [REDACTED].

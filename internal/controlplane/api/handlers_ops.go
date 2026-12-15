@@ -1,13 +1,20 @@
 package api
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/kingpac-dev/compose-seaport/internal/agent/engine"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/hostops"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/proxy"
 	"github.com/kingpac-dev/compose-seaport/internal/builder/scanner"
@@ -15,6 +22,7 @@ import (
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/bridge"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/endpoints"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/gitops"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/swarm"
@@ -23,15 +31,16 @@ import (
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 )
 
+var validJoinTokenRegex = regexp.MustCompile(`^spt_[A-Za-z0-9_-]{16,128}$`)
+
 // --- Docker Engine v29 Resources ---
 
 func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		items, err := s.Endpoints.ListContainers(r.Context(), ep)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []types.ContainerSummary{}, "docker_error": err.Error()})
@@ -54,14 +63,13 @@ func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request, cl
 }
 
 func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
 	action := r.PathValue("action")
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	if ep != nil {
 		if err := s.Endpoints.ContainerAction(r.Context(), ep, id, action); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
@@ -95,12 +103,11 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request, c
 }
 
 func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		items, err := s.Endpoints.ListImages(r.Context(), ep)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []types.ImageSummary{}, "docker_error": err.Error()})
@@ -123,20 +130,35 @@ func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request, claims
 }
 
 func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
 	var req struct {
 		Image string `json:"image"`
+		OrgID string `json:"org_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Image == "" {
 		writeError(w, http.StatusBadRequest, "image required")
 		return
 	}
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
+	orgID := req.OrgID
+	if orgID == "" && ep != nil {
+		orgID = ep.OrgID
+	}
+	if orgID == "" {
+		if orgs, oerr := s.Org.ListOrganizations(r.Context()); oerr == nil && len(orgs) > 0 {
+			for _, o := range orgs {
+				if s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, o.ID) {
+					orgID = o.ID
+					break
+				}
+			}
 		}
-		if err := s.Endpoints.PullImage(r.Context(), ep, req.Image); err != nil {
+	}
+	regAuth := s.resolveRegistryAuthForImage(r.Context(), orgID, req.Image)
+	if ep != nil {
+		if err := s.Endpoints.PullImageWithAuth(r.Context(), ep, req.Image, regAuth); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -148,7 +170,18 @@ func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if err := eng.PullImage(r.Context(), req.Image); err != nil {
+	if regAuth != "" {
+		if ap, ok := eng.(interface {
+			PullImageWithAuth(context.Context, string, string) error
+		}); ok {
+			err = ap.PullImageWithAuth(r.Context(), req.Image, regAuth)
+		} else {
+			err = eng.PullImage(r.Context(), req.Image)
+		}
+	} else {
+		err = eng.PullImage(r.Context(), req.Image)
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -156,12 +189,11 @@ func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, claims 
 }
 
 func (s *Server) handleRemoveImage(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		if err := s.Endpoints.RemoveImage(r.Context(), ep, r.PathValue("id")); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
@@ -182,12 +214,11 @@ func (s *Server) handleRemoveImage(w http.ResponseWriter, r *http.Request, claim
 }
 
 func (s *Server) handleListVolumes(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		items, err := s.Endpoints.ListVolumes(r.Context(), ep)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []types.VolumeSummary{}, "docker_error": err.Error()})
@@ -210,6 +241,10 @@ func (s *Server) handleListVolumes(w http.ResponseWriter, r *http.Request, claim
 }
 
 func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
 	var req struct {
 		Name   string `json:"name"`
 		Driver string `json:"driver"`
@@ -218,12 +253,7 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request, clai
 		writeError(w, http.StatusBadRequest, "name required")
 		return
 	}
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	if ep != nil {
 		v, err := s.Endpoints.CreateVolume(r.Context(), ep, req.Name, req.Driver)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
@@ -246,12 +276,11 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request, clai
 }
 
 func (s *Server) handleRemoveVolume(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		if err := s.Endpoints.RemoveVolume(r.Context(), ep, r.PathValue("name")); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
@@ -271,15 +300,31 @@ func (s *Server) handleRemoveVolume(w http.ResponseWriter, r *http.Request, clai
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
 }
 
-func (s *Server) handleBrowseArchive(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
-	eng, err := s.activeEngine()
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+func (s *Server) handleBrowseArchive(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
 		return
 	}
 	target := r.URL.Query().Get("path")
 	if target == "" {
 		target = "/"
+	}
+	if ep != nil {
+		entries, fileBytes, err := s.Endpoints.BrowseContainerArchive(r.Context(), ep, r.PathValue("id"), target)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"entries": entries,
+			"content": string(fileBytes),
+		})
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	}
 	entries, fileBytes, err := eng.BrowseContainerArchive(r.Context(), r.PathValue("id"), target)
 	if err != nil {
@@ -292,13 +337,123 @@ func (s *Server) handleBrowseArchive(w http.ResponseWriter, r *http.Request, _ *
 	})
 }
 
-func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
+func (s *Server) handleWriteContainerArchive(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
+	var req struct {
+		Dir      string `json:"dir"`
+		Filename string `json:"filename"`
+		Content  string `json:"content"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Filename == "" {
+		writeError(w, http.StatusBadRequest, "filename is required")
+		return
+	}
+	if strings.ContainsAny(req.Filename, "/\\\x00") || req.Filename == "." || req.Filename == ".." {
+		writeError(w, http.StatusBadRequest, "invalid filename")
+		return
+	}
+	if req.Dir == "" {
+		req.Dir = "/"
+	}
+	if ep != nil {
+		if err := s.Endpoints.WriteContainerArchiveFile(r.Context(), ep, r.PathValue("id"), req.Dir, req.Filename, []byte(req.Content)); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "written"})
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if err := eng.WriteContainerArchiveFile(r.Context(), r.PathValue("id"), req.Dir, req.Filename, []byte(req.Content)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "written"})
+}
+
+func (s *Server) handleDockerEvents(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	mins, _ := strconv.Atoi(r.URL.Query().Get("minutes"))
+	if mins <= 0 {
+		mins = 60
+	}
+	if ep != nil {
+		items, err := s.Endpoints.ListRecentEvents(r.Context(), ep, mins)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}, "docker_error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}, "docker_error": err.Error()})
+		return
+	}
+	if ev, ok := eng.(interface {
+		ListRecentEvents(context.Context, int) ([]map[string]any, error)
+	}); ok {
+		items, err := ev.ListRecentEvents(r.Context(), mins)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}, "docker_error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}})
+}
+
+func (s *Server) handleHostAudit(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	if ep != nil {
+		res, err := s.Endpoints.AuditHostLogDrivers(r.Context(), ep)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"host": hostops.HostSummary(), "log_drivers": []hostops.LogDriverDiagnostic{}, "docker_error": err.Error()})
+			return
+		}
+		if _, hasHost := res["host"]; !hasHost {
+			res["host"] = hostops.HostSummary()
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"host": hostops.HostSummary(), "log_drivers": []hostops.LogDriverDiagnostic{}, "docker_error": err.Error()})
+		return
+	}
+	diags, err := engine.AuditLogDrivers(r.Context(), eng)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"host": hostops.HostSummary(), "log_drivers": []hostops.LogDriverDiagnostic{}, "docker_error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"host":        hostops.HostSummary(),
+		"log_drivers": diags,
+	})
+}
+
+func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		items, err := s.Endpoints.ListNetworks(r.Context(), ep)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []types.NetworkSummary{}, "docker_error": err.Error()})
@@ -321,6 +476,10 @@ func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request, clai
 }
 
 func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
 	var req struct {
 		Name     string `json:"name"`
 		Driver   string `json:"driver"`
@@ -330,12 +489,7 @@ func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, cla
 		writeError(w, http.StatusBadRequest, "name required")
 		return
 	}
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	if ep != nil {
 		id, err := s.Endpoints.CreateNetwork(r.Context(), ep, req.Name, req.Driver, req.Internal)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
@@ -358,12 +512,11 @@ func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, cla
 }
 
 func (s *Server) handleRemoveNetwork(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
-		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
-		if err != nil || !ok {
-			writeError(w, http.StatusForbidden, "forbidden")
-			return
-		}
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
+	if ep != nil {
 		if err := s.Endpoints.RemoveNetwork(r.Context(), ep, r.PathValue("id")); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
@@ -381,6 +534,109 @@ func (s *Server) handleRemoveNetwork(w http.ResponseWriter, r *http.Request, cla
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func (s *Server) handleInspectContainer(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	cid := r.PathValue("id")
+	if ep != nil {
+		out, err := s.Endpoints.InspectContainer(r.Context(), ep, cid)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	out, err := eng.InspectContainer(r.Context(), cid)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleContainerStats(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "read")
+	if !ok {
+		return
+	}
+	cid := r.PathValue("id")
+	if ep != nil {
+		out, err := s.Endpoints.ContainerStats(r.Context(), ep, cid)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	raw, err := eng.ContainerStatsOnce(r.Context(), cid)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, endpoints.SummarizeContainerStats(raw))
+}
+
+func (s *Server) handlePruneResources(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	ep, ok := s.authorizeResourceEndpoint(w, r, claims, r.URL.Query().Get("endpoint_id"), "operate")
+	if !ok {
+		return
+	}
+	var req struct {
+		Kind string `json:"kind"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	switch req.Kind {
+	case "containers", "images", "volumes", "networks":
+	default:
+		writeError(w, http.StatusBadRequest, "kind must be containers, images, volumes, or networks")
+		return
+	}
+	if ep != nil {
+		rep, err := s.Endpoints.PruneResources(r.Context(), ep, req.Kind)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	pe, ok := eng.(interface {
+		PruneResources(context.Context, string) (map[string]any, error)
+	})
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "prune not supported on current engine")
+		return
+	}
+	rep, err := pe.PruneResources(r.Context(), req.Kind)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 // --- Secrets Vault, Queue, GitOps, Proxy ---
@@ -417,6 +673,10 @@ func (s *Server) handleSetSecret(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	if err := s.verifyScopeBelongsToOrg(r.Context(), req.OrgID, req.ScopeType, req.ScopeID); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	item, err := s.Vault.SetSecret(r.Context(), req.OrgID, req.ScopeType, req.ScopeID, req.KeyName, req.Value)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -442,21 +702,85 @@ func (s *Server) handleDeleteSecret(w http.ResponseWriter, r *http.Request, clai
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	jobs, err := s.Queue.ListJobs(r.Context(), r.URL.Query().Get("node_id"), 50)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, jobs)
+	if claims.IsSuperAdmin {
+		writeJSON(w, http.StatusOK, jobs)
+		return
+	}
+	visible := make([]queue.Job, 0, len(jobs))
+	for _, j := range jobs {
+		var p struct {
+			StackID string `json:"stack_id"`
+		}
+		_ = json.Unmarshal(j.Payload, &p)
+		if p.StackID != "" {
+			if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, p.StackID, "read"); ok {
+				visible = append(visible, j)
+			}
+			continue
+		}
+		if j.ServerPartition != "" {
+			if n, nerr := s.Store.GetNode(r.Context(), j.ServerPartition); nerr == nil {
+				if s.Auth.RBAC.Enforce(claims, n.OrgID, "*", "*", "node/*", "read") {
+					visible = append(visible, j)
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, visible)
 }
 
-func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
-	if err := s.Queue.Cancel(r.Context(), r.PathValue("id")); err != nil {
+func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	jobID := r.PathValue("id")
+	j, err := s.Queue.GetJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if !claims.IsSuperAdmin {
+		allowed := false
+		var p struct {
+			StackID string `json:"stack_id"`
+		}
+		_ = json.Unmarshal(j.Payload, &p)
+		if p.StackID != "" {
+			allowed, _, _ = s.Auth.RBAC.AuthorizeStack(r.Context(), claims, p.StackID, "deploy")
+		} else if j.ServerPartition != "" {
+			if n, nerr := s.Store.GetNode(r.Context(), j.ServerPartition); nerr == nil {
+				allowed = s.Auth.RBAC.Enforce(claims, n.OrgID, "*", "*", "node/*", "write")
+			}
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
+	if err := s.Queue.Cancel(r.Context(), jobID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+func (s *Server) handleListGitSources(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	sources, err := s.GitOps.ListGitSources(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	visible := make([]gitops.GitSource, 0, len(sources))
+	for _, gs := range sources {
+		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, gs.StackID, "read"); ok {
+			gs.WebhookSecret = ""
+			visible = append(visible, gs)
+		}
+	}
+	writeJSON(w, http.StatusOK, visible)
 }
 
 func (s *Server) handleSaveGitSource(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -474,7 +798,60 @@ func (s *Server) handleSaveGitSource(w http.ResponseWriter, r *http.Request, cla
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	gs.WebhookSecret = ""
 	writeJSON(w, http.StatusCreated, gs)
+}
+
+func (s *Server) handleSyncGitSource(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	id := r.PathValue("id")
+	var stackID, branch string
+	if err := s.Store.QueryRow(r.Context(), `SELECT stack_id, branch FROM git_sources WHERE id = ?`, id).Scan(&stackID, &branch); err != nil {
+		writeError(w, http.StatusNotFound, "git source not found")
+		return
+	}
+	ok, _, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, stackID, "deploy")
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	st, err := s.Store.GetStack(r.Context(), stackID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "stack not found")
+		return
+	}
+	job, err := s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
+		ServerPartition: st.NodeID,
+		ServiceFIFOKey:  st.NodeID + ":" + st.ID,
+		JobType:         "gitops_deploy",
+		Payload: map[string]any{
+			"stack_id":   st.ID,
+			"commit_sha": "manual-sync:" + branch,
+		},
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleDeleteGitSource(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	id := r.PathValue("id")
+	var stackID string
+	if err := s.Store.QueryRow(r.Context(), `SELECT stack_id FROM git_sources WHERE id = ?`, id).Scan(&stackID); err != nil {
+		writeError(w, http.StatusNotFound, "git source not found")
+		return
+	}
+	ok, _, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, stackID, "write")
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if _, err := s.Store.Exec(r.Context(), `DELETE FROM git_sources WHERE id = ?`, id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
@@ -489,27 +866,37 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "read body failed")
 		return
 	}
-	if gs.WebhookSecret != "" {
-		if sig := r.Header.Get("X-Hub-Signature-256"); sig != "" {
-			if !gitops.VerifyGitHubSignature(gs.WebhookSecret, body, sig) {
-				writeError(w, http.StatusUnauthorized, "invalid webhook signature")
-				return
-			}
-		} else if tok := r.Header.Get("X-Gitlab-Token"); tok != "" {
-			if !gitops.VerifyGitLabToken(gs.WebhookSecret, tok) {
-				writeError(w, http.StatusUnauthorized, "invalid gitlab token")
-				return
-			}
-		} else {
-			writeError(w, http.StatusUnauthorized, "missing webhook signature")
+	if gs.WebhookSecret == "" {
+		writeError(w, http.StatusUnauthorized, "webhook secret is not configured on this git source")
+		return
+	}
+	isGitLab := false
+	if sig := r.Header.Get("X-Hub-Signature-256"); sig != "" {
+		if !gitops.VerifyGitHubSignature(gs.WebhookSecret, body, sig) {
+			writeError(w, http.StatusUnauthorized, "invalid webhook signature")
 			return
 		}
+	} else if tok := r.Header.Get("X-Gitlab-Token"); tok != "" {
+		isGitLab = true
+		if !gitops.VerifyGitLabToken(gs.WebhookSecret, tok) {
+			writeError(w, http.StatusUnauthorized, "invalid gitlab token")
+			return
+		}
+	} else {
+		writeError(w, http.StatusUnauthorized, "missing webhook signature")
+		return
 	}
-	evType := r.Header.Get("X-GitHub-Event")
-	if evType == "" {
-		evType = "push"
+
+	var ev *gitops.WebhookEvent
+	if isGitLab {
+		ev, err = gitops.ParseGitLabPayload(body)
+	} else {
+		evType := r.Header.Get("X-GitHub-Event")
+		if evType == "" {
+			evType = "push"
+		}
+		ev, err = gitops.ParseGitHubPayload(evType, body)
 	}
-	ev, err := gitops.ParseGitHubPayload(evType, body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -537,49 +924,76 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, job)
 }
 
-func (s *Server) handleListProxyRoutes(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
-	rows, err := s.Store.Query(r.Context(), `SELECT id, stack_id, driver, domains_json, upstream_addrs_json, enable_tls, challenge_type, dns_provider FROM proxy_routes ORDER BY updated_at DESC`)
+func (s *Server) handleListProxyRoutes(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	rows, err := s.Store.Query(r.Context(), `
+		SELECT r.id, r.stack_id, r.driver, r.domains_json, r.upstream_addrs_json, r.enable_tls, r.challenge_type, r.dns_provider,
+		       COALESCE(p.geo_region, 'global'), COALESCE(p.lb_policy, 'first'), COALESCE(p.health_path, ''),
+		       COALESCE(p.health_interval_sec, 15), COALESCE(p.failover_addrs_json, '[]')
+		FROM proxy_routes r
+		LEFT JOIN proxy_route_policies p ON p.route_id = r.id
+		ORDER BY r.updated_at DESC`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer rows.Close()
-	var out []map[string]any
+	out := []map[string]any{}
+	type rawRoute struct {
+		id, sid, drv, domJ, upJ, chType, dnsP string
+		tlsInt                                int
+		geoRegion, lbPolicy, healthPath       string
+		healthIntervalSec                     int
+		failoverJ                             string
+	}
+	var scanned []rawRoute
 	for rows.Next() {
-		var id, sid, drv, domJ, upJ, chType, dnsP string
-		var tlsInt int
-		if err := rows.Scan(&id, &sid, &drv, &domJ, &upJ, &tlsInt, &chType, &dnsP); err != nil {
+		var rr rawRoute
+		if err := rows.Scan(
+			&rr.id, &rr.sid, &rr.drv, &rr.domJ, &rr.upJ, &rr.tlsInt, &rr.chType, &rr.dnsP,
+			&rr.geoRegion, &rr.lbPolicy, &rr.healthPath, &rr.healthIntervalSec, &rr.failoverJ,
+		); err == nil {
+			scanned = append(scanned, rr)
+		}
+	}
+	_ = rows.Close()
+	for _, rr := range scanned {
+		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rr.sid, "read"); !ok {
 			continue
 		}
-		var doms, ups []string
-		_ = json.Unmarshal([]byte(domJ), &doms)
-		_ = json.Unmarshal([]byte(upJ), &ups)
+		doms, ups, failovers := []string{}, []string{}, []string{}
+		_ = json.Unmarshal([]byte(rr.domJ), &doms)
+		_ = json.Unmarshal([]byte(rr.upJ), &ups)
+		_ = json.Unmarshal([]byte(rr.failoverJ), &failovers)
 		out = append(out, map[string]any{
-			"id": id, "stack_id": sid, "driver": drv, "domains": doms, "upstream_addrs": ups,
-			"enable_tls": tlsInt == 1, "challenge_type": chType, "dns_provider": dnsP,
+			"id": rr.id, "stack_id": rr.sid, "driver": rr.drv, "domains": doms, "upstream_addrs": ups,
+			"enable_tls": rr.tlsInt == 1, "challenge_type": rr.chType, "dns_provider": rr.dnsP,
+			"geo_region": rr.geoRegion, "lb_policy": rr.lbPolicy, "health_path": rr.healthPath,
+			"health_interval_sec": rr.healthIntervalSec, "failover_addrs": failovers,
 		})
-	}
-	if out == nil {
-		out = []map[string]any{}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleApplyProxyRoute(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
-		StackID       string   `json:"stack_id"`
-		RouteID       string   `json:"route_id"`
-		Domains       []string `json:"domains"`
-		UpstreamAddrs []string `json:"upstream_addrs"`
-		EnableTLS     bool     `json:"enable_tls"`
-		ChallengeType string   `json:"challenge_type"`
-		DNSProvider   string   `json:"dns_provider"`
+		StackID           string   `json:"stack_id"`
+		RouteID           string   `json:"route_id"`
+		Domains           []string `json:"domains"`
+		UpstreamAddrs     []string `json:"upstream_addrs"`
+		EnableTLS         bool     `json:"enable_tls"`
+		ChallengeType     string   `json:"challenge_type"`
+		DNSProvider       string   `json:"dns_provider"`
+		GeoRegion         string   `json:"geo_region"`
+		LBPolicy          string   `json:"lb_policy"`
+		HealthCheckPath   string   `json:"health_path"`
+		HealthIntervalSec int      `json:"health_interval_sec"`
+		FailoverAddrs     []string `json:"failover_addrs"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	ok, _, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, req.StackID, "write")
+	ok, orgID, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, req.StackID, "write")
 	if err != nil || !ok {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
@@ -592,28 +1006,105 @@ func (s *Server) handleApplyProxyRoute(w http.ResponseWriter, r *http.Request, c
 	if req.RouteID == "" {
 		req.RouteID = st.Name
 	}
-	spec := proxy.RouteSpec{
-		RouteID:       req.RouteID,
-		Domains:       req.Domains,
-		UpstreamAddrs: req.UpstreamAddrs,
-		EnableTLS:     req.EnableTLS,
-		ChallengeType: req.ChallengeType,
-		DNSProvider:   req.DNSProvider,
+	if strings.TrimSpace(req.GeoRegion) == "" {
+		req.GeoRegion = "global"
 	}
-	_ = s.callAgent(r.Context(), st.NodeID, "proxy.apply_route", spec, nil)
+	if strings.TrimSpace(req.LBPolicy) == "" {
+		req.LBPolicy = "first"
+	}
+	if req.HealthIntervalSec <= 0 {
+		req.HealthIntervalSec = 15
+	}
+	spec := proxy.RouteSpec{
+		RouteID:           req.RouteID,
+		Domains:           req.Domains,
+		UpstreamAddrs:     req.UpstreamAddrs,
+		EnableTLS:         req.EnableTLS,
+		ChallengeType:     req.ChallengeType,
+		DNSProvider:       req.DNSProvider,
+		GeoRegion:         req.GeoRegion,
+		LBPolicy:          req.LBPolicy,
+		HealthCheckPath:   req.HealthCheckPath,
+		HealthIntervalSec: req.HealthIntervalSec,
+		FailoverAddrs:     req.FailoverAddrs,
+	}
+	if err := s.callAgent(r.Context(), st.NodeID, "proxy.apply_route", spec, nil); err != nil {
+		// Still report error cleanly unless proxy driver isn't reachable in dev; allow explicit validation errors through
+		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unsupported") || strings.Contains(err.Error(), "requires") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	domJ, _ := json.Marshal(req.Domains)
 	upJ, _ := json.Marshal(req.UpstreamAddrs)
+	failJ, _ := json.Marshal(req.FailoverAddrs)
 	tlsInt := 0
 	if req.EnableTLS {
 		tlsInt = 1
 	}
 	now := db.NowMillis()
+	routeID := db.NewID()
+	var existingID string
+	if err := s.Store.QueryRow(r.Context(), `SELECT id FROM proxy_routes WHERE stack_id = ? LIMIT 1`, req.StackID).Scan(&existingID); err == nil {
+		routeID = existingID
+		_, err = s.Store.Exec(r.Context(),
+			`UPDATE proxy_routes SET driver = ?, domains_json = ?, upstream_addrs_json = ?, enable_tls = ?, challenge_type = ?, dns_provider = ?, updated_at = ? WHERE id = ?`,
+			st.ProxyDriver, string(domJ), string(upJ), tlsInt, req.ChallengeType, req.DNSProvider, now, routeID,
+		)
+	} else {
+		_, err = s.Store.Exec(r.Context(),
+			`INSERT INTO proxy_routes (id, stack_id, driver, domains_json, upstream_addrs_json, enable_tls, challenge_type, dns_provider, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			routeID, req.StackID, st.ProxyDriver, string(domJ), string(upJ), tlsInt, req.ChallengeType, req.DNSProvider, now, now,
+		)
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	_, _ = s.Store.Exec(r.Context(),
-		`INSERT INTO proxy_routes (id, stack_id, driver, domains_json, upstream_addrs_json, enable_tls, challenge_type, dns_provider, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		db.NewID(), req.StackID, st.ProxyDriver, string(domJ), string(upJ), tlsInt, req.ChallengeType, req.DNSProvider, now, now,
+		`INSERT INTO proxy_route_policies (route_id, geo_region, lb_policy, health_path, health_interval_sec, failover_addrs_json, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(route_id) DO UPDATE SET
+		   geo_region = excluded.geo_region,
+		   lb_policy = excluded.lb_policy,
+		   health_path = excluded.health_path,
+		   health_interval_sec = excluded.health_interval_sec,
+		   failover_addrs_json = excluded.failover_addrs_json,
+		   updated_at = excluded.updated_at`,
+		routeID, req.GeoRegion, req.LBPolicy, req.HealthCheckPath, req.HealthIntervalSec, string(failJ), now,
 	)
-	writeJSON(w, http.StatusCreated, spec)
+	_ = s.Audit.Record(r.Context(), types.AuditLog{
+		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
+		Action: "proxy.route.apply", ResourceType: "proxy_route", ResourceID: routeID,
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": routeID, "route_id": req.RouteID, "stack_id": req.StackID, "driver": st.ProxyDriver,
+		"domains": req.Domains, "upstream_addrs": req.UpstreamAddrs, "enable_tls": req.EnableTLS,
+		"challenge_type": req.ChallengeType, "dns_provider": req.DNSProvider,
+	})
+}
+
+func (s *Server) handleDeleteProxyRoute(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	routeID := r.PathValue("id")
+	var stackID string
+	if err := s.Store.QueryRow(r.Context(), `SELECT stack_id FROM proxy_routes WHERE id = ?`, routeID).Scan(&stackID); err != nil {
+		writeError(w, http.StatusNotFound, "proxy route not found")
+		return
+	}
+	ok, _, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, stackID, "write")
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if st, serr := s.Store.GetStack(r.Context(), stackID); serr == nil {
+		_ = s.callAgent(r.Context(), st.NodeID, "proxy.delete_route", map[string]string{"route_id": st.Name}, nil)
+	}
+	if _, err := s.Store.Exec(r.Context(), `DELETE FROM proxy_routes WHERE id = ?`, routeID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 // --- Nodes, Enrollment, Telemetry, Backups ---
@@ -656,6 +1147,10 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request, c
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.Role != "" && req.Role != "runtime" && req.Role != "build" && req.Role != "hybrid" {
+		writeError(w, http.StatusBadRequest, "invalid node role (must be runtime, build, or hybrid)")
+		return
+	}
 	if !s.Auth.RBAC.Enforce(claims, req.OrgID, "*", "*", "node/*", "write") {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
@@ -676,7 +1171,7 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "token required")
 		return
 	}
-	creds, err := s.Hub.EnrollAgent(r.Context(), req.Token, s.Cfg.TunnelAddr)
+	creds, err := s.Hub.EnrollAgent(r.Context(), req.Token, s.resolveReachableTunnelAddr())
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return
@@ -686,6 +1181,22 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	tok := r.URL.Query().Get("token")
+	if !validJoinTokenRegex.MatchString(tok) {
+		writeError(w, http.StatusBadRequest, "invalid join token format")
+		return
+	}
+	sum := sha256.Sum256([]byte(tok))
+	hashHex := hex.EncodeToString(sum[:])
+	var exp int64
+	var usedAt *int64
+	if err := s.Store.QueryRow(r.Context(), `SELECT expires_at, used_at FROM join_tokens WHERE token_hash = ?`, hashHex).Scan(&exp, &usedAt); err != nil {
+		writeError(w, http.StatusNotFound, "join token not found")
+		return
+	}
+	if usedAt != nil || db.NowMillis() > exp {
+		writeError(w, http.StatusGone, "join token already used or expired")
+		return
+	}
 	w.Header().Set("Content-Type", "text/x-shellscript")
 	script := fmt.Sprintf(`#!/usr/bin/env sh
 set -eu
@@ -693,48 +1204,105 @@ echo "=== Compose Seaport Outbound Host Agent Installer ==="
 mkdir -p /opt/stacks /var/lib/seaport-agent
 cat <<'EOF' >/var/lib/seaport-agent/agent.env
 SEAPORT_CONTROL_URL=%s
+SEAPORT_TUNNEL_ADDR=%s
 SEAPORT_JOIN_TOKEN=%s
 SEAPORT_STACKS_DIR=/opt/stacks
 EOF
 chmod 600 /var/lib/seaport-agent/agent.env
 echo "Agent environment saved to /var/lib/seaport-agent/agent.env"
 echo "Run seaport-agent container or systemd unit to establish outbound mTLS + yamux tunnel."
-`, s.Cfg.PublicURL, tok)
+`, s.Cfg.PublicURL, s.resolveReachableTunnelAddr(), tok)
 	_, _ = w.Write([]byte(script))
 }
 
-func (s *Server) handleNodeTelemetry(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleNodeTelemetry(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	nodeID := r.PathValue("id")
+	n, nodeErr := s.Store.GetNode(r.Context(), nodeID)
+	if !claims.IsSuperAdmin {
+		if nodeErr != nil || !s.Auth.RBAC.Enforce(claims, n.OrgID, "*", "*", "node/*", "read") {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
 	var sample types.TelemetrySample
 	if err := s.callAgent(r.Context(), nodeID, "telemetry.sample", struct{}{}, &sample); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	orgID := ""
+	if n != nil {
+		orgID = n.OrgID
+	}
+	if sample.NodeID == "" {
+		sample.NodeID = nodeID
+	}
+	s.recordTelemetrySample(r.Context(), orgID, sample)
 	writeJSON(w, http.StatusOK, sample)
 }
 
-func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	rows, err := s.Store.Query(r.Context(), `SELECT id, stack_id, schedule_cron, s3_endpoint, s3_bucket, retention_days, db_type, db_service, created_at FROM backup_configs ORDER BY created_at DESC`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
-	var out []map[string]any
+	type rawCfg struct {
+		id, sid, cron, ep, bkt, dbType, dbSvc string
+		ret                                   int
+		ca                                    int64
+	}
+	var scanned []rawCfg
 	for rows.Next() {
-		var id, sid, cron, ep, bkt, dbType, dbSvc string
-		var ret int
-		var ca int64
-		if err := rows.Scan(&id, &sid, &cron, &ep, &bkt, &ret, &dbType, &dbSvc, &ca); err != nil {
+		var rc rawCfg
+		if err := rows.Scan(&rc.id, &rc.sid, &rc.cron, &rc.ep, &rc.bkt, &rc.ret, &rc.dbType, &rc.dbSvc, &rc.ca); err == nil {
+			scanned = append(scanned, rc)
+		}
+	}
+	_ = rows.Close()
+	out := []map[string]any{}
+	for _, rc := range scanned {
+		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rc.sid, "read"); !ok {
 			continue
 		}
 		out = append(out, map[string]any{
-			"id": id, "stack_id": sid, "schedule_cron": cron, "s3_endpoint": ep,
-			"s3_bucket": bkt, "retention_days": ret, "db_type": dbType, "db_service": dbSvc, "created_at": ca,
+			"id": rc.id, "stack_id": rc.sid, "schedule_cron": rc.cron, "s3_endpoint": rc.ep,
+			"s3_bucket": rc.bkt, "retention_days": rc.ret, "db_type": rc.dbType, "db_service": rc.dbSvc, "created_at": rc.ca,
 		})
 	}
-	if out == nil {
-		out = []map[string]any{}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleListBackupRuns(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	rows, err := s.Store.Query(r.Context(),
+		`SELECT r.id, r.config_id, c.stack_id, r.kind, r.status, r.snapshot_id, r.size_bytes, r.duration_ms, r.message, r.created_at
+		 FROM backup_runs r JOIN backup_configs c ON r.config_id = c.id ORDER BY r.created_at DESC LIMIT 50`,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	type rawRun struct {
+		id, cfgID, stackID, kind, status, snap, msg string
+		sz, dur, ca                                 int64
+	}
+	var scanned []rawRun
+	for rows.Next() {
+		var rr rawRun
+		if rows.Scan(&rr.id, &rr.cfgID, &rr.stackID, &rr.kind, &rr.status, &rr.snap, &rr.sz, &rr.dur, &rr.msg, &rr.ca) == nil {
+			scanned = append(scanned, rr)
+		}
+	}
+	_ = rows.Close()
+	out := []map[string]any{}
+	for _, rr := range scanned {
+		if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, rr.stackID, "read"); !ok {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": rr.id, "config_id": rr.cfgID, "stack_id": rr.stackID, "kind": rr.kind,
+			"status": rr.status, "snapshot_id": rr.snap, "size_bytes": rr.sz, "duration_ms": rr.dur,
+			"message": rr.msg, "created_at": rr.ca,
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -777,7 +1345,31 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "stack_id": req.StackID})
 }
 
-func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleDeleteBackupConfig(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	id := r.PathValue("id")
+	var stackID string
+	if err := s.Store.QueryRow(r.Context(), `SELECT stack_id FROM backup_configs WHERE id = ?`, id).Scan(&stackID); err != nil {
+		writeError(w, http.StatusNotFound, "backup config not found")
+		return
+	}
+	ok, orgID, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, stackID, "write")
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	_, _ = s.Store.Exec(r.Context(), `DELETE FROM backup_runs WHERE config_id = ?`, id)
+	if _, err := s.Store.Exec(r.Context(), `DELETE FROM backup_configs WHERE id = ?`, id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.Audit.Record(r.Context(), types.AuditLog{
+		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
+		Action: "backup.delete", ResourceType: "backup_config", ResourceID: id,
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	configID := r.PathValue("id")
 	var stackID, dbType, dbSvc, s3Bucket string
 	err := s.Store.QueryRow(r.Context(), `SELECT stack_id, db_type, db_service, s3_bucket FROM backup_configs WHERE id = ?`, configID).
@@ -786,20 +1378,47 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, _ *auth
 		writeError(w, http.StatusNotFound, "backup config not found")
 		return
 	}
+	ok, orgID, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, stackID, "write")
+	if err != nil || !ok {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	st, serr := s.Store.GetStack(r.Context(), stackID)
+	nodeID := "local-node"
+	if serr == nil && st.NodeID != "" {
+		nodeID = st.NodeID
+	}
 	var dumpCmd string
 	if dbType != "" && dbType != "none" && dbSvc != "" {
 		if bin, args, cerr := hostops.BuildLogicalDumpCommand(hostops.LogicalDumpSpec{
-			DBType: dbType, ContainerName: dbSvc, OutputPath: "/tmp/dump",
+			DBType: dbType, ContainerName: dbSvc, OutputPath: s.Cfg.StacksDir + "/.backups/dump.bak",
 		}); cerr == nil {
 			dumpCmd = bin + " " + strings.Join(args, " ")
 		}
 	}
-	resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs("s3:"+s3Bucket, "/opt/stacks"), " ")
+	resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs("s3:"+s3Bucket, s.Cfg.StacksDir), " ")
 	runID := db.NewID()
 	_, _ = s.Store.Exec(r.Context(),
 		`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'dual_path', 'queued', ?, ?, ?)`,
 		runID, configID, "snap-"+runID[:8], fmt.Sprintf("Logical: %s | Restic: %s", dumpCmd, resticCmd), db.NowMillis(),
 	)
+	_, _ = s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
+		ServerPartition: nodeID,
+		ServiceFIFOKey:  nodeID + ":backup:" + stackID,
+		JobType:         "backup_run",
+		Payload: map[string]string{
+			"run_id":     runID,
+			"config_id":  configID,
+			"stack_id":   stackID,
+			"db_type":    dbType,
+			"db_service": dbSvc,
+			"s3_bucket":  s3Bucket,
+		},
+	})
+	_ = s.Audit.Record(r.Context(), types.AuditLog{
+		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
+		Action: "backup.run", ResourceType: "backup", ResourceID: configID,
+	})
 	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID, "logical_cmd": dumpCmd, "restic_cmd": resticCmd})
 }
 
@@ -943,6 +1562,18 @@ func (s *Server) handlePortainerTakeover(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	if err := s.verifyScopeBelongsToOrg(r.Context(), req.OrgID, "env", req.TargetEnvID); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.verifyNodeBelongsToOrg(r.Context(), req.OrgID, req.TargetNodeID, claims.IsSuperAdmin); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.Org.CheckStackQuota(r.Context(), req.OrgID); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	st, err := s.Bridge.ExecuteFileFirstTakeover(r.Context(), req.OrgID, req.TakeoverRequest, s)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -979,12 +1610,13 @@ func (s *Server) handleParsePortainerCatalog(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
-		TemplateID  string            `json:"template_id"`
-		EnvID       string            `json:"env_id"`
-		NodeID      string            `json:"node_id"`
-		ProjectSlug string            `json:"project_slug"`
-		StackName   string            `json:"stack_name"`
-		Values      map[string]string `json:"values"`
+		TemplateID  string              `json:"template_id"`
+		EnvID       string              `json:"env_id"`
+		NodeID      string              `json:"node_id"`
+		ProjectSlug string              `json:"project_slug"`
+		StackName   string              `json:"stack_name"`
+		Values      map[string]string   `json:"values"`
+		Template    *types.TemplateItem `json:"template,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -1007,12 +1639,25 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	var tpl *types.TemplateItem
-	for _, item := range templates.BuiltinCatalog() {
-		if item.ID == req.TemplateID {
-			c := item
-			tpl = &c
-			break
+	if err := s.Org.CheckStackQuota(r.Context(), orgID); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if req.NodeID == "" {
+		req.NodeID = "local-node"
+	}
+	if err := s.verifyNodeBelongsToOrg(r.Context(), orgID, req.NodeID, claims.IsSuperAdmin); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	tpl := req.Template
+	if tpl == nil {
+		for _, item := range templates.BuiltinCatalog() {
+			if item.ID == req.TemplateID {
+				c := item
+				tpl = &c
+				break
+			}
 		}
 	}
 	if tpl == nil {
@@ -1020,8 +1665,9 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		return
 	}
 	composeYAML, dotEnv := templates.RenderTemplate(*tpl, req.Values)
-	if req.NodeID == "" {
-		req.NodeID = "local-node"
+	if err := security.ValidateComposeSecurity(composeYAML, claims.IsSuperAdmin); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
 	}
 	diskPath, err := s.WriteStackFiles(r.Context(), req.NodeID, req.ProjectSlug, req.StackName, types.StackFiles{
 		ComposeFilename: "compose.yaml",
@@ -1045,6 +1691,10 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.Audit.Record(r.Context(), types.AuditLog{
+		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
+		Action: "template.deploy", ResourceType: "stack", ResourceID: st.ID,
+	})
 	writeJSON(w, http.StatusCreated, st)
 }
 
@@ -1067,7 +1717,12 @@ func (s *Server) handleLintCompose(w http.ResponseWriter, r *http.Request, claim
 	writeJSON(w, http.StatusOK, map[string]any{"findings": findings})
 }
 
-func (s *Server) handleScanImage(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleScanImage(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
+	if !claims.IsSuperAdmin && !s.Auth.RBAC.Enforce(claims, orgID, "*", "*", "stack/*", "read") {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
 	var req struct {
 		Image string `json:"image"`
 	}
@@ -1083,19 +1738,60 @@ func (s *Server) handleScanImage(w http.ResponseWriter, r *http.Request, _ *auth
 	writeJSON(w, http.StatusOK, rep)
 }
 
+func csvSafeCell(v string) string {
+	if v == "" {
+		return ""
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
+}
+
 func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	orgID := r.URL.Query().Get("org_id")
 	if !s.Auth.RBAC.Enforce(claims, orgID, "*", "*", "audit/*", "read") {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	logs, err := s.Audit.ListLogs(r.Context(), orgID, 100)
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	limit := 100
+	if format == "csv" {
+		limit = 500
+	}
+	logs, err := s.Audit.ListLogsFiltered(r.Context(), orgID, q.Get("action"), q.Get("resource_type"), limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if logs == nil {
 		logs = []types.AuditLog{}
+	}
+	if format == "csv" {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="seaport-audit.csv"`)
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"id", "created_at_utc", "actor_email", "actor_ip", "action", "resource_type", "resource_id", "diff_text"})
+		for _, a := range logs {
+			ts := ""
+			if a.CreatedAt > 0 {
+				ts = time.UnixMilli(a.CreatedAt).UTC().Format(time.RFC3339)
+			}
+			_ = cw.Write([]string{
+				csvSafeCell(a.ID),
+				csvSafeCell(ts),
+				csvSafeCell(a.ActorEmail),
+				csvSafeCell(a.ActorIP),
+				csvSafeCell(a.Action),
+				csvSafeCell(a.ResourceType),
+				csvSafeCell(a.ResourceID),
+				csvSafeCell(a.DiffText),
+			})
+		}
+		cw.Flush()
+		return
 	}
 	writeJSON(w, http.StatusOK, logs)
 }
@@ -1167,11 +1863,21 @@ func (s *Server) handleConfigureOIDC(w http.ResponseWriter, r *http.Request, cla
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.SavePersistedOIDC(r.Context(), cfg); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, s.Auth.OIDC.Status())
 }
 
-func (s *Server) handleSwarmStatus(w http.ResponseWriter, _ *http.Request, _ *auth.Claims) {
-	writeJSON(w, http.StatusOK, swarm.InspectDockerDaemonConfig("/etc/docker/daemon.json", false))
+func (s *Server) handleSwarmStatus(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+	swarmActive := false
+	if s.LocalAgent != nil && s.LocalAgent.Engine != nil {
+		if sa, ok := s.LocalAgent.Engine.(interface{ SwarmActive(context.Context) bool }); ok {
+			swarmActive = sa.SwarmActive(r.Context())
+		}
+	}
+	writeJSON(w, http.StatusOK, swarm.InspectDockerDaemonConfig("/etc/docker/daemon.json", swarmActive))
 }
 
 func (s *Server) handleUpgradePlan(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {

@@ -141,7 +141,7 @@ func NewService(store *db.DB, v *vault.Vault, allowPrivateURLs bool) *Service {
 // Connect saves a Portainer.io server connection with its X-API-Key encrypted in the Envelope Vault.
 func (s *Service) Connect(ctx context.Context, orgID, name, baseURL, apiKey string, allowInsecureTLS bool) (*types.PortainerConnection, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if err := security.ValidateExternalURL(baseURL, s.allowPrivateURLs || allowInsecureTLS); err != nil {
+	if err := security.ValidateExternalURL(baseURL, s.allowPrivateURLs); err != nil {
 		return nil, fmt.Errorf("invalid portainer url: %w", err)
 	}
 	if name == "" || apiKey == "" {
@@ -156,7 +156,7 @@ func (s *Service) Connect(ctx context.Context, orgID, name, baseURL, apiKey stri
 
 	// Verify live connectivity
 	status := "connected"
-	hc := buildClient(allowInsecureTLS)
+	hc := s.httpClient(allowInsecureTLS)
 	if _, err := doPortainerReq(ctx, hc, baseURL, apiKey, http.MethodGet, "/api/endpoints", nil); err != nil {
 		status = "unreachable"
 	}
@@ -192,7 +192,7 @@ func (s *Service) ListConnections(ctx context.Context, orgID string) ([]types.Po
 		return nil, err
 	}
 	defer rows.Close()
-	var out []types.PortainerConnection
+	out := []types.PortainerConnection{}
 	for rows.Next() {
 		var c types.PortainerConnection
 		if err := rows.Scan(&c.ID, &c.OrgID, &c.Name, &c.BaseURL, &c.Status, &c.CreatedAt); err != nil {
@@ -226,13 +226,16 @@ func (s *Service) ListEndpoints(ctx context.Context, orgID, connID string) ([]Po
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, "/api/endpoints", nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, "/api/endpoints", nil)
 	if err != nil {
 		return nil, err
 	}
-	var out []PortainerEndpoint
+	out := []PortainerEndpoint{}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		out = []PortainerEndpoint{}
 	}
 	return out, nil
 }
@@ -243,13 +246,16 @@ func (s *Service) ListStacks(ctx context.Context, orgID, connID string) ([]Porta
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, "/api/stacks", nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, "/api/stacks", nil)
 	if err != nil {
 		return nil, err
 	}
-	var out []PortainerStack
+	out := []PortainerStack{}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		out = []PortainerStack{}
 	}
 	return out, nil
 }
@@ -260,7 +266,7 @@ func (s *Service) GetStackFile(ctx context.Context, orgID, connID string, stackI
 	if err != nil {
 		return "", err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/stacks/%d/file", stackID), nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/stacks/%d/file", stackID), nil)
 	if err != nil {
 		return "", err
 	}
@@ -285,11 +291,11 @@ func (s *Service) ProxyDockerAction(ctx context.Context, orgID, connID string, e
 	switch action {
 	case "start", "stop", "restart":
 		path := fmt.Sprintf("/api/endpoints/%d/docker/containers/%s/%s", endpointID, containerID, action)
-		_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPost, path, nil)
+		_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, path, nil)
 		return err
 	case "remove":
 		path := fmt.Sprintf("/api/endpoints/%d/docker/containers/%s?force=1", endpointID, containerID)
-		_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodDelete, path, nil)
+		_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodDelete, path, nil)
 		return err
 	default:
 		return fmt.Errorf("unsupported docker proxy action %q", action)
@@ -302,13 +308,16 @@ func (s *Service) ListEndpointGroups(ctx context.Context, orgID, connID string) 
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, "/api/endpoint_groups", nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, "/api/endpoint_groups", nil)
 	if err != nil {
 		return nil, err
 	}
-	var out []PortainerGroup
+	out := []PortainerGroup{}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		out = []PortainerGroup{}
 	}
 	return out, nil
 }
@@ -323,7 +332,7 @@ func (s *Service) CreateEndpointGroup(ctx context.Context, orgID, connID, name, 
 		"Name":        name,
 		"Description": description,
 	})
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPost, "/api/endpoint_groups", body)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, "/api/endpoint_groups", body)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +349,7 @@ func (s *Service) ListTags(ctx context.Context, orgID, connID string) ([]Portain
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, "/api/tags", nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, "/api/tags", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +367,7 @@ func (s *Service) CreateTag(ctx context.Context, orgID, connID, name string) (*P
 		return nil, err
 	}
 	body, _ := json.Marshal(map[string]any{"Name": name})
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPost, "/api/tags", body)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, "/api/tags", body)
 	if err != nil {
 		return nil, err
 	}
@@ -407,7 +416,7 @@ func (s *Service) CreatePortainerEndpoint(ctx context.Context, orgID, connID str
 	}
 	req.Header.Set("X-API-Key", apiKey)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := buildClient(insecure).Do(req)
+	resp, err := s.httpClient(insecure).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +442,7 @@ func (s *Service) UpdatePortainerEndpoint(ctx context.Context, orgID, connID str
 		return err
 	}
 	body, _ := json.Marshal(pReq)
-	_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPut, fmt.Sprintf("/api/endpoints/%d", epID), body)
+	_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPut, fmt.Sprintf("/api/endpoints/%d", epID), body)
 	return err
 }
 
@@ -443,7 +452,7 @@ func (s *Service) DeletePortainerEndpoint(ctx context.Context, orgID, connID str
 	if err != nil {
 		return err
 	}
-	_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodDelete, fmt.Sprintf("/api/endpoints/%d", epID), nil)
+	_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodDelete, fmt.Sprintf("/api/endpoints/%d", epID), nil)
 	return err
 }
 
@@ -453,7 +462,7 @@ func (s *Service) ProxyDockerPing(ctx context.Context, orgID, connID string, epI
 	if err != nil {
 		return "", err
 	}
-	hc := buildClient(insecure)
+	hc := s.httpClient(insecure)
 	raw, err := doPortainerReq(ctx, hc, baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/version", epID), nil)
 	if err != nil {
 		if _, pErr := doPortainerReq(ctx, hc, baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/_ping", epID), nil); pErr != nil {
@@ -539,7 +548,7 @@ func (s *Service) ProxyDockerContainerLogs(ctx context.Context, orgID, connID st
 		return "", err
 	}
 	path := fmt.Sprintf("/api/endpoints/%d/docker/containers/%s/logs?stdout=1&stderr=1&timestamps=1&tail=%s", epID, containerID, url.QueryEscape(tail))
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, path, nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, path, nil)
 	if err != nil {
 		return "", err
 	}
@@ -578,7 +587,7 @@ func (s *Service) ProxyDockerImagesSummary(ctx context.Context, orgID, connID st
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/images/json", epID), nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/images/json", epID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +614,7 @@ func (s *Service) ProxyDockerPullImage(ctx context.Context, orgID, connID string
 		return err
 	}
 	path := fmt.Sprintf("/api/endpoints/%d/docker/images/create?fromImage=%s", epID, url.QueryEscape(imageRef))
-	_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPost, path, nil)
+	_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, path, nil)
 	return err
 }
 
@@ -619,7 +628,7 @@ func (s *Service) ProxyDockerRemoveImage(ctx context.Context, orgID, connID stri
 		return err
 	}
 	path := fmt.Sprintf("/api/endpoints/%d/docker/images/%s?force=1", epID, url.PathEscape(imageID))
-	_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodDelete, path, nil)
+	_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodDelete, path, nil)
 	return err
 }
 
@@ -629,7 +638,7 @@ func (s *Service) ProxyDockerVolumesSummary(ctx context.Context, orgID, connID s
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/volumes", epID), nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/volumes", epID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -659,7 +668,7 @@ func (s *Service) ProxyDockerCreateVolume(ctx context.Context, orgID, connID str
 		return types.VolumeSummary{}, err
 	}
 	body, _ := json.Marshal(map[string]any{"Name": name, "Driver": driver})
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPost, fmt.Sprintf("/api/endpoints/%d/docker/volumes/create", epID), body)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, fmt.Sprintf("/api/endpoints/%d/docker/volumes/create", epID), body)
 	if err != nil {
 		return types.VolumeSummary{}, err
 	}
@@ -683,7 +692,7 @@ func (s *Service) ProxyDockerRemoveVolume(ctx context.Context, orgID, connID str
 	if err != nil {
 		return err
 	}
-	_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodDelete, fmt.Sprintf("/api/endpoints/%d/docker/volumes/%s", epID, url.PathEscape(name)), nil)
+	_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodDelete, fmt.Sprintf("/api/endpoints/%d/docker/volumes/%s", epID, url.PathEscape(name)), nil)
 	return err
 }
 
@@ -693,7 +702,7 @@ func (s *Service) ProxyDockerNetworksSummary(ctx context.Context, orgID, connID 
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/networks", epID), nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/networks", epID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +734,7 @@ func (s *Service) ProxyDockerCreateNetwork(ctx context.Context, orgID, connID st
 		driver = "bridge"
 	}
 	body, _ := json.Marshal(map[string]any{"Name": name, "Driver": driver, "Internal": internal})
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodPost, fmt.Sprintf("/api/endpoints/%d/docker/networks/create", epID), body)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, fmt.Sprintf("/api/endpoints/%d/docker/networks/create", epID), body)
 	if err != nil {
 		return "", err
 	}
@@ -745,17 +754,76 @@ func (s *Service) ProxyDockerRemoveNetwork(ctx context.Context, orgID, connID st
 	if err != nil {
 		return err
 	}
-	_, err = doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodDelete, fmt.Sprintf("/api/endpoints/%d/docker/networks/%s", epID, url.PathEscape(netID)), nil)
+	_, err = doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodDelete, fmt.Sprintf("/api/endpoints/%d/docker/networks/%s", epID, url.PathEscape(netID)), nil)
 	return err
 }
 
-// ProxyKubernetesNamespaces lists Kubernetes namespaces via Portainer Kubernetes Proxy.
-func (s *Service) ProxyKubernetesNamespaces(ctx context.Context, orgID, connID string, epID int) ([]types.K8sNamespaceSummary, error) {
+// ProxyDockerInspectContainer inspects a container via Portainer Docker Proxy.
+func (s *Service) ProxyDockerInspectContainer(ctx context.Context, orgID, connID string, epID int, containerID string) (any, error) {
+	if strings.ContainsAny(containerID, "/\\\x00..") || containerID == "" {
+		return nil, fmt.Errorf("invalid container id")
+	}
 	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/kubernetes/api/v1/namespaces", epID), nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/containers/%s/json", epID, url.PathEscape(containerID)), nil)
+	if err != nil {
+		return nil, err
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ProxyDockerContainerStats fetches one-shot container stats via Portainer Docker Proxy.
+func (s *Service) ProxyDockerContainerStats(ctx context.Context, orgID, connID string, epID int, containerID string) (map[string]any, error) {
+	if strings.ContainsAny(containerID, "/\\\x00..") || containerID == "" {
+		return nil, fmt.Errorf("invalid container id")
+	}
+	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, fmt.Sprintf("/api/endpoints/%d/docker/containers/%s/stats?stream=false", epID, url.PathEscape(containerID)), nil)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ProxyDockerPrune runs Docker prune on containers, images, volumes, or networks via Portainer Docker Proxy.
+func (s *Service) ProxyDockerPrune(ctx context.Context, orgID, connID string, epID int, kind string) (map[string]any, error) {
+	switch kind {
+	case "containers", "images", "volumes", "networks":
+	default:
+		return nil, fmt.Errorf("unsupported prune kind %q", kind)
+	}
+	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodPost, fmt.Sprintf("/api/endpoints/%d/docker/%s/prune", epID, kind), nil)
+	if err != nil {
+		return nil, err
+	}
+	var rep map[string]any
+	_ = json.Unmarshal(raw, &rep)
+	return map[string]any{
+		"kind":   kind,
+		"report": rep,
+	}, nil
+}
+
+// ProxyKubernetesNamespaces lists Kubernetes namespaces via Portainer Kubernetes Proxy.
+func (s *Service) ProxyKubernetesNamespaces(ctx context.Context, orgID, connID string, epID int) ([]types.K8sNamespaceSummary, error) {
+	raw, err := s.ProxyKubernetesRequest(ctx, orgID, connID, epID, http.MethodGet, "/api/v1/namespaces", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -784,6 +852,23 @@ func (s *Service) ProxyKubernetesNamespaces(ctx context.Context, orgID, connID s
 	return out, nil
 }
 
+// ProxyKubernetesRequest forwards a Kubernetes API request through Portainer (/api/endpoints/{id}/kubernetes/...).
+func (s *Service) ProxyKubernetesRequest(ctx context.Context, orgID, connID string, epID int, method, k8sPath string, body []byte) ([]byte, error) {
+	return s.ProxyKubernetesRequestWithContentType(ctx, orgID, connID, epID, method, k8sPath, "application/json", body)
+}
+
+// ProxyKubernetesRequestWithContentType forwards a Kubernetes API request through Portainer with an explicit Content-Type.
+func (s *Service) ProxyKubernetesRequestWithContentType(ctx context.Context, orgID, connID string, epID int, method, k8sPath, contentType string, body []byte) ([]byte, error) {
+	if !strings.HasPrefix(k8sPath, "/") || strings.Contains(k8sPath, "..") || strings.ContainsAny(k8sPath, "\\\x00") {
+		return nil, fmt.Errorf("invalid kubernetes path %q", k8sPath)
+	}
+	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
+	if err != nil {
+		return nil, err
+	}
+	return doPortainerReqWithContentType(ctx, s.httpClient(insecure), baseURL, apiKey, method, fmt.Sprintf("/api/endpoints/%d/kubernetes%s", epID, k8sPath), contentType, body)
+}
+
 // ProxyDockerContainers lists containers via Portainer Docker Proxy API (/api/endpoints/{id}/docker/containers/json?all=1).
 func (s *Service) ProxyDockerContainers(ctx context.Context, orgID, connID string, endpointID int) (json.RawMessage, error) {
 	baseURL, apiKey, insecure, err := s.getConnCreds(ctx, orgID, connID)
@@ -791,7 +876,7 @@ func (s *Service) ProxyDockerContainers(ctx context.Context, orgID, connID strin
 		return nil, err
 	}
 	path := fmt.Sprintf("/api/endpoints/%d/docker/containers/json?all=1", endpointID)
-	raw, err := doPortainerReq(ctx, buildClient(insecure), baseURL, apiKey, http.MethodGet, path, nil)
+	raw, err := doPortainerReq(ctx, s.httpClient(insecure), baseURL, apiKey, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -826,6 +911,9 @@ func (s *Service) AnalyzeMigrationReadiness(ctx context.Context, orgID, connID s
 		IsSwarm:          target.Type == 1,
 		Ready:            true,
 		Score:            100,
+		Issues:           []types.MigrationIssue{},
+		RelativeMounts:   []string{},
+		ExternalNetworks: []string{},
 		ComposeYAML:      yamlContent,
 	}
 
@@ -1000,14 +1088,28 @@ func (s *Service) ExecuteFileFirstTakeover(ctx context.Context, orgID string, re
 	return st, nil
 }
 
-func buildClient(insecureTLS bool) *http.Client {
+func (s *Service) httpClient(insecureTLS bool) *http.Client {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureTLS},
 	}
-	return &http.Client{Timeout: 10 * time.Second, Transport: tr}
+	allowPriv := s.allowPrivateURLs
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			return security.ValidateExternalURL(req.URL.String(), allowPriv)
+		},
+	}
 }
 
 func doPortainerReq(ctx context.Context, hc *http.Client, baseURL, apiKey, method, path string, body []byte) ([]byte, error) {
+	return doPortainerReqWithContentType(ctx, hc, baseURL, apiKey, method, path, "application/json", body)
+}
+
+func doPortainerReqWithContentType(ctx context.Context, hc *http.Client, baseURL, apiKey, method, path, contentType string, body []byte) ([]byte, error) {
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
@@ -1018,7 +1120,10 @@ func doPortainerReq(ctx context.Context, hc *http.Client, baseURL, apiKey, metho
 	}
 	req.Header.Set("X-API-Key", apiKey)
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		if strings.TrimSpace(contentType) == "" {
+			contentType = "application/json"
+		}
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

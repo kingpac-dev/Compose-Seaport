@@ -23,6 +23,11 @@ import (
 )
 
 func setupTestEnv(t *testing.T) (*endpoints.Service, *db.DB, *auth.RBAC, *vault.Vault, *bridge.Service, string) {
+	svc, store, rbac, v, br, _, orgID := setupTestEnvWithHub(t)
+	return svc, store, rbac, v, br, orgID
+}
+
+func setupTestEnvWithHub(t *testing.T) (*endpoints.Service, *db.DB, *auth.RBAC, *vault.Vault, *bridge.Service, *tunnel.Hub, string) {
 	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -66,7 +71,7 @@ func setupTestEnv(t *testing.T) (*endpoints.Service, *db.DB, *auth.RBAC, *vault.
 	hub := tunnel.NewHub(store, ca)
 	br := bridge.NewService(store, v, true)
 	svc := endpoints.NewService(store, v, hub, br, nil, cfg)
-	return svc, store, authSvc.RBAC, v, br, o.ID
+	return svc, store, authSvc.RBAC, v, br, hub, o.ID
 }
 
 func TestDefaultsGroupsTagsWizardAndManageAccess(t *testing.T) {
@@ -308,5 +313,115 @@ func TestTwoWayPortainerSyncAndLiveProxy(t *testing.T) {
 
 	if err := svc.DeleteEndpoint(ctx, orgID, createdRes.Endpoint.ID, true); err != nil || deletedRemoteID != "99" {
 		t.Fatalf("two-way delete failed: remote=%s (err=%v)", deletedRemoteID, err)
+	}
+}
+
+func TestExtractDiscoveredStacksAndSyntheticYAML(t *testing.T) {
+	ctrs := []types.ContainerSummary{
+		{
+			ID:     "c1",
+			Names:  []string{"/web-api-1"},
+			Image:  "nginx:1.27",
+			State:  "running",
+			Ports:  []types.PortBinding{{PublicPort: 8080, PrivatePort: 80, Type: "tcp"}},
+			Labels: map[string]string{"com.docker.compose.project": "web-stack", "com.docker.compose.service": "api", "com.docker.compose.project.working_dir": "/srv/web"},
+		},
+		{
+			ID:     "c2",
+			Names:  []string{"/web-db-1"},
+			Image:  "postgres:16",
+			State:  "exited",
+			Labels: map[string]string{"com.docker.compose.project": "web-stack", "com.docker.compose.service": "db"},
+		},
+		{
+			ID:     "c3",
+			Names:  []string{"/swarm_worker.1"},
+			Image:  "redis:7",
+			State:  "running",
+			Labels: map[string]string{"com.docker.stack.namespace": "monitoring"},
+		},
+	}
+
+	discovered := endpoints.ExtractDiscoveredStacks(ctrs, "ep-1")
+	if len(discovered) != 2 {
+		t.Fatalf("expected 2 discovered stacks (monitoring, web-stack), got %d: %+v", len(discovered), discovered)
+	}
+	if discovered[0].Name != "monitoring" || discovered[0].Source != "docker_swarm" || discovered[0].Status != "running" {
+		t.Fatalf("unexpected first stack: %+v", discovered[0])
+	}
+	if discovered[1].Name != "web-stack" || discovered[1].Status != "partial" || discovered[1].ContainerCount != 2 || discovered[1].RunningCount != 1 {
+		t.Fatalf("unexpected second stack: %+v", discovered[1])
+	}
+
+	yamlOut := endpoints.BuildSyntheticComposeYAML("web-stack", ctrs)
+	if !strings.Contains(yamlOut, "nginx:1.27") || !strings.Contains(yamlOut, "8080:80") || !strings.Contains(yamlOut, "postgres:16") {
+		t.Fatalf("synthetic compose YAML missing expected services/ports:\n%s", yamlOut)
+	}
+}
+
+func TestListTagsNoDeadlockSocketGuardAndJoinTokenLink(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _, _, hub, orgID := setupTestEnvWithHub(t)
+
+	// 1. Socket creation must be rejected when EnforceSocketAdmin=true and IsSuperAdmin=false
+	if _, err := svc.CreateEndpoint(ctx, endpoints.CreateEndpointRequest{
+		OrgID:              orgID,
+		Name:               "blocked-sock",
+		EnvType:            "docker_standalone",
+		ConnectMode:        "socket",
+		URL:                "unix:///var/run/docker.sock",
+		IsSuperAdmin:       false,
+		EnforceSocketAdmin: true,
+	}); err == nil {
+		t.Fatalf("expected non-superadmin docker_socket endpoint creation to be blocked")
+	}
+
+	// 2. Preview join_token reuse + EnrollAgent links NodeID onto Endpoint
+	tok, err := hub.CreateJoinToken(ctx, orgID, "edge-node-01", "runtime", "")
+	if err != nil {
+		t.Fatalf("CreateJoinToken failed: %v", err)
+	}
+	epRes, err := svc.CreateEndpoint(ctx, endpoints.CreateEndpointRequest{
+		OrgID:        orgID,
+		Name:         "edge-ep-01",
+		EnvType:      "docker_standalone",
+		ConnectMode:  "seaport_agent",
+		JoinToken:    tok.RawToken,
+		Tags:         []string{"edge", "bkk"},
+		IsSuperAdmin: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateEndpoint with JoinToken failed: %v", err)
+	}
+	if epRes.Commands.JoinToken != tok.RawToken {
+		t.Fatalf("expected reused join token %q, got %q", tok.RawToken, epRes.Commands.JoinToken)
+	}
+
+	enrolled, err := hub.EnrollAgent(ctx, tok.RawToken, "seaport.local:8443")
+	if err != nil {
+		t.Fatalf("EnrollAgent failed: %v", err)
+	}
+	gotEp, err := svc.GetEndpoint(ctx, epRes.Endpoint.ID)
+	if err != nil {
+		t.Fatalf("GetEndpoint after EnrollAgent failed: %v", err)
+	}
+	if gotEp.NodeID != enrolled.NodeID {
+		t.Fatalf("expected endpoint NodeID linked to %q after EnrollAgent, got %q", enrolled.NodeID, gotEp.NodeID)
+	}
+
+	// 3. ListTags with active endpoints + tags must not deadlock SQLite connection pool
+	tags, err := svc.ListTags(ctx, orgID)
+	if err != nil || len(tags) < 2 {
+		t.Fatalf("ListTags failed or missing tags: %+v (err=%v)", tags, err)
+	}
+
+	// 4. Filtered ListEndpoints with no matches must return non-nil slice serializing as []
+	emptyEps, err := svc.ListEndpoints(ctx, endpoints.ListFilter{OrgID: orgID, Search: "no-such-endpoint-xyz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(emptyEps)
+	if string(raw) != "[]" {
+		t.Fatalf("expected empty endpoint list JSON [], got %s", raw)
 	}
 }

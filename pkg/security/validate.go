@@ -7,6 +7,8 @@ import (
 	"path"
 	"regexp"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -62,8 +64,18 @@ func ValidateBindMounts(sources []string, isSuperAdmin bool) error {
 	}
 	for _, raw := range sources {
 		src := strings.TrimSpace(raw)
-		if src == "" || strings.HasPrefix(src, ".") {
+		if src == "" {
 			continue
+		}
+		norm := strings.ReplaceAll(src, "\\", "/")
+		if strings.HasPrefix(norm, ".") || strings.Contains(norm, "..") {
+			if !strings.HasPrefix(norm, "/") {
+				cleanedRel := path.Clean(norm)
+				if cleanedRel == ".." || strings.HasPrefix(cleanedRel, "../") {
+					return fmt.Errorf("bind mount %q is forbidden: relative path escapes stack directory", raw)
+				}
+				continue
+			}
 		}
 		if !strings.HasPrefix(src, "/") && !(len(src) >= 3 && src[1] == ':' && (src[2] == '\\' || src[2] == '/')) {
 			// Named Docker volume, not a host bind mount.
@@ -83,6 +95,74 @@ func ValidateBindMounts(sources []string, isSuperAdmin bool) error {
 		}
 	}
 	return nil
+}
+
+// ComposeSecurityRisks summarizes host bind mounts and privileged flags parsed from Compose YAML.
+type ComposeSecurityRisks struct {
+	BindMounts         []string
+	PrivilegedServices []string
+}
+
+// ExtractComposeSecurityRisks parses Compose YAML and returns host bind sources and privileged services.
+func ExtractComposeSecurityRisks(composeYAML string) (*ComposeSecurityRisks, error) {
+	out := &ComposeSecurityRisks{BindMounts: []string{}, PrivilegedServices: []string{}}
+	if strings.TrimSpace(composeYAML) == "" {
+		return out, nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(composeYAML), &doc); err != nil {
+		return nil, fmt.Errorf("parse compose yaml: %w", err)
+	}
+	services, _ := doc["services"].(map[string]any)
+	for name, raw := range services {
+		svc, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if priv, ok := svc["privileged"].(bool); ok && priv {
+			out.PrivilegedServices = append(out.PrivilegedServices, name)
+		}
+		vols, _ := svc["volumes"].([]any)
+		for _, v := range vols {
+			switch vv := v.(type) {
+			case string:
+				src := vv
+				// Windows drive letters (C:\...) contain a colon at index 1
+				if len(vv) >= 2 && vv[1] == ':' {
+					if idx := strings.Index(vv[2:], ":"); idx >= 0 {
+						src = vv[:idx+2]
+					}
+				} else if s, _, ok := strings.Cut(vv, ":"); ok {
+					src = s
+				} else {
+					continue // anonymous volume
+				}
+				out.BindMounts = append(out.BindMounts, src)
+			case map[string]any:
+				t, _ := vv["type"].(string)
+				src, _ := vv["source"].(string)
+				if src != "" && (t == "" || t == "bind") {
+					out.BindMounts = append(out.BindMounts, src)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// ValidateComposeSecurity enforces bind-mount denylist and privileged restriction for non-superadmins.
+func ValidateComposeSecurity(composeYAML string, isSuperAdmin bool) error {
+	if isSuperAdmin {
+		return nil
+	}
+	risks, err := ExtractComposeSecurityRisks(composeYAML)
+	if err != nil {
+		return err
+	}
+	if len(risks.PrivilegedServices) > 0 {
+		return fmt.Errorf("privileged: true is forbidden for non-superadmin (services: %s)", strings.Join(risks.PrivilegedServices, ", "))
+	}
+	return ValidateBindMounts(risks.BindMounts, false)
 }
 
 // ValidateExternalURL protects Webhook and custom DNS endpoints against SSRF (CWE-918).
@@ -118,11 +198,12 @@ func ValidateExternalURL(rawURL string, allowPrivate bool) error {
 
 	if !allowPrivate {
 		ips, err := net.LookupIP(host)
-		if err == nil {
-			for _, ip := range ips {
-				if isDisallowedIP(ip) {
-					return fmt.Errorf("SSRF guard: host %q resolves to blocked IP %s", host, ip.String())
-				}
+		if err != nil {
+			return fmt.Errorf("SSRF guard: cannot resolve host %q: %w", host, err)
+		}
+		for _, ip := range ips {
+			if isDisallowedIP(ip) {
+				return fmt.Errorf("SSRF guard: host %q resolves to blocked IP %s", host, ip.String())
 			}
 		}
 	}

@@ -93,7 +93,7 @@ func ParsePortainerV3Catalog(rawJSON []byte) ([]types.TemplateItem, error) {
 	if err := json.Unmarshal(rawJSON, &doc); err != nil {
 		return nil, fmt.Errorf("parse portainer v3 json: %w", err)
 	}
-	var out []types.TemplateItem
+	out := []types.TemplateItem{}
 	for idx, t := range doc.Templates {
 		cat := "General"
 		if len(t.Categories) > 0 {
@@ -149,11 +149,23 @@ func RenderTemplate(tpl types.TemplateItem, values map[string]string) (composeYA
 	composeYAML = tpl.ComposeYAML
 	var envLines []string
 	for k, v := range merged {
-		composeYAML = strings.ReplaceAll(composeYAML, "${"+k+"}", v)
-		envLines = append(envLines, fmt.Sprintf("%s=%s", k, v))
+		cleanVal := strings.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == 0 {
+				return -1
+			}
+			return r
+		}, v)
+		composeYAML = strings.ReplaceAll(composeYAML, "${"+k+"}", cleanVal)
+		envLines = append(envLines, fmt.Sprintf("%s=%s", k, cleanVal))
 	}
 	if dom, ok := merged["DOMAIN"]; ok {
-		composeYAML = strings.ReplaceAll(composeYAML, "${domain}", dom)
+		cleanDom := strings.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == 0 {
+				return -1
+			}
+			return r
+		}, dom)
+		composeYAML = strings.ReplaceAll(composeYAML, "${domain}", cleanDom)
 	}
 	return composeYAML, strings.Join(envLines, "\n") + "\n"
 }
@@ -225,7 +237,7 @@ func BuiltinCatalog() []types.TemplateItem {
 		"services:\n  gitea:\n    image: gitea/gitea:1.22\n    restart: unless-stopped\n    environment:\n      GITEA__security__SECRET_KEY: ${GITEA_SECRET_KEY}\n    volumes:\n      - gitea_data:/data\nvolumes:\n  gitea_data:\n",
 	)
 
-	var out []types.TemplateItem
+	out := []types.TemplateItem{}
 	for _, t := range []*types.TemplateItem{pg, redis, uptime, minio, gitea} {
 		if t != nil {
 			out = append(out, *t)

@@ -2,23 +2,31 @@ package endpoints
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"sort"
 	"strings"
 
+	"gopkg.in/yaml.v3"
 	agentclient "github.com/kingpac-dev/compose-seaport/internal/agent/client"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/engine"
+	"github.com/kingpac-dev/compose-seaport/internal/agent/streammux"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/bridge"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/config"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/tunnel"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/vault"
+	"github.com/kingpac-dev/compose-seaport/pkg/rpc"
+	"github.com/kingpac-dev/compose-seaport/pkg/security"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 )
 
@@ -45,8 +53,12 @@ type CreateEndpointRequest struct {
 	TLSCACertPEM             string   `json:"tls_ca_pem"`
 	TLSCertPEM               string   `json:"tls_cert_pem"`
 	TLSKeyPEM                string   `json:"tls_key_pem"`
-	NodeID                   string   `json:"node_id"`
-	RegisterOnPortainerConnID string  `json:"register_on_portainer_conn_id"`
+	NodeID                    string             `json:"node_id"`
+	JoinToken                 string             `json:"join_token,omitempty"`
+	RegisterOnPortainerConnID string             `json:"register_on_portainer_conn_id"`
+	AccessPolicies            []AccessEntryInput `json:"access_policies,omitempty"`
+	IsSuperAdmin              bool               `json:"-"`
+	EnforceSocketAdmin        bool               `json:"-"`
 }
 
 // CreateEndpointResponse returns the created endpoint along with copy-ready onboarding commands.
@@ -69,8 +81,10 @@ type UpdateEndpointRequest struct {
 	TLSSkipVerify   *bool    `json:"tls_skip_verify"`
 	TLSCACertPEM    string   `json:"tls_ca_pem"`
 	TLSCertPEM      string   `json:"tls_cert_pem"`
-	TLSKeyPEM       string   `json:"tls_key_pem"`
-	SyncToPortainer *bool    `json:"sync_to_portainer"`
+	TLSKeyPEM          string   `json:"tls_key_pem"`
+	SyncToPortainer    *bool    `json:"sync_to_portainer"`
+	IsSuperAdmin       bool     `json:"-"`
+	EnforceSocketAdmin bool     `json:"-"`
 }
 
 // AccessEntryInput defines a user-role policy row saved from the Manage Access modal.
@@ -306,13 +320,7 @@ func (s *Service) ListTags(ctx context.Context, orgID string) ([]types.EndpointT
 	if err := s.EnsureDefaults(ctx, orgID); err != nil {
 		return nil, err
 	}
-	rows, err := s.store.Query(ctx,
-		`SELECT id, org_id, name, portainer_conn_id, portainer_tag_id, created_at FROM endpoint_tags WHERE org_id = ? ORDER BY name ASC`, orgID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	// Fetch endpoints BEFORE opening rows cursor to prevent SQLite SetMaxOpenConns(1) pool deadlock.
 	eps, _ := s.ListEndpoints(ctx, ListFilter{OrgID: orgID})
 	tagCounts := map[string]int{}
 	for _, ep := range eps {
@@ -320,6 +328,13 @@ func (s *Service) ListTags(ctx context.Context, orgID string) ([]types.EndpointT
 			tagCounts[strings.ToLower(tg)]++
 		}
 	}
+	rows, err := s.store.Query(ctx,
+		`SELECT id, org_id, name, portainer_conn_id, portainer_tag_id, created_at FROM endpoint_tags WHERE org_id = ? ORDER BY name ASC`, orgID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	out := []types.EndpointTag{}
 	for rows.Next() {
 		var t types.EndpointTag
@@ -597,6 +612,9 @@ func (s *Service) CreateEndpoint(ctx context.Context, req CreateEndpointRequest)
 	if req.URL == "" {
 		return nil, fmt.Errorf("environment url / address is required")
 	}
+	if err := s.validateEndpointURL(connectMode, req.URL, req.EnforceSocketAdmin, req.IsSuperAdmin); err != nil {
+		return nil, err
+	}
 
 	groupID, groupName := s.resolveGroup(ctx, req.OrgID, req.GroupID, req.GroupName)
 	tags := ensureUniqueStrings(req.Tags)
@@ -621,15 +639,27 @@ func (s *Service) CreateEndpoint(ctx context.Context, req CreateEndpointRequest)
 		req.TLSEnabled = true
 	}
 
-	var joinToken string
+	var joinToken, joinTokenID string
 	status := "pending"
 	if connectMode == "seaport_agent" || connectMode == "edge_agent" {
-		if s.hub != nil && req.NodeID == "" {
-			tokResp, err := s.hub.CreateJoinToken(ctx, req.OrgID, sanitizeNodeName(req.Name), "runtime", s.publicURL())
-			if err == nil {
-				joinToken = tokResp.RawToken
+		if req.NodeID == "" {
+			if strings.TrimSpace(req.JoinToken) != "" {
+				sum := sha256.Sum256([]byte(strings.TrimSpace(req.JoinToken)))
+				hashHex := hex.EncodeToString(sum[:])
+				var tid string
+				if err := s.store.QueryRow(ctx, `SELECT id FROM join_tokens WHERE token_hash = ? AND org_id = ? AND used_at IS NULL`, hashHex, req.OrgID).Scan(&tid); err == nil {
+					joinToken = strings.TrimSpace(req.JoinToken)
+					joinTokenID = tid
+				}
 			}
-		} else if req.NodeID != "" {
+			if joinToken == "" && s.hub != nil {
+				tokResp, err := s.hub.CreateJoinToken(ctx, req.OrgID, sanitizeNodeName(req.Name), "runtime", s.publicURL())
+				if err == nil {
+					joinToken = tokResp.RawToken
+					joinTokenID = tokResp.TokenID
+				}
+			}
+		} else {
 			if req.NodeID == "local-node" || (s.hub != nil && s.hub.IsConnected(req.NodeID)) {
 				status = "online"
 			}
@@ -688,10 +718,23 @@ func (s *Service) CreateEndpoint(ctx context.Context, req CreateEndpointRequest)
 	if err != nil {
 		return nil, fmt.Errorf("insert endpoint: %w", err)
 	}
+	if joinTokenID != "" {
+		_, _ = s.store.Exec(ctx,
+			`INSERT INTO endpoint_join_links (token_id, endpoint_id, created_at) VALUES (?, ?, ?)
+			 ON CONFLICT(token_id) DO UPDATE SET endpoint_id = excluded.endpoint_id`,
+			joinTokenID, epID, now,
+		)
+	}
 
 	// Best-effort live ping for immediate socket / Docker TCP / Portainer feedback
 	if connectMode == "socket" || connectMode == "docker_api" || portainerConnID != "" {
 		_, _ = s.PingAndRefresh(ctx, epID)
+	}
+
+	if len(req.AccessPolicies) > 0 {
+		if _, aerr := s.SetAccess(ctx, epID, req.AccessPolicies); aerr != nil {
+			return nil, fmt.Errorf("apply initial access policies: %w", aerr)
+		}
 	}
 
 	ep, err := s.GetEndpoint(ctx, epID)
@@ -722,6 +765,9 @@ func (s *Service) UpdateEndpoint(ctx context.Context, orgID, id string, req Upda
 	if strings.TrimSpace(req.URL) != "" {
 		ep.URL = strings.TrimSpace(req.URL)
 	}
+	if err := s.validateEndpointURL(ep.ConnectMode, ep.URL, req.EnforceSocketAdmin, req.IsSuperAdmin); err != nil {
+		return nil, err
+	}
 	if req.PublicURL != "" {
 		ep.PublicURL = strings.TrimSpace(req.PublicURL)
 	}
@@ -739,9 +785,7 @@ func (s *Service) UpdateEndpoint(ctx context.Context, orgID, id string, req Upda
 		ep.TLSSkipVerify = *req.TLSSkipVerify
 	}
 	if (req.TLSCACertPEM != "" || req.TLSCertPEM != "" || req.TLSKeyPEM != "") && s.vault != nil {
-		if ep.TLSSecretID != "" {
-			_ = s.vault.DeleteSecret(ctx, ep.OrgID, ep.TLSSecretID)
-		}
+		oldSecretID := ep.TLSSecretID
 		bundleBytes, _ := json.Marshal(tlsBundle{
 			CAPEM:   req.TLSCACertPEM,
 			CertPEM: req.TLSCertPEM,
@@ -753,6 +797,9 @@ func (s *Service) UpdateEndpoint(ctx context.Context, orgID, id string, req Upda
 		}
 		ep.TLSSecretID = sec.ID
 		ep.TLSEnabled = true
+		if oldSecretID != "" && oldSecretID != sec.ID {
+			_ = s.vault.DeleteSecret(ctx, ep.OrgID, oldSecretID)
+		}
 	}
 
 	syncPortainer := true
@@ -821,9 +868,20 @@ func (s *Service) BulkDeleteEndpoints(ctx context.Context, orgID string, ids []s
 // BuildWizardCommands returns OS-specific copy-paste installation commands for Step 2 of the Quick Setup Wizard.
 func (s *Service) BuildWizardCommands(envType, connectMode, name, address, joinToken string) WizardCommands {
 	pubURL := s.publicURL()
-	tunnelHost := "SEAPORT_HOST:8443"
+	hostOnly := "seaport-host"
+	if pu, err := url.Parse(pubURL); err == nil && pu.Hostname() != "" {
+		hostOnly = pu.Hostname()
+	}
+	tunnelHost := hostOnly + ":8443"
 	if s.cfg != nil && s.cfg.TunnelAddr != "" {
-		tunnelHost = s.cfg.TunnelAddr
+		ta := strings.TrimSpace(s.cfg.TunnelAddr)
+		if strings.HasPrefix(ta, ":") {
+			tunnelHost = hostOnly + ta
+		} else if strings.HasPrefix(ta, "0.0.0.0:") {
+			tunnelHost = hostOnly + strings.TrimPrefix(ta, "0.0.0.0")
+		} else {
+			tunnelHost = ta
+		}
 	}
 	tok := joinToken
 	if tok == "" {
@@ -835,6 +893,23 @@ func (s *Service) BuildWizardCommands(envType, connectMode, name, address, joinT
 				JoinToken: joinToken,
 				LinuxWSL:  "kubectl apply -n portainer -f https://downloads.portainer.io/ce-latest/portainer-agent-k8s-nodeport.yaml",
 				WindowsWCS: "kubectl apply -n portainer -f https://downloads.portainer.io/ce-latest/portainer-agent-k8s-lb.yaml",
+			}
+		}
+		if envType == "docker_swarm" {
+			return WizardCommands{
+				JoinToken: joinToken,
+				LinuxWSL: strings.Join([]string{
+					"docker network create --driver overlay portainer_agent_network",
+					"docker service create \\",
+					"  --name portainer_agent \\",
+					"  --network portainer_agent_network \\",
+					"  -p 9001:9001/tcp \\",
+					"  --mode global \\",
+					"  --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \\",
+					"  --mount type=bind,src=/var/lib/docker/volumes,dst=/var/lib/docker/volumes \\",
+					"  portainer/agent:2.21.5",
+				}, "\n"),
+				WindowsWCS: "docker service create --name portainer_agent -p 9001:9001/tcp --mode global portainer/agent:2.21.5",
 			}
 		}
 		return WizardCommands{
@@ -861,12 +936,36 @@ func (s *Service) BuildWizardCommands(envType, connectMode, name, address, joinT
 		}
 	}
 	if connectMode == "socket" {
+		if envType == "podman" {
+			return WizardCommands{
+				LinuxWSL:   "systemctl --user enable --now podman.socket\n# Socket URL: unix:///run/podman/podman.sock",
+				WindowsWCS: "# Podman machine pipe: npipe:////./pipe/podman-machine-default",
+			}
+		}
 		return WizardCommands{
 			LinuxWSL:   "unix:///var/run/docker.sock  # Mounted directly into Compose Seaport container/host",
 			WindowsWCS: "npipe:////./pipe/docker_engine  # Docker Desktop Windows Named Pipe",
 		}
 	}
 	if connectMode == "docker_api" {
+		if envType == "aci" {
+			return WizardCommands{
+				LinuxWSL:   "az ad sp create-for-rbac --name seaport-aci --role Contributor",
+				WindowsWCS: "az ad sp create-for-rbac --name seaport-aci --role Contributor",
+			}
+		}
+		if envType == "podman" {
+			return WizardCommands{
+				LinuxWSL:   fmt.Sprintf("podman system service --time=0 tcp://0.0.0.0:8888\n# Connect via tcp://%s:8888 (enable TLS via reverse proxy or mTLS agent)", addressOrDefault(address, "10.0.0.10")),
+				WindowsWCS: fmt.Sprintf("# Expose Podman API or use Seaport Outbound mTLS Agent on %s", addressOrDefault(address, "10.0.0.10")),
+			}
+		}
+		if envType == "kubernetes" {
+			return WizardCommands{
+				LinuxWSL:   "kubectl cluster-info && kubectl get nodes -o wide",
+				WindowsWCS: "kubectl cluster-info ; kubectl get nodes -o wide",
+			}
+		}
 		return WizardCommands{
 			LinuxWSL:   fmt.Sprintf("# Enable Docker TLS API (port 2376) on %s and paste ca.pem / cert.pem / key.pem below.\ndockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2376 --tlsverify", addressOrDefault(address, "0.0.0.0")),
 			WindowsWCS: fmt.Sprintf("# Enable Docker Engine TLS on TCP 2376 on %s (or expose via Outbound Seaport Agent instead for zero open ports).", addressOrDefault(address, "10.0.0.10")),
@@ -881,7 +980,7 @@ func (s *Service) BuildWizardCommands(envType, connectMode, name, address, joinT
 	// Default: seaport_agent / edge_agent (zero-inbound-port Outbound mTLS + yamux)
 	nodeLabel := sanitizeNodeName(name)
 	if nodeLabel == "" {
-		nodeLabel = "docker-node-01"
+		nodeLabel = "seaport-node-01"
 	}
 	return WizardCommands{
 		JoinToken: joinToken,
@@ -897,7 +996,7 @@ func (s *Service) BuildWizardCommands(envType, connectMode, name, address, joinT
 			fmt.Sprintf("  -e SEAPORT_NODE_NAME='%s' \\", nodeLabel),
 			"  -v /var/run/docker.sock:/var/run/docker.sock \\",
 			"  -v /opt/stacks:/opt/stacks \\",
-			"  ghcr.io/kingpac-dev/seaport-agent:latest",
+			"  ghcr.io/kingpac-dev/compose-seaport-agent:latest",
 		}, "\n"),
 		WindowsWCS: strings.Join([]string{
 			"docker run -d `",
@@ -908,7 +1007,7 @@ func (s *Service) BuildWizardCommands(envType, connectMode, name, address, joinT
 			fmt.Sprintf("  -e SEAPORT_JOIN_TOKEN='%s' `", tok),
 			fmt.Sprintf("  -e SEAPORT_NODE_NAME='%s' `", nodeLabel),
 			"  -v //./pipe/docker_engine://./pipe/docker_engine `",
-			"  ghcr.io/kingpac-dev/seaport-agent:latest",
+			"  ghcr.io/kingpac-dev/compose-seaport-agent:latest",
 		}, "\n"),
 	}
 }
@@ -1248,34 +1347,46 @@ func endpointRoleAllows(role, action string) bool {
 
 // --- Unified Live Resource Router (Socket / Outbound mTLS Agent / Direct Docker API / Portainer Proxy) ---
 
+func (s *Service) loadEndpointTLSConfig(ctx context.Context, ep *types.Endpoint) (*tls.Config, error) {
+	if !ep.TLSEnabled && !ep.TLSSkipVerify {
+		return nil, nil
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: ep.TLSSkipVerify,
+	}
+	if ep.TLSSecretID != "" && s.vault != nil {
+		raw, err := s.vault.GetSecretDecrypted(ctx, ep.TLSSecretID)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt endpoint TLS secret: %w", err)
+		}
+		var b tlsBundle
+		if err := json.Unmarshal([]byte(raw), &b); err == nil {
+			if b.CAPEM != "" {
+				pool := x509.NewCertPool()
+				if pool.AppendCertsFromPEM([]byte(b.CAPEM)) {
+					tlsCfg.RootCAs = pool
+				}
+			}
+			if b.CertPEM != "" && b.KeyPEM != "" {
+				cert, cerr := tls.X509KeyPair([]byte(b.CertPEM), []byte(b.KeyPEM))
+				if cerr != nil {
+					return nil, fmt.Errorf("parse endpoint client certificate: %w", cerr)
+				}
+				tlsCfg.Certificates = []tls.Certificate{cert}
+			}
+		}
+	}
+	return tlsCfg, nil
+}
+
 func (s *Service) directMobyForEndpoint(ctx context.Context, ep *types.Endpoint) (*engine.MobyEngine, error) {
 	var tlsCfg *tls.Config
 	if ep.TLSEnabled {
-		tlsCfg = &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: ep.TLSSkipVerify,
-		}
-		if ep.TLSSecretID != "" && s.vault != nil {
-			raw, err := s.vault.GetSecretDecrypted(ctx, ep.TLSSecretID)
-			if err != nil {
-				return nil, fmt.Errorf("decrypt endpoint TLS secret: %w", err)
-			}
-			var b tlsBundle
-			if err := json.Unmarshal([]byte(raw), &b); err == nil {
-				if b.CAPEM != "" {
-					pool := x509.NewCertPool()
-					if pool.AppendCertsFromPEM([]byte(b.CAPEM)) {
-						tlsCfg.RootCAs = pool
-					}
-				}
-				if b.CertPEM != "" && b.KeyPEM != "" {
-					cert, cerr := tls.X509KeyPair([]byte(b.CertPEM), []byte(b.KeyPEM))
-					if cerr != nil {
-						return nil, fmt.Errorf("parse endpoint client certificate: %w", cerr)
-					}
-					tlsCfg.Certificates = []tls.Certificate{cert}
-				}
-			}
+		var err error
+		tlsCfg, err = s.loadEndpointTLSConfig(ctx, ep)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return engine.NewMobyEngineWithConfig(ep.URL, tlsCfg)
@@ -1305,6 +1416,13 @@ func (s *Service) PingAndRefresh(ctx context.Context, endpointID string) (*types
 				snap.Version = ver
 				if ctrs, cerr := s.bridge.ProxyDockerContainersSummary(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID); cerr == nil {
 					updateSnapshotCounts(&snap, ctrs)
+					snap.StackCount = len(ExtractDiscoveredStacks(ctrs, ep.ID))
+				}
+				if imgs, ierr := s.bridge.ProxyDockerImagesSummary(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID); ierr == nil {
+					snap.ImageCount = len(imgs)
+				}
+				if vols, verr := s.bridge.ProxyDockerVolumesSummary(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID); verr == nil {
+					snap.VolumeCount = len(vols)
 				}
 			}
 		}
@@ -1329,6 +1447,13 @@ func (s *Service) PingAndRefresh(ctx context.Context, endpointID string) (*types
 			snap.Version = ver
 			if ctrs, cerr := eng.ListContainers(ctx, true); cerr == nil {
 				updateSnapshotCounts(&snap, ctrs)
+				snap.StackCount = len(ExtractDiscoveredStacks(ctrs, ep.ID))
+			}
+			if imgs, ierr := eng.ListImages(ctx); ierr == nil {
+				snap.ImageCount = len(imgs)
+			}
+			if vols, verr := eng.ListVolumes(ctx); verr == nil {
+				snap.VolumeCount = len(vols)
 			}
 		}
 
@@ -1343,6 +1468,7 @@ func (s *Service) PingAndRefresh(ctx context.Context, endpointID string) (*types
 			var ctrs []types.ContainerSummary
 			if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.containers", struct{}{}, &ctrs); err == nil {
 				updateSnapshotCounts(&snap, ctrs)
+				snap.StackCount = len(ExtractDiscoveredStacks(ctrs, ep.ID))
 			}
 		}
 
@@ -1358,6 +1484,13 @@ func (s *Service) PingAndRefresh(ctx context.Context, endpointID string) (*types
 				snap.Version = ver
 				if ctrs, lerr := eng.ListContainers(ctx, true); lerr == nil {
 					updateSnapshotCounts(&snap, ctrs)
+					snap.StackCount = len(ExtractDiscoveredStacks(ctrs, ep.ID))
+				}
+				if imgs, ierr := eng.ListImages(ctx); ierr == nil {
+					snap.ImageCount = len(imgs)
+				}
+				if vols, verr := eng.ListVolumes(ctx); verr == nil {
+					snap.VolumeCount = len(vols)
 				}
 			}
 		}
@@ -1442,8 +1575,34 @@ func (s *Service) ContainerAction(ctx context.Context, ep *types.Endpoint, conta
 }
 
 func (s *Service) ContainerLogs(ctx context.Context, ep *types.Endpoint, containerID, tail string) (string, error) {
+	if tail == "" {
+		tail = "200"
+	}
+	var redactor *security.SecretRedactor
+	if s.vault != nil {
+		redactor = s.vault.Redactor()
+	}
 	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
-		return s.bridge.ProxyDockerContainerLogs(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID, containerID, tail)
+		out, err := s.bridge.ProxyDockerContainerLogs(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID, containerID, tail)
+		if err != nil {
+			return "", err
+		}
+		if redactor != nil {
+			out = redactor.Redact(out)
+		}
+		return out, nil
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		var res struct {
+			Logs string `json:"logs"`
+		}
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.container_logs", map[string]string{"id": containerID, "tail": tail}, &res); err != nil {
+			return "", err
+		}
+		if redactor != nil {
+			res.Logs = redactor.Redact(res.Logs)
+		}
+		return res.Logs, nil
 	}
 	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
 	if err != nil {
@@ -1452,14 +1611,147 @@ func (s *Service) ContainerLogs(ctx context.Context, ep *types.Endpoint, contain
 	if eng != s.localAgentEngine() {
 		defer eng.Close()
 	}
-	rc, _, err := eng.ContainerLogs(ctx, containerID, false, tail)
+	rc, hasTTY, err := eng.ContainerLogs(ctx, containerID, false, tail)
 	if err != nil {
 		return "", err
 	}
 	defer rc.Close()
-	buf := make([]byte, 512*1024)
-	n, _ := rc.Read(buf)
-	return string(buf[:n]), nil
+	if !hasTTY {
+		var lines []string
+		_ = streammux.DemuxLogs(ctx, io.LimitReader(rc, 512*1024), false, redactor, func(ev rpc.LogEvent) {
+			lines = append(lines, ev.Line)
+		})
+		return strings.Join(lines, "\n"), nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(rc, 512*1024))
+	out := string(raw)
+	if redactor != nil {
+		out = redactor.Redact(out)
+	}
+	return out, nil
+}
+
+// BrowseContainerArchive browses container directories or reads files across local, mTLS agent, or direct TLS Docker endpoints.
+func (s *Service) BrowseContainerArchive(ctx context.Context, ep *types.Endpoint, containerID, targetPath string) ([]types.ArchiveEntry, []byte, error) {
+	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
+		return nil, nil, fmt.Errorf("archive browser is not supported over Portainer proxy; connect via Seaport Agent or Direct Docker API")
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		var res struct {
+			Entries []types.ArchiveEntry `json:"entries"`
+			Content []byte               `json:"content"`
+		}
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.container_files", map[string]string{"id": containerID, "path": targetPath}, &res); err != nil {
+			return nil, nil, err
+		}
+		if res.Entries == nil {
+			res.Entries = []types.ArchiveEntry{}
+		}
+		return res.Entries, res.Content, nil
+	}
+	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return nil, nil, err
+	}
+	if eng != s.localAgentEngine() {
+		defer eng.Close()
+	}
+	return eng.BrowseContainerArchive(ctx, containerID, targetPath)
+}
+
+func (s *Service) WriteContainerArchiveFile(ctx context.Context, ep *types.Endpoint, containerID, dirPath, filename string, data []byte) error {
+	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
+		return fmt.Errorf("archive write is not supported over Portainer proxy; connect via Seaport Agent or Direct Docker API")
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		return s.hub.CallRPC(ctx, ep.NodeID, "docker.container_file_write", map[string]any{
+			"id":       containerID,
+			"dir":      dirPath,
+			"filename": filename,
+			"content":  string(data),
+		}, nil)
+	}
+	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return err
+	}
+	if eng != s.localAgentEngine() {
+		defer eng.Close()
+	}
+	return eng.WriteContainerArchiveFile(ctx, containerID, dirPath, filename, data)
+}
+
+func (s *Service) ListRecentEvents(ctx context.Context, ep *types.Endpoint, sinceMinutes int) ([]map[string]any, error) {
+	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
+		return []map[string]any{}, nil
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		var out []map[string]any
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.events", map[string]int{"since_minutes": sinceMinutes}, &out); err != nil {
+			return []map[string]any{}, err
+		}
+		if out == nil {
+			out = []map[string]any{}
+		}
+		return out, nil
+	}
+	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return []map[string]any{}, err
+	}
+	if eng != s.localAgentEngine() {
+		defer eng.Close()
+	}
+	if ev, ok := eng.(interface {
+		ListRecentEvents(context.Context, int) ([]map[string]any, error)
+	}); ok {
+		return ev.ListRecentEvents(ctx, sinceMinutes)
+	}
+	return []map[string]any{}, nil
+}
+
+func (s *Service) AuditHostLogDrivers(ctx context.Context, ep *types.Endpoint) (map[string]any, error) {
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		var out map[string]any
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.host_audit", nil, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return nil, err
+	}
+	if eng != s.localAgentEngine() {
+		defer eng.Close()
+	}
+	diags, err := engine.AuditLogDrivers(ctx, eng)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"log_drivers": diags}, nil
+}
+
+// OpenEngineForEndpoint returns a live EngineAPI for local or direct Docker endpoints (caller must Close if not LocalAgentEngine).
+func (s *Service) OpenEngineForEndpoint(ctx context.Context, ep *types.Endpoint) (eng engine.EngineAPI, owned bool, err error) {
+	if ep == nil {
+		e := s.localAgentEngine()
+		if e == nil {
+			return nil, false, fmt.Errorf("docker engine unavailable on this node")
+		}
+		return e, false, nil
+	}
+	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
+		return nil, false, fmt.Errorf("direct Engine streaming is unavailable over Portainer proxy for this operation")
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" {
+		return nil, false, fmt.Errorf("direct interactive streaming over outbound agent requires local/direct API endpoint")
+	}
+	e, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return nil, false, err
+	}
+	return e, e != s.localAgentEngine(), nil
 }
 
 func (s *Service) ListImages(ctx context.Context, ep *types.Endpoint) ([]types.ImageSummary, error) {
@@ -1482,11 +1774,15 @@ func (s *Service) ListImages(ctx context.Context, ep *types.Endpoint) ([]types.I
 }
 
 func (s *Service) PullImage(ctx context.Context, ep *types.Endpoint, imageRef string) error {
+	return s.PullImageWithAuth(ctx, ep, imageRef, "")
+}
+
+func (s *Service) PullImageWithAuth(ctx context.Context, ep *types.Endpoint, imageRef, registryAuth string) error {
 	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
 		return s.bridge.ProxyDockerPullImage(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID, imageRef)
 	}
 	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
-		return s.hub.CallRPC(ctx, ep.NodeID, "docker.image_pull", map[string]string{"image": imageRef}, nil)
+		return s.hub.CallRPC(ctx, ep.NodeID, "docker.image_pull", map[string]string{"image": imageRef, "registry_auth": registryAuth}, nil)
 	}
 	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
 	if err != nil {
@@ -1495,7 +1791,162 @@ func (s *Service) PullImage(ctx context.Context, ep *types.Endpoint, imageRef st
 	if eng != s.localAgentEngine() {
 		defer eng.Close()
 	}
+	if registryAuth != "" {
+		if ap, ok := eng.(interface {
+			PullImageWithAuth(context.Context, string, string) error
+		}); ok {
+			return ap.PullImageWithAuth(ctx, imageRef, registryAuth)
+		}
+	}
 	return eng.PullImage(ctx, imageRef)
+}
+
+func (s *Service) InspectContainer(ctx context.Context, ep *types.Endpoint, containerID string) (any, error) {
+	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
+		return s.bridge.ProxyDockerInspectContainer(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID, containerID)
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		var out any
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.container_inspect", map[string]string{"id": containerID}, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return nil, err
+	}
+	if eng != s.localAgentEngine() {
+		defer eng.Close()
+	}
+	return eng.InspectContainer(ctx, containerID)
+}
+
+func (s *Service) ContainerStats(ctx context.Context, ep *types.Endpoint, containerID string) (map[string]any, error) {
+	var raw map[string]any
+	switch {
+	case ep.PortainerConnID != "" && ep.PortainerEndpointID > 0:
+		r, err := s.bridge.ProxyDockerContainerStats(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID, containerID)
+		if err != nil {
+			return nil, err
+		}
+		raw = r
+	case ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil:
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.container_stats", map[string]string{"id": containerID}, &raw); err != nil {
+			return nil, err
+		}
+	default:
+		eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+		if err != nil {
+			return nil, err
+		}
+		if eng != s.localAgentEngine() {
+			defer eng.Close()
+		}
+		r, err := eng.ContainerStatsOnce(ctx, containerID)
+		if err != nil {
+			return nil, err
+		}
+		raw = r
+	}
+	return SummarizeContainerStats(raw), nil
+}
+
+func (s *Service) PruneResources(ctx context.Context, ep *types.Endpoint, kind string) (map[string]any, error) {
+	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
+		return s.bridge.ProxyDockerPrune(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID, kind)
+	}
+	if ep.NodeID != "" && ep.NodeID != "local-node" && s.hub != nil {
+		var out map[string]any
+		if err := s.hub.CallRPC(ctx, ep.NodeID, "docker.prune", map[string]string{"kind": kind}, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	eng, err := s.resolveLocalOrDirectEngine(ctx, ep)
+	if err != nil {
+		return nil, err
+	}
+	if eng != s.localAgentEngine() {
+		defer eng.Close()
+	}
+	pe, ok := eng.(interface {
+		PruneResources(context.Context, string) (map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("engine does not support prune")
+	}
+	return pe.PruneResources(ctx, kind)
+}
+
+// SummarizeContainerStats extracts normalized CPU%, memory, network, and PID telemetry from Docker stats JSON.
+func SummarizeContainerStats(raw map[string]any) map[string]any {
+	num := func(m any, path ...string) float64 {
+		cur := m
+		for _, k := range path {
+			mm, ok := cur.(map[string]any)
+			if !ok {
+				return 0
+			}
+			cur = mm[k]
+		}
+		if v, ok := cur.(float64); ok {
+			return v
+		}
+		return 0
+	}
+
+	cpuDelta := num(raw, "cpu_stats", "cpu_usage", "total_usage") - num(raw, "precpu_stats", "cpu_usage", "total_usage")
+	sysDelta := num(raw, "cpu_stats", "system_cpu_usage") - num(raw, "precpu_stats", "system_cpu_usage")
+	onlineCPUs := num(raw, "cpu_stats", "online_cpus")
+	if onlineCPUs <= 0 {
+		if mm, ok := raw["cpu_stats"].(map[string]any); ok {
+			if cu, ok := mm["cpu_usage"].(map[string]any); ok {
+				if perCPU, ok := cu["percpu_usage"].([]any); ok && len(perCPU) > 0 {
+					onlineCPUs = float64(len(perCPU))
+				}
+			}
+		}
+	}
+	if onlineCPUs <= 0 {
+		onlineCPUs = 1
+	}
+	cpuPercent := 0.0
+	if sysDelta > 0 && cpuDelta > 0 {
+		cpuPercent = (cpuDelta / sysDelta) * onlineCPUs * 100.0
+	}
+
+	memUsage := num(raw, "memory_stats", "usage")
+	if cache := num(raw, "memory_stats", "stats", "inactive_file"); cache > 0 && memUsage > cache {
+		memUsage -= cache
+	} else if cache := num(raw, "memory_stats", "stats", "cache"); cache > 0 && memUsage > cache {
+		memUsage -= cache
+	}
+	memLimit := num(raw, "memory_stats", "limit")
+	memPercent := 0.0
+	if memLimit > 0 && memUsage > 0 {
+		memPercent = (memUsage / memLimit) * 100.0
+	}
+
+	var netRx, netTx float64
+	if nets, ok := raw["networks"].(map[string]any); ok {
+		for _, n := range nets {
+			netRx += num(n, "rx_bytes")
+			netTx += num(n, "tx_bytes")
+		}
+	}
+	pids := int(num(raw, "pids_stats", "current"))
+
+	return map[string]any{
+		"cpu_percent":     cpuPercent,
+		"mem_usage_bytes": int64(memUsage),
+		"mem_limit_bytes": int64(memLimit),
+		"mem_percent":     memPercent,
+		"net_rx_bytes":    int64(netRx),
+		"net_tx_bytes":    int64(netTx),
+		"pids":            pids,
+		"raw":             raw,
+	}
 }
 
 func (s *Service) RemoveImage(ctx context.Context, ep *types.Endpoint, imageID string) error {
@@ -1627,13 +2078,6 @@ func (s *Service) RemoveNetwork(ctx context.Context, ep *types.Endpoint, netID s
 	return eng.RemoveNetwork(ctx, netID)
 }
 
-func (s *Service) ListK8sNamespaces(ctx context.Context, ep *types.Endpoint) ([]types.K8sNamespaceSummary, error) {
-	if ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 {
-		return s.bridge.ProxyKubernetesNamespaces(ctx, ep.OrgID, ep.PortainerConnID, ep.PortainerEndpointID)
-	}
-	return []types.K8sNamespaceSummary{}, fmt.Errorf("kubernetes namespace inspection requires a linked Portainer.io or Kubernetes API endpoint")
-}
-
 func (s *Service) localAgentEngine() engine.EngineAPI {
 	if s.localAgent == nil {
 		return nil
@@ -1721,7 +2165,279 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+func (s *Service) validateEndpointURL(connectMode, rawURL string, enforceSocketAdmin, isSuperAdmin bool) error {
+	rawURL = strings.TrimSpace(rawURL)
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "unix://") || strings.HasPrefix(lower, "npipe://") {
+		if connectMode != "socket" {
+			return fmt.Errorf("unix:// and npipe:// URLs are allowed only for socket endpoints")
+		}
+		if enforceSocketAdmin && !isSuperAdmin {
+			return fmt.Errorf("only superadmin may register or modify host socket endpoints")
+		}
+		return nil
+	}
+	if connectMode == "socket" {
+		return fmt.Errorf("socket endpoints must use unix:// or npipe:// scheme")
+	}
+	if strings.HasPrefix(lower, "mtls+yamux://") {
+		if connectMode != "seaport_agent" && connectMode != "edge_agent" {
+			return fmt.Errorf("mtls+yamux:// scheme is reserved for Seaport/Edge Agent endpoints")
+		}
+		return nil
+	}
+	checkURL := rawURL
+	if strings.HasPrefix(lower, "tcp://") {
+		checkURL = "http://" + rawURL[len("tcp://"):]
+	} else if !strings.Contains(rawURL, "://") {
+		checkURL = "http://" + rawURL
+	}
+	allowPriv := s.cfg != nil && s.cfg.AllowPrivateURLs
+	if strings.HasPrefix(strings.ToLower(checkURL), "http://") || strings.HasPrefix(strings.ToLower(checkURL), "https://") {
+		return security.ValidateExternalURL(checkURL, allowPriv)
+	}
+	return fmt.Errorf("unsupported endpoint URL scheme %q", rawURL)
+}
+
 // ParseErrIsNotFound reports whether an error indicates a missing DB record.
 func ParseErrIsNotFound(err error) bool {
 	return errors.Is(err, sql.ErrNoRows)
+}
+
+// ExtractDiscoveredStacks groups containers into Compose / Swarm stacks using standard Docker labels.
+func ExtractDiscoveredStacks(containers []types.ContainerSummary, endpointID string) []types.DiscoveredStack {
+	type acc struct {
+		ds       types.DiscoveredStack
+		svcSeen  map[string]bool
+	}
+	byName := map[string]*acc{}
+	for _, c := range containers {
+		proj := strings.TrimSpace(c.Labels["com.docker.compose.project"])
+		src := "docker_compose"
+		if proj == "" {
+			proj = strings.TrimSpace(c.Labels["com.docker.stack.namespace"])
+			src = "docker_swarm"
+		}
+		if proj == "" {
+			continue
+		}
+		key := strings.ToLower(proj)
+		entry, ok := byName[key]
+		if !ok {
+			entry = &acc{
+				ds: types.DiscoveredStack{
+					Name:        proj,
+					Source:      src,
+					DiskPath:    c.Labels["com.docker.compose.project.working_dir"],
+					ConfigFiles: c.Labels["com.docker.compose.project.config_files"],
+					EndpointID:  endpointID,
+				},
+				svcSeen: map[string]bool{},
+			}
+			byName[key] = entry
+		}
+		entry.ds.ContainerCount++
+		if strings.EqualFold(c.State, "running") {
+			entry.ds.RunningCount++
+		}
+		if entry.ds.DiskPath == "" {
+			entry.ds.DiskPath = c.Labels["com.docker.compose.project.working_dir"]
+		}
+		if entry.ds.ConfigFiles == "" {
+			entry.ds.ConfigFiles = c.Labels["com.docker.compose.project.config_files"]
+		}
+		svcName := strings.TrimSpace(c.Labels["com.docker.compose.service"])
+		if svcName == "" {
+			svcName = strings.TrimSpace(c.Labels["com.docker.swarm.service.name"])
+		}
+		if svcName == "" && len(c.Names) > 0 {
+			svcName = strings.TrimPrefix(c.Names[0], "/")
+		}
+		if svcName != "" && !entry.svcSeen[svcName] {
+			entry.svcSeen[svcName] = true
+			entry.ds.Services = append(entry.ds.Services, svcName)
+		}
+	}
+
+	out := make([]types.DiscoveredStack, 0, len(byName))
+	for _, entry := range byName {
+		ds := entry.ds
+		sort.Strings(ds.Services)
+		switch {
+		case ds.RunningCount > 0 && ds.RunningCount == ds.ContainerCount:
+			ds.Status = "running"
+		case ds.RunningCount > 0:
+			ds.Status = "partial"
+		default:
+			ds.Status = "stopped"
+		}
+		out = append(out, ds)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+// DiscoverStacksForEndpoint returns all live Compose/Swarm/Portainer stacks on an endpoint and cross-references DB-managed stacks.
+func (s *Service) DiscoverStacksForEndpoint(ctx context.Context, orgID string, ep *types.Endpoint) ([]types.DiscoveredStack, error) {
+	var ctrs []types.ContainerSummary
+	var epID string
+	if ep != nil {
+		epID = ep.ID
+		var err error
+		ctrs, err = s.ListContainers(ctx, ep)
+		if err != nil {
+			ctrs = nil
+		}
+	} else if s.localAgent != nil && s.localAgent.Engine != nil {
+		ctrs, _ = s.localAgent.Engine.ListContainers(ctx, true)
+	}
+
+	discovered := ExtractDiscoveredStacks(ctrs, epID)
+	byLower := map[string]int{}
+	for i := range discovered {
+		byLower[strings.ToLower(discovered[i].Name)] = i
+	}
+
+	// Enrich with linked Portainer stacks when targeting a Portainer-synced endpoint
+	if ep != nil && ep.PortainerConnID != "" && ep.PortainerEndpointID > 0 && s.bridge != nil {
+		if pStacks, err := s.bridge.ListStacks(ctx, orgID, ep.PortainerConnID); err == nil {
+			for _, ps := range pStacks {
+				if ps.EndpointID != ep.PortainerEndpointID {
+					continue
+				}
+				k := strings.ToLower(strings.TrimSpace(ps.Name))
+				if idx, ok := byLower[k]; ok {
+					discovered[idx].PortainerConnID = ep.PortainerConnID
+					discovered[idx].PortainerStackID = ps.ID
+					discovered[idx].Source = "portainer"
+				} else {
+					stStr := "running"
+					if ps.Status == 2 {
+						stStr = "stopped"
+					}
+					byLower[k] = len(discovered)
+					discovered = append(discovered, types.DiscoveredStack{
+						Name:             ps.Name,
+						Source:           "portainer",
+						Status:           stStr,
+						EndpointID:       ep.ID,
+						PortainerConnID:  ep.PortainerConnID,
+						PortainerStackID: ps.ID,
+					})
+				}
+			}
+		}
+	}
+
+	// Mark stacks already managed as File-First inside Compose Seaport DB (scoped strictly to orgID)
+	rows, err := s.store.Query(ctx,
+		`SELECT s.id, s.name FROM stacks s
+		 JOIN environments e ON s.env_id = e.id
+		 JOIN projects p ON e.project_id = p.id
+		 WHERE p.org_id = ?`, orgID,
+	)
+	if err == nil {
+		managedByKey := map[string]string{}
+		for rows.Next() {
+			var mid, mname string
+			if rows.Scan(&mid, &mname) == nil {
+				managedByKey[strings.ToLower(mname)] = mid
+			}
+		}
+		_ = rows.Close()
+		for i := range discovered {
+			rawLower := strings.ToLower(discovered[i].Name)
+			slugLower := sanitizeNodeName(discovered[i].Name)
+			if mid, ok := managedByKey[rawLower]; ok {
+				discovered[i].Managed = true
+				discovered[i].ManagedStackID = mid
+			} else if mid, ok := managedByKey[slugLower]; ok {
+				discovered[i].Managed = true
+				discovered[i].ManagedStackID = mid
+			}
+		}
+	}
+
+	sort.Slice(discovered, func(i, j int) bool {
+		return strings.ToLower(discovered[i].Name) < strings.ToLower(discovered[j].Name)
+	})
+	return discovered, nil
+}
+
+// BuildSyntheticComposeYAML synthesizes a valid File-First compose.yaml from running/stopped containers when host files are inaccessible.
+func BuildSyntheticComposeYAML(stackName string, containers []types.ContainerSummary) string {
+	services := map[string]map[string]any{}
+	var workDir, configFiles string
+	for _, c := range containers {
+		proj := c.Labels["com.docker.compose.project"]
+		if proj == "" {
+			proj = c.Labels["com.docker.stack.namespace"]
+		}
+		if !strings.EqualFold(strings.TrimSpace(proj), strings.TrimSpace(stackName)) {
+			continue
+		}
+		if workDir == "" {
+			workDir = c.Labels["com.docker.compose.project.working_dir"]
+		}
+		if configFiles == "" {
+			configFiles = c.Labels["com.docker.compose.project.config_files"]
+		}
+		svcName := strings.TrimSpace(c.Labels["com.docker.compose.service"])
+		if svcName == "" && len(c.Names) > 0 {
+			svcName = strings.TrimPrefix(c.Names[0], "/")
+		}
+		if svcName == "" {
+			svcName = "app"
+		}
+		if _, exists := services[svcName]; exists {
+			continue
+		}
+		svc := map[string]any{
+			"image":   c.Image,
+			"restart": "unless-stopped",
+		}
+		var portList []string
+		seenPort := map[string]bool{}
+		for _, p := range c.Ports {
+			if p.PublicPort > 0 && p.PrivatePort > 0 {
+				spec := fmt.Sprintf("%d:%d", p.PublicPort, p.PrivatePort)
+				if !seenPort[spec] {
+					seenPort[spec] = true
+					portList = append(portList, spec)
+				}
+			}
+		}
+		if len(portList) > 0 {
+			sort.Strings(portList)
+			svc["ports"] = portList
+		}
+		services[svcName] = svc
+	}
+	if len(services) == 0 {
+		services["app"] = map[string]any{
+			"image":   "alpine:latest",
+			"restart": "unless-stopped",
+		}
+	}
+	doc := map[string]any{
+		"name":     stackName,
+		"services": services,
+	}
+	yamlBytes, err := yaml.Marshal(doc)
+	if err != nil {
+		return fmt.Sprintf("name: %s\nservices:\n  app:\n    image: alpine:latest\n", stackName)
+	}
+	var hdr strings.Builder
+	hdr.WriteString("# Adopted into Compose Seaport (File-First) from live containers\n")
+	if workDir != "" {
+		hdr.WriteString(fmt.Sprintf("# Original working_dir: %s\n", workDir))
+	}
+	if configFiles != "" {
+		hdr.WriteString(fmt.Sprintf("# Original config_files: %s\n", configFiles))
+	}
+	hdr.WriteString("# Note: Replace or sync full volumes/env from host or Portainer Bridge if needed.\n")
+	hdr.Write(yamlBytes)
+	return hdr.String()
 }
