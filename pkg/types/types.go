@@ -276,3 +276,86 @@ type AuditLog struct {
 	DiffText     string `json:"diff_text,omitempty"`
 	CreatedAt    int64  `json:"created_at"`
 }
+
+// EndpointSnapshot summarizes live workload & capacity telemetry for an infrastructure environment.
+type EndpointSnapshot struct {
+	RunningContainers int    `json:"running_containers"`
+	StoppedContainers int    `json:"stopped_containers"`
+	HealthyContainers int    `json:"healthy_containers"`
+	StackCount        int    `json:"stack_count"`
+	ImageCount        int    `json:"image_count"`
+	VolumeCount       int    `json:"volume_count"`
+	CPUCores          int    `json:"cpu_cores"`
+	MemoryBytes       int64  `json:"memory_bytes"`
+	Version           string `json:"version,omitempty"` // DockerVersion or KubernetesVersion
+	Swarm             bool   `json:"swarm,omitempty"`
+}
+
+// EndpointGroup organizes infrastructure environments (e.g. Production, UAT, DevOps, Unassigned).
+type EndpointGroup struct {
+	ID               string   `json:"id"`
+	OrgID            string   `json:"org_id"`
+	Name             string   `json:"name"`
+	Description      string   `json:"description"`
+	Tags             []string `json:"tags"`
+	PortainerConnID  string   `json:"portainer_conn_id,omitempty"`
+	PortainerGroupID int      `json:"portainer_group_id,omitempty"`
+	EndpointCount    int      `json:"endpoint_count"`
+	CreatedAt        int64    `json:"created_at"`
+}
+
+// EndpointTag labels infrastructure environments for filtering and grouping.
+type EndpointTag struct {
+	ID              string `json:"id"`
+	OrgID           string `json:"org_id"`
+	Name            string `json:"name"`
+	PortainerConnID string `json:"portainer_conn_id,omitempty"`
+	PortainerTagID  int    `json:"portainer_tag_id,omitempty"`
+	EndpointCount   int    `json:"endpoint_count"`
+	CreatedAt       int64  `json:"created_at"`
+}
+
+// Endpoint represents a managed infrastructure environment (Docker Standalone/Swarm, Podman, Kubernetes, ACI, or Portainer-synced).
+type Endpoint struct {
+	ID                  string           `json:"id"`
+	OrgID               string           `json:"org_id"`
+	Name                string           `json:"name"`
+	EnvType             string           `json:"env_type"`     // docker_standalone, docker_swarm, podman, kubernetes, aci
+	ConnectMode         string           `json:"connect_mode"` // seaport_agent, portainer_agent, docker_api, socket, edge_agent, kubernetes_api, portainer_synced
+	URL                 string           `json:"url"`
+	PublicURL           string           `json:"public_url,omitempty"`
+	GroupID             string           `json:"group_id"`
+	GroupName           string           `json:"group_name"`
+	Tags                []string         `json:"tags"`
+	Status              string           `json:"status"` // online, offline, pending, unreachable
+	TLSEnabled          bool             `json:"tls_enabled"`
+	TLSSkipVerify       bool             `json:"tls_skip_verify"`
+	TLSSecretID         string           `json:"-"`
+	NodeID              string           `json:"node_id,omitempty"`
+	PortainerConnID     string           `json:"portainer_conn_id,omitempty"`
+	PortainerConnName   string           `json:"portainer_conn_name,omitempty"`
+	PortainerEndpointID int              `json:"portainer_endpoint_id,omitempty"`
+	Restricted          bool             `json:"restricted"`
+	Snapshot            EndpointSnapshot `json:"snapshot"`
+	LastCheckAt         int64            `json:"last_check_at,omitempty"`
+	CreatedAt           int64            `json:"created_at"`
+	UpdatedAt           int64            `json:"updated_at"`
+}
+
+// EndpointAccessPolicy grants per-endpoint role access to a user (Manage access).
+type EndpointAccessPolicy struct {
+	ID              string `json:"id"`
+	EndpointID      string `json:"endpoint_id"`
+	UserID          string `json:"user_id"`
+	UserEmail       string `json:"user_email"`
+	UserDisplayName string `json:"user_display_name"`
+	Role            string `json:"role"` // endpoint_admin, operator, helpdesk, read_only
+	CreatedAt       int64  `json:"created_at"`
+}
+
+// K8sNamespaceSummary describes a Kubernetes namespace returned from a Kubernetes endpoint.
+type K8sNamespaceSummary struct {
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"created_at,omitempty"`
+}

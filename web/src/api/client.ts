@@ -60,6 +60,88 @@ export interface LogEvent {
   timestamp: number;
 }
 
+export interface EndpointSnapshot {
+  running_containers: number;
+  stopped_containers: number;
+  healthy_containers: number;
+  stack_count: number;
+  image_count: number;
+  volume_count: number;
+  cpu_cores: number;
+  memory_bytes: number;
+  version?: string;
+  swarm?: boolean;
+}
+
+export interface EndpointItem {
+  id: string;
+  org_id: string;
+  name: string;
+  env_type: 'docker_standalone' | 'docker_swarm' | 'podman' | 'kubernetes' | 'aci' | string;
+  connect_mode: string;
+  url: string;
+  public_url?: string;
+  group_id: string;
+  group_name: string;
+  tags: string[];
+  status: string;
+  tls_enabled: boolean;
+  tls_skip_verify: boolean;
+  node_id?: string;
+  portainer_conn_id?: string;
+  portainer_conn_name?: string;
+  portainer_endpoint_id?: number;
+  restricted: boolean;
+  snapshot: EndpointSnapshot;
+  last_check_at?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface EndpointGroupItem {
+  id: string;
+  org_id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  portainer_conn_id?: string;
+  portainer_group_id?: number;
+  endpoint_count: number;
+  created_at: number;
+}
+
+export interface EndpointTagItem {
+  id: string;
+  org_id: string;
+  name: string;
+  portainer_conn_id?: string;
+  portainer_tag_id?: number;
+  endpoint_count: number;
+  created_at: number;
+}
+
+export interface EndpointAccessItem {
+  id: string;
+  endpoint_id: string;
+  user_id: string;
+  user_email: string;
+  user_display_name: string;
+  role: 'endpoint_admin' | 'operator' | 'helpdesk' | 'read_only' | string;
+  created_at: number;
+}
+
+export interface WizardCommands {
+  linux_wsl: string;
+  windows_wcs: string;
+  join_token?: string;
+}
+
+export interface K8sNamespaceItem {
+  name: string;
+  status: string;
+  created_at?: string;
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = localStorage.getItem('seaport_token');
   const headers: Record<string, string> = {

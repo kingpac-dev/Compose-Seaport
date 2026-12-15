@@ -17,6 +17,7 @@ import (
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/bridge"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/config"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/endpoints"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/gitops"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/org"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
@@ -38,6 +39,7 @@ type Server struct {
 	GitOps     *gitops.Service
 	Audit      *audit.Service
 	Bridge     *bridge.Service
+	Endpoints  *endpoints.Service
 	LocalAgent *agentclient.LocalAgent
 
 	brokersMu sync.Mutex
@@ -69,6 +71,7 @@ func NewServer(
 		GitOps:     gitSvc,
 		Audit:      auditSvc,
 		Bridge:     bridgeSvc,
+		Endpoints:  endpoints.NewService(store, v, hub, bridgeSvc, localAgent, cfg),
 		LocalAgent: localAgent,
 		brokers:    map[string]*streammux.LogBroker{},
 		mux:        http.NewServeMux(),
@@ -215,6 +218,40 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/portainer/{connId}/endpoints/{epId}/containers/{ctrId}/{action}", s.requireAuth(s.handlePortainerContainerAction))
 	s.mux.HandleFunc("GET /api/v1/portainer/{connId}/stacks/{stackId}/audit", s.requireAuth(s.handlePortainerAudit))
 	s.mux.HandleFunc("POST /api/v1/portainer/takeover", s.requireAuth(s.handlePortainerTakeover))
+
+	// Infrastructure Environments (/endpoints), Groups, Tags, Access Policies & Live Resource Proxy
+	s.mux.HandleFunc("GET /api/v1/endpoints", s.requireAuth(s.handleListEndpoints))
+	s.mux.HandleFunc("POST /api/v1/endpoints", s.requireAuth(s.handleCreateEndpoint))
+	s.mux.HandleFunc("POST /api/v1/endpoints/bulk-delete", s.requireAuth(s.handleBulkDeleteEndpoints))
+	s.mux.HandleFunc("POST /api/v1/endpoints/sync-portainer", s.requireAuth(s.handleSyncPortainerEndpoints))
+	s.mux.HandleFunc("GET /api/v1/endpoints/wizard-commands", s.requireAuth(s.handleWizardCommands))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}", s.requireAuth(s.handleGetEndpoint))
+	s.mux.HandleFunc("PUT /api/v1/endpoints/{id}", s.requireAuth(s.handleUpdateEndpoint))
+	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}", s.requireAuth(s.handleDeleteEndpoint))
+	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/ping", s.requireAuth(s.handlePingEndpoint))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/access", s.requireAuth(s.handleListEndpointAccess))
+	s.mux.HandleFunc("PUT /api/v1/endpoints/{id}/access", s.requireAuth(s.handleSetEndpointAccess))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/docker/containers", s.requireAuth(s.handleEndpointContainers))
+	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/docker/containers/{cid}/{action}", s.requireAuth(s.handleEndpointContainerAction))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/docker/containers/{cid}/logs", s.requireAuth(s.handleEndpointContainerLogs))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/docker/images", s.requireAuth(s.handleEndpointImages))
+	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/docker/images/pull", s.requireAuth(s.handleEndpointPullImage))
+	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}/docker/images/{imageId}", s.requireAuth(s.handleEndpointRemoveImage))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/docker/volumes", s.requireAuth(s.handleEndpointVolumes))
+	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/docker/volumes", s.requireAuth(s.handleEndpointCreateVolume))
+	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}/docker/volumes/{name}", s.requireAuth(s.handleEndpointRemoveVolume))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/docker/networks", s.requireAuth(s.handleEndpointNetworks))
+	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/docker/networks", s.requireAuth(s.handleEndpointCreateNetwork))
+	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}/docker/networks/{netId}", s.requireAuth(s.handleEndpointRemoveNetwork))
+	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/k8s/namespaces", s.requireAuth(s.handleEndpointK8sNamespaces))
+
+	s.mux.HandleFunc("GET /api/v1/endpoint-groups", s.requireAuth(s.handleListEndpointGroups))
+	s.mux.HandleFunc("POST /api/v1/endpoint-groups", s.requireAuth(s.handleCreateEndpointGroup))
+	s.mux.HandleFunc("PUT /api/v1/endpoint-groups/{id}", s.requireAuth(s.handleUpdateEndpointGroup))
+	s.mux.HandleFunc("DELETE /api/v1/endpoint-groups/{id}", s.requireAuth(s.handleDeleteEndpointGroup))
+	s.mux.HandleFunc("GET /api/v1/endpoint-tags", s.requireAuth(s.handleListEndpointTags))
+	s.mux.HandleFunc("POST /api/v1/endpoint-tags", s.requireAuth(s.handleCreateEndpointTag))
+	s.mux.HandleFunc("DELETE /api/v1/endpoint-tags/{id}", s.requireAuth(s.handleDeleteEndpointTag))
 
 	// Templates, Security Scanner, Audit, Notifications, OIDC, Swarm, Self-Upgrade
 	s.mux.HandleFunc("GET /api/v1/templates", s.requireAuth(s.handleListTemplates))

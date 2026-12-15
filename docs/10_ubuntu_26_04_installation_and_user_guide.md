@@ -339,16 +339,67 @@ docker compose logs -f seaport
   - **CFS Throttling Alert:** เตือนเมื่อ CPU ถูกบีบความเร็วเกิน `5%`
 - **Dual-Path Backup Policy:** เลือก Stack, ปลายทาง S3, รอบ Cron และระบุชนิดฐานข้อมูล (`postgres` ใช้ `pg_dump`, `mariadb` ใช้ `--single-transaction`, `mongodb` ใช้ `mongodump`) ควบคู่ Restic Snapshot เพื่อให้ข้อมูลฐานข้อมูลสมบูรณ์ 100%
 
-### 5.8 การเชื่อมต่อและรับช่วงต่อจาก Portainer.io เดิม (ไม่มี Downtime)
+### 5.8 ศูนย์บริหารจัดการ Environments (`/endpoints`), Groups, Tags & Quick Setup Wizard
+
+![Unified Environment Management (/endpoints)](assets/08-endpoints-environment-management.jpg)
+
+เมนู **Environments (`/endpoints`)** คือศูนย์กลางจัดการโครงสร้างพื้นฐานทุกโหนดและคลัสเตอร์ในระบบเดียว (รองรับ `Docker Standalone`, `Docker Swarm`, `Podman`, `Kubernetes`, `ACI` และ Environments ที่ซิงค์มาจาก `Portainer.io`) โดยมีองค์ประกอบหลักดังนี้:
+
+#### 5.8.1 ตัวสลับ Active Environment บนแถบเมนู (Sidebar Switcher)
+- ที่มุมซ้ายบนของเมนูหลักจะมีช่อง **Active Environment** สำหรับเลือก Environment เป้าหมายที่ต้องการทำงานด้วย (ค่าเริ่มต้นคือ `local`)
+- เมื่อเลือก Environment ใดแล้ว เปิดเมนู **Docker Resources** ระบบจะเชื่อมต่อไปยังเครื่องหรือคลัสเตอร์นั้นทันทีโดยอัตโนมัติ (สามารถสั่ง `Start` / `Stop` / `Restart` / `Remove`, ดู Container Logs, จัดการ Images, Volumes, Networks หรือดู **Kubernetes Namespaces** สำหรับคลัสเตอร์ Kubernetes ได้ในหน้าเดียว)
+
+#### 5.8.2 ตารางจัดการ Environments (`/endpoints`)
+- **ค้นหาและกรอง:** ค้นหาด้วยชื่อ (`Name`), `URL` หรือชื่อกลุ่ม พร้อมตัวกรองแหล่งที่มา (`All Sources`, `Compose Seaport`, `Portainer.io`) และปุ่มกรองตามกลุ่ม (`All Groups`, `Production`, `UAT`, `DevOps`, `Unassigned`)
+- **เรียงลำดับและเลือกหลายรายการ:** คลิกหัวตารางเพื่อเรียงตาม `Name`, `Type`, `URL`, `Group Name`, `Status` และติ๊กเลือกหลายแถวเพื่อลบพร้อมกันด้วยปุ่ม **`Remove`** *(หากเลือก Environment ที่ซิงค์มาจาก Portainer.io จะมีตัวเลือก `Also delete selected environments on remote Portainer.io server` ให้ลบที่ฝั่ง Portainer.io พร้อมกันด้วยได้)*
+- **Live Ping & Inspector:** คลิกชื่อ Environment เพื่อดูแผงสรุปสถานะ (`Running/Stopped Containers`, `Stacks`, `Images/Volumes`, `CPU/RAM`, `Engine Version`) หรือกดไอคอนชีพจร (`Ping`) เพื่อเช็คสถานะการเชื่อมต่อสดและอัปเดต Snapshot
+
+#### 5.8.3 การเพิ่ม Environment ใหม่ด้วย Quick Setup Wizard (2 ขั้นตอน)
+
+![2-Step Environment Quick Setup Wizard & Per-Endpoint RBAC](assets/09-environment-quick-setup-wizard.jpg)
+
+1. **Step 1 — Select Platform:** กด **`+ Add environment`** (หรือแท็บ **`Quick Setup Wizard`**) แล้วเลือกแพลตฟอร์มเป้าหมายจาก 6 รูปแบบ:
+   - `Docker Standalone` / `Docker Swarm` / `Podman` / `Kubernetes` / `ACI`
+   - หรือเลือก **`Portainer.io Sync`** เพื่อเชื่อมต่อและดึงรายการจาก Portainer Server เข้ามาในขั้นตอนเดียว
+2. **Step 2 — Connect & Copy Command:** เลือกวิธีเชื่อมต่อจาก 4 การ์ด:
+   - **`Seaport Agent (mTLS)`:** Agent ขาออก (`mTLS 1.3 + yamux`) ไม่ต้องเปิด Inbound Port — กด Connect ระบบจะสร้าง One-Time Join Token และแสดงคำสั่ง `install.sh` / `docker run` ให้ทันที
+   - **`Portainer Agent` (`:9001`):** รองรับ `portainer/agent:2.21.5` บนพอร์ต `9001` สำหรับการย้ายผ่านจาก Portainer เดิม
+   - **`API`:** เชื่อมตรงผ่าน Docker TCP / TLS (`tcp://host:2376`) สามารถอัปโหลด CA / Client Cert / Private Key PEM ซึ่งเข้ารหัสเก็บใน Envelope Vault (`AES-256-GCM`)
+   - **`Socket`:** เชื่อมผ่าน Local Socket (`unix:///var/run/docker.sock` หรือ `npipe:////./pipe/docker_engine`)
+   - สลับแท็บคำสั่งระหว่าง **`Linux & Windows WSL`** และ **`Windows WCS`** แล้วกด **`Copy command`**, กรอก `Name*` และ `Environment address*`, เปิด **`More settings`** เพื่อเลือก `Group`, `#tags`, `Public URL`, TLS หรือเลือก **`Also register onto Portainer.io Server`** จากนั้นกด **`Connect`** รายการที่เพิ่มใหม่จะแสดงในกล่อง **`New Environments`** ทางขวา
+
+#### 5.8.4 การจัดระเบียบด้วย Groups และ Tags
+- **แท็บ `Groups`:** ระบบสร้างกลุ่มพื้นฐานให้ 4 กลุ่ม (`Unassigned`, `Production`, `UAT`, `DevOps`) และสามารถสร้าง/แก้ไข/ลบกลุ่มเพิ่มเติมได้ (หากลบกลุ่มที่กำหนดเอง ระบบจะย้าย Environment ในกลุ่มนั้นกลับไป `Unassigned` อย่างปลอดภัย)
+- **แท็บ `Tags`:** สร้างป้าย `#tag` (เช่น `#gpu`, `#ap-southeast-1`, `#pci`) เพื่อใช้ติดฉลากและคัดกรอง Environments ข้ามกลุ่ม
+
+#### 5.8.5 การกำหนดสิทธิ์ราย Environment (`Manage access` — CWE-639 Guard)
+คลิกลิงก์ **`Manage access`** ท้ายแถวของ Environment ใดๆ เพื่อจำกัดสิทธิ์ผู้ใช้รายบุคคล (ป้องกัน Cross-Tenant / Endpoint IDOR ตามมาตรฐาน CWE-639):
+
+| บทบาท (`Role`) | ดูรายการ & Inspect Logs | Start/Stop คอนเทนเนอร์, Pull Image, Network | แก้ไข / ลบ Environment & กำหนด Access |
+| :--- | :---: | :---: | :---: |
+| **Environment Administrator** (`endpoint_admin`) | ✅ | ✅ | ✅ |
+| **Operator** (`operator`) | ✅ | ✅ | ❌ |
+| **Helpdesk** (`helpdesk`) | ✅ | ❌ | ❌ |
+| **Read-only** (`read_only`) | ✅ | ❌ | ❌ |
+
+*(หมายเหตุ: หากไม่กำหนดรายการใน `Manage access` เลย ระบบจะสืบทอดสิทธิ์ Casbin RBAC ระดับ Organization ตามปกติ แต่หากมีรายชื่ออย่างน้อย 1 คน ผู้ใช้ทั่วไปที่ไม่มีรายชื่อจะถูกปฏิเสธด้วย `403 Forbidden` ทันที)*
+
+---
+
+### 5.9 การเชื่อมต่อ ซิงค์ Environments แบบ 2 ทาง และย้าย Stack จาก Portainer.io เดิม
 
 ![Portainer.io Bridge & Zero-Downtime Migration](assets/06-portainer-migration-bridge.jpg)
 
-1. เข้าเมนู **Portainer Bridge** กรอกชื่อ, URL ของ Portainer Server เดิม (เช่น `https://10.0.1.20:9443`) และ Access Token (`X-API-Key` ที่สร้างจาก Account Settings ใน Portainer)
-2. **Co-existence Mode:** เมื่อเชื่อมต่อสำเร็จ สามารถดูรายการ Endpoints, Stacks และสั่ง Start/Stop คอนเทนเนอร์ผ่านหน้า Compose Seaport ได้ทันที
-3. **Dry-Run Readiness Audit:** กดปุ่ม **Dry-Run Audit** บน Stack ที่ต้องการย้าย เพื่อตรวจสอบความพร้อม (เช่น Relative Bind Mounts `./data`, External Networks, Swarm Type) และดูคะแนนความพร้อม `0–100`
-4. **Guided File-First Takeover:** กด **Guided File-First Takeover** ระบบจะเขียนไฟล์ `compose.yaml` และ `.env` ลง `/opt/stacks/<project>/<stack>/` ผ่าน Host Agent และรับช่วงต่อความเป็นเจ้าของ `com.docker.compose.project` ทันที **โดยไม่หยุดคอนเทนเนอร์ที่กำลังให้บริการลูกค้า**
+1. **เชื่อมต่อและซิงค์ Environments แบบ 2 ทาง:**
+   - เข้าเมนู **Portainer Bridge** กรอกชื่อ, URL ของ Portainer Server เดิม (เช่น `https://10.0.1.20:9443`) และ Access Token (`X-API-Key` จาก Portainer Account Settings) แล้วกด **Link Portainer Server**
+   - กด **`Sync Environments to /endpoints`** (หรือกด **`Sync from Portainer.io`** ในหน้า `/endpoints`) เพื่อนำเข้า `Endpoint Groups`, `Tags` และ `Environments` ทั้งหมดจาก Portainer เข้ามาบริหารจัดการรวมศูนย์ใน `/endpoints` โดยอัตโนมัติ (รันซ้ำได้แบบ Idempotent)
+   - เมื่อแก้ไข `Name`, `URL`, `Group` หรือ `Tags` ของ Environment ที่มาจาก Portainer ใน Compose Seaport สามารถติ๊ก **`Sync changes back to Portainer.io`** เพื่อส่งอัปเดตกลับไปยัง `PUT /api/endpoints/{id}` บน Portainer Server ได้ทันที
+   - สามารถสั่ง Start / Stop / Restart / Remove คอนเทนเนอร์, ดู Logs, Pull Image, สร้าง Volume/Network หรือดู Kubernetes Namespaces ผ่าน API Proxy ของ Portainer ได้โดยตรงจากหน้า **Docker Resources**
+2. **Dry-Run Readiness Audit & File-First Takeover (ไม่หยุดคอนเทนเนอร์):**
+   - ในหน้า **Portainer Bridge** กดปุ่ม **`Dry-Run Audit`** บน Stack ที่ต้องการย้าย เพื่อตรวจสอบ Relative Bind Mounts (`./data`), External Networks และ Swarm Mode พร้อมรับคะแนนความพร้อม `0–100`
+   - กด **`Guided File-First Takeover`** เพื่อเขียน `compose.yaml` และ `.env` ลง `/opt/stacks/<project>/<stack>/` ผ่าน Host Agent และรับช่วงต่อความเป็นเจ้าของ `com.docker.compose.project` ทันที **โดยไม่หยุดคอนเทนเนอร์ที่กำลังให้บริการลูกค้า**
 
-### 5.9 Templates & Governance
+### 5.10 Templates & Governance
 - **Templates:** ติดตั้งแอปยอดนิยมในคลิกเดียว (PostgreSQL 16, Redis 7, Uptime Kuma, MinIO S3, Gitea) หรือนำเข้า Portainer App Templates v3 JSON โดยระบบสุ่มรหัสผ่าน `${password:32}` และคีย์ความปลอดภัยให้อัตโนมัติ
 - **Governance & Settings:** ตรวจสอบ **Immutable Audit Logs** (ดู YAML Diff ก่อน-หลังทุกการแก้ไข), เพิ่มช่องทางแจ้งเตือน Slack/Discord/Telegram (ผ่าน SSRF Guard) และเตรียมคำสั่ง **Zero-Interrupt Self-Upgrade** (`seaport-upgrader`)
 
@@ -361,6 +412,11 @@ docker compose logs -f seaport
 ```bash
 # ตรวจสอบสถานะ API และ Docker Engine API Negotiation
 curl -fsS http://127.0.0.1:8080/api/v1/health
+
+# ทดสอบ SPA Route /endpoints และตรวจสอบ Endpoint Groups (ต้องแนบ JWT Token)
+curl -I http://127.0.0.1:8080/endpoints
+curl -fsS -H "Authorization: Bearer <JWT_TOKEN>" http://127.0.0.1:8080/api/v1/endpoint-groups
+curl -fsS -H "Authorization: Bearer <JWT_TOKEN>" http://127.0.0.1:8080/api/v1/endpoints
 
 # ดู Log ของ Control Plane (Docker Compose)
 docker compose -f /opt/compose-seaport/deploy/single-node/compose.yaml logs -f seaport
@@ -380,6 +436,8 @@ docker stats --no-stream compose-seaport
 | เชื่อมต่อ Portainer.io หรือ Webhook ในวง LAN แล้วถูกบล็อก | SSRF Guard บล็อก Private IP (`10.x`, `172.x`, `192.168.x`, `127.x`) เป็นค่าเริ่มต้น | ตั้งค่า `SEAPORT_ALLOW_PRIVATE_URLS=true` ในไฟล์ `.env` ของ Control Plane แล้วรีสตาร์ท |
 | `seaport-agent` เชื่อมต่อ Tunnel Hub `:8443` ไม่ติด | Firewall บนฝั่ง Control Plane ยังไม่เปิด TCP `8443` หรือระบุ `SEAPORT_TUNNEL_ADDR` ผิด | เปิด `sudo ufw allow 8443/tcp` บนเครื่อง Zone 1 และตรวจสอบว่า `SEAPORT_TUNNEL_ADDR` ชี้ไป `host:8443` ที่เข้าถึงได้จาก Agent |
 | สั่ง `Deploy / Up` แล้วไม่พบ `seaport-compose` | รันแบบ Bare-Metal แล้วไม่ได้นำไบนารี `seaport-compose` ไว้ใน `$PATH` | คัดลอก `seaport-compose` ไปที่ `/usr/local/bin/seaport-compose` หรือระบุผ่าน `SEAPORT_COMPOSE_RUNNER` |
+| ซิงค์ Environments จาก Portainer.io แล้วขึ้น `0` หรือ `401 Unauthorized` | `X-API-Key` หมดอายุ/สิทธิ์ไม่พอ หรือไม่ได้เปิดอนุญาต Private URL | ตรวจสอบ Token จาก Account Settings บน Portainer และตั้งค่า `SEAPORT_ALLOW_PRIVATE_URLS=true` |
+| เชื่อม Docker API แบบ TLS (`:2376`) ใน `/endpoints` แล้วสถานะเป็น `offline` | Certificate CN/SAN ไม่ตรงกับ Host หรือยังไม่ได้แนบ CA PEM | ตรวจสอบ CA/Client Cert/Key PEM ใน **More settings** หรือเปิด **Skip TLS server verification** ชั่วคราว |
 | ต้องการอัปเกรด Compose Seaport โดยไม่ให้แอปผู้ใช้หยุดชะงัก | ต้องการ Recreate เฉพาะบริการ Control Plane | ใช้ `seaport-upgrader -compose /opt/compose-seaport/deploy/single-node/compose.yaml -tag latest` (ล็อกด้วย `flock` และอัปเดตเฉพาะ `seaport` พร้อมตรวจ `/api/v1/health` อัตโนมัติ) |
 
 ### 6.3 การทดสอบกู้คืนข้อมูล Backup (Restic + Logical Dump)

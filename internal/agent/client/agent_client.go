@@ -134,6 +134,124 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 		}
 		return a.Engine.ListContainers(ctx, true)
 
+	case "docker.container_action":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID     string `json:"id"`
+			Action string `json:"action"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		switch p.Action {
+		case "start":
+			return map[string]string{"status": "ok"}, a.Engine.StartContainer(ctx, p.ID)
+		case "stop":
+			return map[string]string{"status": "ok"}, a.Engine.StopContainer(ctx, p.ID)
+		case "restart":
+			return map[string]string{"status": "ok"}, a.Engine.RestartContainer(ctx, p.ID)
+		case "remove":
+			return map[string]string{"status": "ok"}, a.Engine.RemoveContainer(ctx, p.ID, true)
+		default:
+			return nil, fmt.Errorf("unsupported action %q", p.Action)
+		}
+
+	case "docker.images":
+		if a.Engine == nil {
+			return []types.ImageSummary{}, nil
+		}
+		return a.Engine.ListImages(ctx)
+
+	case "docker.image_pull":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			Image string `json:"image"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "pulled"}, a.Engine.PullImage(ctx, p.Image)
+
+	case "docker.image_remove":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "removed"}, a.Engine.RemoveImage(ctx, p.ID, true)
+
+	case "docker.volumes":
+		if a.Engine == nil {
+			return []types.VolumeSummary{}, nil
+		}
+		return a.Engine.ListVolumes(ctx)
+
+	case "docker.volume_create":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			Name   string `json:"name"`
+			Driver string `json:"driver"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return a.Engine.CreateVolume(ctx, p.Name, p.Driver)
+
+	case "docker.volume_remove":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "removed"}, a.Engine.RemoveVolume(ctx, p.Name, false)
+
+	case "docker.networks":
+		if a.Engine == nil {
+			return []types.NetworkSummary{}, nil
+		}
+		return a.Engine.ListNetworks(ctx)
+
+	case "docker.network_create":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			Name     string `json:"name"`
+			Driver   string `json:"driver"`
+			Internal bool   `json:"internal"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		id, err := a.Engine.CreateNetwork(ctx, p.Name, p.Driver, p.Internal)
+		return map[string]any{"id": id, "name": p.Name, "internal": p.Internal}, err
+
+	case "docker.network_remove":
+		if a.Engine == nil {
+			return nil, fmt.Errorf("docker engine unavailable")
+		}
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return map[string]string{"status": "removed"}, a.Engine.RemoveNetwork(ctx, p.ID)
+
 	case "docker.discover_cli_stacks":
 		if a.Engine == nil {
 			return []types.Stack{}, nil

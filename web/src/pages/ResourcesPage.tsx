@@ -1,45 +1,74 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { FolderOpen, Play, RotateCw, ShieldAlert, Square, Terminal, Trash2 } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { FolderOpen, Globe, Network, Play, RotateCw, ShieldAlert, Square, Terminal, Trash2 } from 'lucide-react';
+import { apiFetch, type EndpointItem, type K8sNamespaceItem } from '../api/client';
 import { VirtualizedLogViewer } from '../components/VirtualizedLogViewer';
 import { WebTerminal } from '../components/WebTerminal';
 import { useI18n } from '../i18n';
 
-export function ResourcesPage() {
+interface Props {
+  activeEndpoint?: EndpointItem | null;
+  endpoints?: EndpointItem[];
+  onSelectEndpoint?: (ep: EndpointItem | null) => void;
+  onManageEndpoints?: () => void;
+}
+
+export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectEndpoint, onManageEndpoints }: Props) {
   const { t } = useI18n();
   const [tab, setTab] = useState<'containers' | 'images' | 'volumes' | 'networks'>('containers');
   const [inspectId, setInspectId] = useState('');
   const [inspectMode, setInspectMode] = useState<'logs' | 'terminal' | 'files' | ''>('');
+  const [portainerLogs, setPortainerLogs] = useState('');
   const [archivePath, setArchivePath] = useState('/');
   const [archiveRes, setArchiveRes] = useState<{ entries: Array<{ name: string; path: string; is_dir: boolean; size: number }>; content: string } | null>(null);
   const [scanResult, setScanResult] = useState<{ image: string; scanner: string; summary: string } | null>(null);
   const [netName, setNetName] = useState('');
   const [netInternal, setNetInternal] = useState(true);
 
+  const epId = activeEndpoint?.id || '';
+  const epQS = epId ? `?endpoint_id=${encodeURIComponent(epId)}` : '';
+  const isK8s = activeEndpoint?.env_type === 'kubernetes';
+
   const ctrQ = useQuery({
-    queryKey: ['containers'],
-    queryFn: () => apiFetch<{ items: Array<{ id: string; names: string[]; image: string; state: string; status: string }>; docker_error?: string }>('/api/v1/resources/containers'),
+    queryKey: ['containers', epId],
+    queryFn: () => apiFetch<{ items: Array<{ id: string; names: string[]; image: string; state: string; status: string }>; docker_error?: string }>(`/api/v1/resources/containers${epQS}`),
+    enabled: !isK8s,
   });
   const imgQ = useQuery({
-    queryKey: ['images'],
-    queryFn: () => apiFetch<{ items: Array<{ id: string; repo_tags: string[]; size: number }> }>('/api/v1/resources/images'),
-    enabled: tab === 'images',
+    queryKey: ['images', epId],
+    queryFn: () => apiFetch<{ items: Array<{ id: string; repo_tags: string[]; size: number }> }>(`/api/v1/resources/images${epQS}`),
+    enabled: tab === 'images' && !isK8s,
   });
   const volQ = useQuery({
-    queryKey: ['volumes'],
-    queryFn: () => apiFetch<{ items: Array<{ name: string; driver: string; mountpoint: string }> }>('/api/v1/resources/volumes'),
-    enabled: tab === 'volumes',
+    queryKey: ['volumes', epId],
+    queryFn: () => apiFetch<{ items: Array<{ name: string; driver: string; mountpoint: string }> }>(`/api/v1/resources/volumes${epQS}`),
+    enabled: tab === 'volumes' && !isK8s,
   });
   const netQ = useQuery({
-    queryKey: ['networks'],
-    queryFn: () => apiFetch<{ items: Array<{ id: string; name: string; driver: string; internal: boolean }> }>('/api/v1/resources/networks'),
-    enabled: tab === 'networks',
+    queryKey: ['networks', epId],
+    queryFn: () => apiFetch<{ items: Array<{ id: string; name: string; driver: string; internal: boolean }> }>(`/api/v1/resources/networks${epQS}`),
+    enabled: tab === 'networks' && !isK8s,
+  });
+  const k8sNsQ = useQuery({
+    queryKey: ['k8s_namespaces', epId],
+    queryFn: () => apiFetch<{ items: K8sNamespaceItem[]; k8s_error?: string }>(`/api/v1/endpoints/${epId}/k8s/namespaces`),
+    enabled: isK8s && !!epId,
   });
 
   async function actContainer(id: string, action: string) {
-    await apiFetch(`/api/v1/resources/containers/${id}/${action}`, { method: 'POST' });
+    await apiFetch(`/api/v1/resources/containers/${id}/${action}${epQS}`, { method: 'POST' });
     void ctrQ.refetch();
+  }
+
+  async function openContainerLogs(cid: string) {
+    setInspectId(cid);
+    setInspectMode('logs');
+    if (epId && (activeEndpoint?.portainer_conn_id || activeEndpoint?.connect_mode !== 'socket')) {
+      const res = await apiFetch<{ logs: string }>(`/api/v1/endpoints/${epId}/docker/containers/${cid}/logs?tail=200`);
+      setPortainerLogs(res.logs || '');
+    } else {
+      setPortainerLogs('');
+    }
   }
 
   async function browseFiles(cid: string, p: string) {
@@ -60,7 +89,7 @@ export function ResourcesPage() {
 
   async function createNetwork(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/v1/resources/networks', {
+    await apiFetch(`/api/v1/resources/networks${epQS}`, {
       method: 'POST',
       body: JSON.stringify({ name: netName, driver: 'bridge', internal: netInternal }),
     });
@@ -70,12 +99,69 @@ export function ResourcesPage() {
 
   return (
     <div className="space-y-4">
-      <h2 className="text-xl font-bold">{t.resources.title}</h2>
-      {ctrQ.data?.docker_error && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-          Docker Engine status: {ctrQ.data.docker_error}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-xl font-bold">{t.resources.title}</h2>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <Globe className="h-4 w-4 text-cyan-400" />
+          <select
+            className="seaport-input w-auto py-1"
+            value={epId}
+            onChange={(e) => {
+              const found = endpoints.find((x) => x.id === e.target.value) || null;
+              onSelectEndpoint?.(found);
+            }}
+          >
+            <option value="">Local Host Engine (default)</option>
+            {endpoints.map((ep) => (
+              <option key={ep.id} value={ep.id}>
+                {ep.name} [{ep.group_name}] — {ep.url}
+              </option>
+            ))}
+          </select>
+          {onManageEndpoints && (
+            <button type="button" onClick={onManageEndpoints} className="seaport-btn-secondary py-1">
+              Manage Environments
+            </button>
+          )}
         </div>
-      )}
+      </div>
+
+      {isK8s ? (
+        <div className="seaport-card space-y-3 p-4 text-xs">
+          <div className="flex items-center gap-2 text-sm font-semibold text-sky-300">
+            <Network className="h-4 w-4" /> Kubernetes Cluster: {activeEndpoint?.name} ({activeEndpoint?.url})
+          </div>
+          {k8sNsQ.data?.k8s_error && (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 p-2.5 text-amber-200">
+              {k8sNsQ.data.k8s_error}
+            </div>
+          )}
+          <table className="w-full text-left">
+            <thead className="border-b border-slate-800 text-slate-400">
+              <tr>
+                <th className="py-2">Namespace</th>
+                <th>Status</th>
+                <th>Created</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(k8sNsQ.data?.items || []).map((ns) => (
+                <tr key={ns.name} className="border-b border-slate-900">
+                  <td className="py-2 font-mono font-semibold text-slate-200">{ns.name}</td>
+                  <td><span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">{ns.status}</span></td>
+                  <td className="text-slate-400">{ns.created_at || '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <>
+          {ctrQ.data?.docker_error && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+              Docker Engine status: {ctrQ.data.docker_error}
+            </div>
+          )}
 
       <div className="flex gap-2">
         {(['containers', 'images', 'volumes', 'networks'] as const).map((k) => (
@@ -112,7 +198,7 @@ export function ResourcesPage() {
                       <button type="button" onClick={() => actContainer(c.id, 'start')} className="seaport-btn-secondary px-2 py-1"><Play className="h-3 w-3" /></button>
                       <button type="button" onClick={() => actContainer(c.id, 'stop')} className="seaport-btn-secondary px-2 py-1"><Square className="h-3 w-3" /></button>
                       <button type="button" onClick={() => actContainer(c.id, 'restart')} className="seaport-btn-secondary px-2 py-1"><RotateCw className="h-3 w-3" /></button>
-                      <button type="button" onClick={() => { setInspectId(c.id); setInspectMode('logs'); }} className="seaport-btn-secondary px-2 py-1">Logs</button>
+                      <button type="button" onClick={() => openContainerLogs(c.id)} className="seaport-btn-secondary px-2 py-1">Logs</button>
                       <button type="button" onClick={() => { setInspectId(c.id); setInspectMode('terminal'); }} className="seaport-btn-secondary px-2 py-1"><Terminal className="h-3 w-3" /></button>
                       <button type="button" onClick={() => browseFiles(c.id, '/')} className="seaport-btn-secondary px-2 py-1"><FolderOpen className="h-3 w-3" /></button>
                     </td>
@@ -122,7 +208,15 @@ export function ResourcesPage() {
             </table>
           </div>
 
-          {inspectId && inspectMode === 'logs' && <VirtualizedLogViewer ssePath={`/api/v1/resources/containers/${inspectId}/logs`} />}
+          {inspectId && inspectMode === 'logs' && (
+            activeEndpoint?.portainer_conn_id || (epId && activeEndpoint?.connect_mode !== 'socket') ? (
+              <pre className="max-h-72 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-emerald-300">
+                {portainerLogs || '(no logs returned)'}
+              </pre>
+            ) : (
+              <VirtualizedLogViewer ssePath={`/api/v1/resources/containers/${inspectId}/logs`} />
+            )
+          )}
           {inspectId && inspectMode === 'terminal' && <WebTerminal wsPath={`/api/v1/resources/containers/${inspectId}/terminal`} />}
           {inspectId && inspectMode === 'files' && archiveRes && (
             <div className="seaport-card p-4 text-xs">
@@ -187,7 +281,7 @@ export function ResourcesPage() {
               <button
                 type="button"
                 onClick={async () => {
-                  await apiFetch(`/api/v1/resources/volumes/${v.name}`, { method: 'DELETE' });
+                  await apiFetch(`/api/v1/resources/volumes/${v.name}${epQS}`, { method: 'DELETE' });
                   void volQ.refetch();
                 }}
                 className="seaport-btn-secondary text-rose-300"
@@ -221,6 +315,8 @@ export function ResourcesPage() {
             ))}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

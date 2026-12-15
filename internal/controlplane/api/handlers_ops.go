@@ -25,7 +25,21 @@ import (
 
 // --- Docker Engine v29 Resources ---
 
-func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		items, err := s.Endpoints.ListContainers(r.Context(), ep)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []types.ContainerSummary{}, "docker_error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []types.ContainerSummary{}, "docker_error": err.Error()})
@@ -39,14 +53,27 @@ func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request, _ 
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	id := r.PathValue("id")
+	action := r.PathValue("action")
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if err := s.Endpoints.ContainerAction(r.Context(), ep, id, action); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	id := r.PathValue("id")
-	action := r.PathValue("action")
 	switch action {
 	case "start":
 		err = eng.StartContainer(r.Context(), id)
@@ -67,7 +94,21 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request, _
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		items, err := s.Endpoints.ListImages(r.Context(), ep)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []types.ImageSummary{}, "docker_error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []types.ImageSummary{}, "docker_error": err.Error()})
@@ -81,17 +122,30 @@ func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request, _ *aut
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
-	eng, err := s.activeEngine()
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
+func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
 		Image string `json:"image"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Image == "" {
 		writeError(w, http.StatusBadRequest, "image required")
+		return
+	}
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if err := s.Endpoints.PullImage(r.Context(), ep, req.Image); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "pulled"})
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	if err := eng.PullImage(r.Context(), req.Image); err != nil {
@@ -101,7 +155,20 @@ func (s *Server) handlePullImage(w http.ResponseWriter, r *http.Request, _ *auth
 	writeJSON(w, http.StatusOK, map[string]string{"status": "pulled"})
 }
 
-func (s *Server) handleRemoveImage(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleRemoveImage(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if err := s.Endpoints.RemoveImage(r.Context(), ep, r.PathValue("id")); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -114,7 +181,21 @@ func (s *Server) handleRemoveImage(w http.ResponseWriter, r *http.Request, _ *au
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
 }
 
-func (s *Server) handleListVolumes(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleListVolumes(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		items, err := s.Endpoints.ListVolumes(r.Context(), ep)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []types.VolumeSummary{}, "docker_error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []types.VolumeSummary{}, "docker_error": err.Error()})
@@ -128,18 +209,32 @@ func (s *Server) handleListVolumes(w http.ResponseWriter, r *http.Request, _ *au
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
-	eng, err := s.activeEngine()
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
+func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
 		Name   string `json:"name"`
 		Driver string `json:"driver"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Name == "" {
 		writeError(w, http.StatusBadRequest, "name required")
+		return
+	}
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		v, err := s.Endpoints.CreateVolume(r.Context(), ep, req.Name, req.Driver)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, v)
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	v, err := eng.CreateVolume(r.Context(), req.Name, req.Driver)
@@ -150,7 +245,20 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request, _ *a
 	writeJSON(w, http.StatusCreated, v)
 }
 
-func (s *Server) handleRemoveVolume(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleRemoveVolume(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if err := s.Endpoints.RemoveVolume(r.Context(), ep, r.PathValue("name")); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -184,7 +292,21 @@ func (s *Server) handleBrowseArchive(w http.ResponseWriter, r *http.Request, _ *
 	})
 }
 
-func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "read")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		items, err := s.Endpoints.ListNetworks(r.Context(), ep)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []types.NetworkSummary{}, "docker_error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []types.NetworkSummary{}, "docker_error": err.Error()})
@@ -198,12 +320,7 @@ func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request, _ *a
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
-	eng, err := s.activeEngine()
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
+func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
 		Name     string `json:"name"`
 		Driver   string `json:"driver"`
@@ -211,6 +328,25 @@ func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, _ *
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Name == "" {
 		writeError(w, http.StatusBadRequest, "name required")
+		return
+	}
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		id, err := s.Endpoints.CreateNetwork(r.Context(), ep, req.Name, req.Driver, req.Internal)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": req.Name, "internal": req.Internal})
+		return
+	}
+	eng, err := s.activeEngine()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	id, err := eng.CreateNetwork(r.Context(), req.Name, req.Driver, req.Internal)
@@ -221,7 +357,20 @@ func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request, _ *
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": req.Name, "internal": req.Internal})
 }
 
-func (s *Server) handleRemoveNetwork(w http.ResponseWriter, r *http.Request, _ *auth.Claims) {
+func (s *Server) handleRemoveNetwork(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	if epID := r.URL.Query().Get("endpoint_id"); epID != "" {
+		ep, ok, err := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, epID, "operate")
+		if err != nil || !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if err := s.Endpoints.RemoveNetwork(r.Context(), ep, r.PathValue("id")); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+		return
+	}
 	eng, err := s.activeEngine()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
