@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -52,6 +54,7 @@ type RiverPGQueue struct {
 	store  *db.DB
 	mirror *SQLiteLeaseQueue
 	cfg    Config
+	mu     sync.RWMutex
 	client *river.Client[pgx.Tx]
 }
 
@@ -78,8 +81,11 @@ func (q *RiverPGQueue) Enqueue(ctx context.Context, req EnqueueRequest) (*Job, e
 	if err != nil {
 		return nil, err
 	}
-	if q.client != nil {
-		_, err = q.client.Insert(ctx, SeaportJobArgs{
+	q.mu.RLock()
+	client := q.client
+	q.mu.RUnlock()
+	if client != nil {
+		res, err := client.Insert(ctx, SeaportJobArgs{
 			JobID:           job.ID,
 			ServerPartition: job.ServerPartition,
 			ServiceFIFOKey:  job.ServiceFIFOKey,
@@ -91,12 +97,29 @@ func (q *RiverPGQueue) Enqueue(ctx context.Context, req EnqueueRequest) (*Job, e
 		if err != nil {
 			return nil, fmt.Errorf("river insert: %w", err)
 		}
+		if res != nil && res.Job != nil {
+			_, _ = q.store.Exec(ctx, `UPDATE job_queue_leases SET worker_id = ? WHERE id = ?`, fmt.Sprintf("river:%d", res.Job.ID), job.ID)
+		}
 	}
 	return job, nil
 }
 
 func (q *RiverPGQueue) Cancel(ctx context.Context, jobID string) error {
-	return q.mirror.Cancel(ctx, jobID)
+	j, gerr := q.mirror.GetJob(ctx, jobID)
+	if err := q.mirror.Cancel(ctx, jobID); err != nil {
+		return err
+	}
+	if gerr == nil && j != nil && len(j.WorkerID) > 6 && j.WorkerID[:6] == "river:" {
+		if rid, err := strconv.ParseInt(j.WorkerID[6:], 10, 64); err == nil {
+			q.mu.RLock()
+			client := q.client
+			q.mu.RUnlock()
+			if client != nil {
+				_, _ = client.JobCancel(ctx, rid)
+			}
+		}
+	}
+	return nil
 }
 
 func (q *RiverPGQueue) GetJob(ctx context.Context, jobID string) (*Job, error) {
@@ -124,7 +147,9 @@ func (q *RiverPGQueue) StartWorkers(ctx context.Context, handler JobHandler) err
 	if err != nil {
 		return fmt.Errorf("create river client: %w", err)
 	}
+	q.mu.Lock()
 	q.client = client
+	q.mu.Unlock()
 	if err := client.Start(ctx); err != nil {
 		return fmt.Errorf("start river client: %w", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kingpac-dev/compose-seaport/internal/agent/hostops"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -108,6 +109,18 @@ func (m *MobyEngine) Ping(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return res.APIVersion, nil
+}
+
+// SwarmActive reports whether this Docker Engine is currently part of an active Swarm cluster.
+func (m *MobyEngine) SwarmActive(ctx context.Context) bool {
+	if m == nil || m.cli == nil {
+		return false
+	}
+	info, err := m.cli.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		return false
+	}
+	return info.Info.Swarm.LocalNodeState == "active" || info.Info.Swarm.ControlAvailable
 }
 
 func (m *MobyEngine) ListContainers(ctx context.Context, all bool) ([]types.ContainerSummary, error) {
@@ -267,12 +280,70 @@ func (m *MobyEngine) ListImages(ctx context.Context) ([]types.ImageSummary, erro
 }
 
 func (m *MobyEngine) PullImage(ctx context.Context, ref string) error {
-	resp, err := m.cli.ImagePull(ctx, ref, client.ImagePullOptions{})
+	return m.PullImageWithAuth(ctx, ref, "")
+}
+
+// PullImageWithAuth pulls an OCI image with optional base64 JSON X-Registry-Auth credentials.
+func (m *MobyEngine) PullImageWithAuth(ctx context.Context, ref, registryAuth string) error {
+	opts := client.ImagePullOptions{RegistryAuth: registryAuth}
+	resp, err := m.cli.ImagePull(ctx, ref, opts)
 	if err != nil {
 		return err
 	}
 	defer resp.Close()
 	return resp.Wait(ctx)
+}
+
+// PruneResources reclaims unused Docker containers, images, volumes, or networks.
+func (m *MobyEngine) PruneResources(ctx context.Context, kind string) (map[string]any, error) {
+	switch kind {
+	case "containers":
+		res, err := m.cli.ContainerPrune(ctx, client.ContainerPruneOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"kind":            kind,
+			"deleted_count":   len(res.Report.ContainersDeleted),
+			"space_reclaimed": res.Report.SpaceReclaimed,
+			"report":          res.Report,
+		}, nil
+	case "images":
+		res, err := m.cli.ImagePrune(ctx, client.ImagePruneOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"kind":            kind,
+			"deleted_count":   len(res.Report.ImagesDeleted),
+			"space_reclaimed": res.Report.SpaceReclaimed,
+			"report":          res.Report,
+		}, nil
+	case "volumes":
+		res, err := m.cli.VolumePrune(ctx, client.VolumePruneOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"kind":            kind,
+			"deleted_count":   len(res.Report.VolumesDeleted),
+			"space_reclaimed": res.Report.SpaceReclaimed,
+			"report":          res.Report,
+		}, nil
+	case "networks":
+		res, err := m.cli.NetworkPrune(ctx, client.NetworkPruneOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"kind":            kind,
+			"deleted_count":   len(res.Report.NetworksDeleted),
+			"space_reclaimed": uint64(0),
+			"report":          res.Report,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported prune kind %q (want containers, images, volumes, or networks)", kind)
+	}
 }
 
 func (m *MobyEngine) RemoveImage(ctx context.Context, id string, force bool) error {
@@ -327,8 +398,9 @@ func (m *MobyEngine) BrowseContainerArchive(ctx context.Context, containerID, ta
 	defer res.Content.Close()
 
 	tr := tar.NewReader(res.Content)
-	var entries []types.ArchiveEntry
+	entries := []types.ArchiveEntry{}
 	var singleFile []byte
+	const maxEntries = 2000
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -336,6 +408,9 @@ func (m *MobyEngine) BrowseContainerArchive(ctx context.Context, containerID, ta
 		}
 		if err != nil {
 			return nil, nil, err
+		}
+		if len(entries) >= maxEntries {
+			break
 		}
 		cleanName := strings.TrimPrefix(path.Clean("/"+hdr.Name), "/")
 		if hdr.Typeflag == tar.TypeReg && (res.Stat.Mode.IsRegular() || cleanName == path.Base(cleaned)) {
@@ -427,7 +502,7 @@ func (m *MobyEngine) DisconnectNetwork(ctx context.Context, networkID, container
 	return err
 }
 
-// DiscoverCLIStacks inspects running/stopped containers for com.docker.compose.project labels
+// DiscoverCLIStacks inspects running/stopped containers for com.docker.compose.project or Swarm namespace labels
 // to seamlessly adopt CLI-started stacks without Limited Control lock-in.
 func (m *MobyEngine) DiscoverCLIStacks(ctx context.Context) ([]types.Stack, error) {
 	containers, err := m.ListContainers(ctx, true)
@@ -437,6 +512,9 @@ func (m *MobyEngine) DiscoverCLIStacks(ctx context.Context) ([]types.Stack, erro
 	seen := map[string]*types.Stack{}
 	for _, c := range containers {
 		proj := c.Labels["com.docker.compose.project"]
+		if proj == "" {
+			proj = c.Labels["com.docker.stack.namespace"]
+		}
 		if proj == "" {
 			continue
 		}
@@ -454,6 +532,82 @@ func (m *MobyEngine) DiscoverCLIStacks(ctx context.Context) ([]types.Stack, erro
 	out := make([]types.Stack, 0, len(seen))
 	for _, s := range seen {
 		out = append(out, *s)
+	}
+	return out, nil
+}
+
+// ListRecentEvents streams recent Docker Engine lifecycle events up to the current timestamp.
+func (m *MobyEngine) ListRecentEvents(ctx context.Context, sinceMinutes int) ([]map[string]any, error) {
+	if sinceMinutes <= 0 || sinceMinutes > 1440 {
+		sinceMinutes = 60
+	}
+	now := time.Now()
+	since := fmt.Sprintf("%d", now.Add(-time.Duration(sinceMinutes)*time.Minute).Unix())
+	until := fmt.Sprintf("%d", now.Unix())
+
+	res := m.cli.Events(ctx, client.EventsListOptions{
+		Since: since,
+		Until: until,
+	})
+	items := []map[string]any{}
+	for {
+		select {
+		case msg, ok := <-res.Messages:
+			if !ok {
+				return items, nil
+			}
+			actorName := msg.Actor.Attributes["name"]
+			if actorName == "" {
+				actorName = msg.Actor.Attributes["image"]
+			}
+			items = append(items, map[string]any{
+				"type":       string(msg.Type),
+				"action":     string(msg.Action),
+				"actor_id":   msg.Actor.ID,
+				"actor_name": actorName,
+				"scope":      msg.Scope,
+				"time":       msg.Time,
+			})
+			if len(items) >= 200 {
+				return items, nil
+			}
+		case err := <-res.Err:
+			if err != nil && err.Error() != "EOF" {
+				return items, nil
+			}
+			return items, nil
+		case <-ctx.Done():
+			return items, nil
+		}
+	}
+}
+
+// AuditLogDrivers inspects running/stopped containers and flags unbounded json-file logging configurations.
+func AuditLogDrivers(ctx context.Context, eng EngineAPI) ([]hostops.LogDriverDiagnostic, error) {
+	if eng == nil {
+		return nil, fmt.Errorf("docker engine unavailable")
+	}
+	ctrs, err := eng.ListContainers(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]hostops.LogDriverDiagnostic, 0, len(ctrs))
+	limit := len(ctrs)
+	if limit > 50 {
+		limit = 50
+	}
+	for i := 0; i < limit; i++ {
+		c := ctrs[i]
+		insp, ierr := eng.InspectContainer(ctx, c.ID)
+		if ierr != nil || insp.HostConfig == nil {
+			continue
+		}
+		name := c.ID
+		if len(c.Names) > 0 {
+			name = strings.TrimPrefix(c.Names[0], "/")
+		}
+		diag := hostops.AuditLogDriver(name, insp.HostConfig.LogConfig.Type, insp.HostConfig.LogConfig.Config)
+		out = append(out, diag)
 	}
 	return out, nil
 }

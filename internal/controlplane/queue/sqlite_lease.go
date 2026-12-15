@@ -130,7 +130,7 @@ func (q *SQLiteLeaseQueue) ListJobs(ctx context.Context, serverPartition string,
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Job
+	out := []Job{}
 	for rows.Next() {
 		var j Job
 		var payloadStr, stateStr string
@@ -262,7 +262,7 @@ func (q *SQLiteLeaseQueue) FinishJob(ctx context.Context, jobID string, execErr 
 	now := db.NowMillis()
 	if execErr == nil {
 		_, err := q.store.Exec(ctx,
-			`UPDATE job_queue_leases SET state = 'completed', lease_expires_at = NULL, updated_at = ? WHERE id = ?`,
+			`UPDATE job_queue_leases SET state = 'completed', lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'running'`,
 			now, jobID,
 		)
 		return err
@@ -272,12 +272,15 @@ func (q *SQLiteLeaseQueue) FinishJob(ctx context.Context, jobID string, execErr 
 	if err != nil {
 		return err
 	}
+	if j.State != StateRunning {
+		return nil
+	}
 	nextState := StateFailed
 	if j.Attempt < j.MaxAttempts && !errors.Is(execErr, context.Canceled) {
 		nextState = StateQueued
 	}
 	_, err = q.store.Exec(ctx,
-		`UPDATE job_queue_leases SET state = ?, last_error = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ?`,
+		`UPDATE job_queue_leases SET state = ?, last_error = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND state = 'running'`,
 		string(nextState), execErr.Error(), now, jobID,
 	)
 	if nextState == StateQueued {

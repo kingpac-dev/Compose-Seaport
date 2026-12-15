@@ -35,6 +35,7 @@ export function LoginPage({ status, onSuccess }: Props) {
 
   async function handleOIDC() {
     try {
+      localStorage.removeItem('seaport_token');
       const res = await apiFetch<{ redirect_url: string }>('/api/v1/auth/oidc/login');
       window.location.href = res.redirect_url;
     } catch (err) {
@@ -76,7 +77,7 @@ export function LoginPage({ status, onSuccess }: Props) {
           </button>
         </form>
 
-        {status.oidc_enabled && (
+        {status?.oidc_enabled && (
           <button type="button" onClick={handleOIDC} className="seaport-btn-secondary mt-3 w-full">
             {t.login.oidc} ({status.oidc_provider || 'OIDC'})
           </button>

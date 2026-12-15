@@ -155,17 +155,111 @@ func (s *Service) UpsertGitSource(ctx context.Context, gs *GitSource) error {
 	if gs.Branch == "" {
 		gs.Branch = "main"
 	}
+	if len(gs.WatchPaths) == 0 {
+		gs.WatchPaths = []string{}
+	}
 	wp, _ := json.Marshal(gs.WatchPaths)
 	prPrev := 0
 	if gs.PRPreviewEnabled {
 		prPrev = 1
 	}
-	_, err := s.store.Exec(ctx,
+	var existingID, existingSecret string
+	err := s.store.QueryRow(ctx, `SELECT id, webhook_secret_enc FROM git_sources WHERE stack_id = ? LIMIT 1`, gs.StackID).Scan(&existingID, &existingSecret)
+	if err == nil {
+		gs.ID = existingID
+		secretVal := gs.WebhookSecret
+		if secretVal == "" {
+			secretVal = existingSecret
+		}
+		_, err = s.store.Exec(ctx,
+			`UPDATE git_sources SET provider = ?, repo_url = ?, branch = ?, watch_paths_json = ?, webhook_secret_enc = ?, pr_preview_enabled = ? WHERE id = ?`,
+			gs.Provider, gs.RepoURL, gs.Branch, string(wp), secretVal, prPrev, gs.ID,
+		)
+		return err
+	}
+	_, err = s.store.Exec(ctx,
 		`INSERT INTO git_sources (id, stack_id, provider, repo_url, branch, watch_paths_json, webhook_secret_enc, pr_preview_enabled, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		gs.ID, gs.StackID, gs.Provider, gs.RepoURL, gs.Branch, string(wp), gs.WebhookSecret, prPrev, gs.CreatedAt,
 	)
 	return err
+}
+
+func (s *Service) ListGitSources(ctx context.Context) ([]GitSource, error) {
+	rows, err := s.store.Query(ctx,
+		`SELECT id, stack_id, provider, repo_url, branch, watch_paths_json, pr_preview_enabled, created_at FROM git_sources ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GitSource{}
+	for rows.Next() {
+		var gs GitSource
+		var wpJSON string
+		var prPrev int
+		if err := rows.Scan(&gs.ID, &gs.StackID, &gs.Provider, &gs.RepoURL, &gs.Branch, &wpJSON, &prPrev, &gs.CreatedAt); err != nil {
+			return nil, err
+		}
+		gs.PRPreviewEnabled = prPrev == 1
+		gs.WatchPaths = []string{}
+		_ = json.Unmarshal([]byte(wpJSON), &gs.WatchPaths)
+		out = append(out, gs)
+	}
+	return out, rows.Err()
+}
+
+// ParseGitLabPayload extracts branch, commit SHA, changed files, and Merge Request lifecycle from GitLab JSON.
+func ParseGitLabPayload(body []byte) (*WebhookEvent, error) {
+	var raw struct {
+		ObjectKind       string `json:"object_kind"`
+		Ref              string `json:"ref"`
+		After            string `json:"after"`
+		ObjectAttributes struct {
+			Action       string `json:"action"`
+			State        string `json:"state"`
+			IID          int    `json:"iid"`
+			SourceBranch string `json:"source_branch"`
+			LastCommit   struct {
+				ID string `json:"id"`
+			} `json:"last_commit"`
+		} `json:"object_attributes"`
+		Commits []struct {
+			Added    []string `json:"added"`
+			Modified []string `json:"modified"`
+			Removed  []string `json:"removed"`
+		} `json:"commits"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("parse gitlab payload: %w", err)
+	}
+	if raw.ObjectKind == "merge_request" {
+		prEv := "synchronize"
+		if raw.ObjectAttributes.Action == "close" || raw.ObjectAttributes.Action == "merge" || raw.ObjectAttributes.State == "closed" || raw.ObjectAttributes.State == "merged" {
+			prEv = "closed"
+		} else if raw.ObjectAttributes.Action == "open" || raw.ObjectAttributes.Action == "reopen" {
+			prEv = "opened"
+		}
+		return &WebhookEvent{
+			Provider:  "gitlab",
+			Branch:    raw.ObjectAttributes.SourceBranch,
+			CommitSHA: raw.ObjectAttributes.LastCommit.ID,
+			PREvent:   prEv,
+			PRNumber:  raw.ObjectAttributes.IID,
+		}, nil
+	}
+	var changed []string
+	for _, c := range raw.Commits {
+		changed = append(changed, c.Added...)
+		changed = append(changed, c.Modified...)
+		changed = append(changed, c.Removed...)
+	}
+	return &WebhookEvent{
+		Provider:     "gitlab",
+		Branch:       strings.TrimPrefix(raw.Ref, "refs/heads/"),
+		CommitSHA:    raw.After,
+		ChangedFiles: changed,
+	}, nil
 }
 
 func (s *Service) GetGitSourceByStack(ctx context.Context, stackID string) (*GitSource, error) {

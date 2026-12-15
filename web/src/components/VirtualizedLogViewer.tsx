@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { buildAuthSSEURL, type LogEvent } from '../api/client';
 
@@ -11,18 +11,32 @@ interface VirtualizedLogViewerProps {
 // and renders pure text nodes only (never dangerouslySetInnerHTML) to guarantee XSS safety.
 export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogViewerProps) {
   const [logs, setLogs] = useState<LogEvent[]>([]);
-  const [connected, setConnected] = useState(false);
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
+  const [follow, setFollow] = useState(true);
+  const [filterText, setFilterText] = useState('');
+  const [reconnectTick, setReconnectTick] = useState(0);
   const parentRef = useRef<HTMLDivElement | null>(null);
+  const seenRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     setLogs([]);
+    seenRef.current = new Set();
+    setStatus('connecting');
     const url = buildAuthSSEURL(ssePath);
     const es = new EventSource(url, { withCredentials: true });
-    es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
+    es.onopen = () => setStatus('connected');
+    es.onerror = () => setStatus('error');
     es.addEventListener('log', (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as LogEvent;
+        if (typeof parsed.seq_id === 'number') {
+          if (seenRef.current.has(parsed.seq_id)) return;
+          seenRef.current.add(parsed.seq_id);
+          if (seenRef.current.size > 10000) {
+            const first = seenRef.current.values().next().value;
+            if (typeof first === 'number') seenRef.current.delete(first);
+          }
+        }
         setLogs((prev) => (prev.length > 5000 ? [...prev.slice(-4500), parsed] : [...prev, parsed]));
       } catch {
         // Ignore malformed frame
@@ -30,35 +44,89 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
     });
     return () => {
       es.close();
-      setConnected(false);
+      setStatus('connecting');
     };
-  }, [ssePath]);
+  }, [ssePath, reconnectTick]);
+
+  const filteredLogs = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return logs;
+    return logs.filter(
+      (item) =>
+        item.line.toLowerCase().includes(q) ||
+        item.stream.toLowerCase().includes(q) ||
+        String(item.seq_id).includes(q)
+    );
+  }, [logs, filterText]);
 
   const virtualizer = useVirtualizer({
-    count: logs.length,
+    count: filteredLogs.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 22,
     overscan: 15,
   });
 
   useEffect(() => {
-    if (logs.length > 0) {
-      virtualizer.scrollToIndex(logs.length - 1, { align: 'end' });
+    if (follow && filteredLogs.length > 0) {
+      virtualizer.scrollToIndex(filteredLogs.length - 1, { align: 'end' });
     }
-  }, [logs.length, virtualizer]);
+  }, [follow, filteredLogs.length, virtualizer]);
+
+  const dotClass =
+    status === 'connected'
+      ? 'bg-emerald-400'
+      : status === 'error'
+      ? 'bg-rose-400'
+      : 'bg-amber-400';
+  const statusLabel =
+    status === 'connected'
+      ? 'SSE Connected (Last-Event-ID)'
+      : status === 'error'
+      ? 'Disconnected / Error'
+      : 'Connecting / Idle';
 
   return (
     <div className="rounded-lg border border-slate-800 bg-slate-950">
-      <div className="flex items-center justify-between border-b border-slate-800 px-3 py-1.5 text-xs text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-1.5 text-xs text-slate-400">
         <span className="flex items-center gap-2">
-          <span className={`h-2 w-2 rounded-full ${connected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-          {connected ? 'SSE Connected (Last-Event-ID)' : 'Connecting / Idle'}
+          <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+          {statusLabel}
         </span>
-        <div className="flex items-center gap-3">
-          <span>{logs.length} lines</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder="Filter logs..."
+            className="w-36 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-slate-200 placeholder:text-slate-500"
+          />
+          <span>
+            {filteredLogs.length}
+            {filterText.trim() ? ` / ${logs.length}` : ''} lines
+          </span>
           <button
             type="button"
-            onClick={() => setLogs([])}
+            onClick={() => setFollow((v) => !v)}
+            className={`rounded border px-2 py-0.5 ${
+              follow
+                ? 'border-cyan-500/40 bg-cyan-950/40 text-cyan-200'
+                : 'border-slate-700 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            {follow ? 'Follow' : 'Paused'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setReconnectTick((n) => n + 1)}
+            className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800"
+          >
+            Reconnect
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              seenRef.current = new Set();
+              setLogs([]);
+            }}
             className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800"
           >
             Clear
@@ -70,12 +138,14 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
         style={{ height }}
         className="overflow-auto font-mono text-xs leading-5"
       >
-        {logs.length === 0 ? (
-          <div className="p-4 text-slate-500">Waiting for log events...</div>
+        {filteredLogs.length === 0 ? (
+          <div className="p-4 text-slate-500">
+            {logs.length > 0 ? 'No matching log lines.' : 'Waiting for log events...'}
+          </div>
         ) : (
           <div style={{ height: virtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
             {virtualizer.getVirtualItems().map((row) => {
-              const item = logs[row.index];
+              const item = filteredLogs[row.index];
               const color =
                 item.stream === 'stderr'
                   ? 'text-rose-300'
@@ -106,3 +176,5 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
     </div>
   );
 }
+
+export default VirtualizedLogViewer;

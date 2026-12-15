@@ -118,7 +118,7 @@ func (d *DB) ListUsers(ctx context.Context) ([]User, error) {
 		return nil, fmt.Errorf("list users: %w", err)
 	}
 	defer rows.Close()
-	var out []User
+	out := []User{}
 	for rows.Next() {
 		var u User
 		var sa int
@@ -164,7 +164,7 @@ func (d *DB) ListRoleBindings(ctx context.Context, userID string) ([]RoleBinding
 		return nil, fmt.Errorf("list role bindings: %w", err)
 	}
 	defer rows.Close()
-	var out []RoleBinding
+	out := []RoleBinding{}
 	for rows.Next() {
 		var rb RoleBinding
 		if err := rows.Scan(&rb.ID, &rb.UserID, &rb.OrgID, &rb.ProjectID, &rb.EnvID, &rb.Role, &rb.CreatedAt); err != nil {
@@ -195,7 +195,7 @@ func (d *DB) ListOrganizations(ctx context.Context) ([]types.Organization, error
 		return nil, fmt.Errorf("list organizations: %w", err)
 	}
 	defer rows.Close()
-	var out []types.Organization
+	out := []types.Organization{}
 	for rows.Next() {
 		var o types.Organization
 		if err := rows.Scan(&o.ID, &o.Name, &o.Slug, &o.CreatedAt); err != nil {
@@ -233,7 +233,7 @@ func (d *DB) ListProjects(ctx context.Context, orgID string) ([]types.Project, e
 		return nil, fmt.Errorf("list projects: %w", err)
 	}
 	defer rows.Close()
-	var out []types.Project
+	out := []types.Project{}
 	for rows.Next() {
 		var p types.Project
 		if err := rows.Scan(&p.ID, &p.OrgID, &p.Name, &p.Slug, &p.CreatedAt); err != nil {
@@ -280,7 +280,7 @@ func (d *DB) ListEnvironments(ctx context.Context, projectID string) ([]types.En
 		return nil, fmt.Errorf("list environments: %w", err)
 	}
 	defer rows.Close()
-	var out []types.Environment
+	out := []types.Environment{}
 	for rows.Next() {
 		var e types.Environment
 		if err := rows.Scan(&e.ID, &e.ProjectID, &e.Name, &e.Slug, &e.CreatedAt); err != nil {
@@ -337,7 +337,7 @@ func (d *DB) ListNodes(ctx context.Context, orgID string) ([]types.Node, error) 
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
 	defer rows.Close()
-	var out []types.Node
+	out := []types.Node{}
 	for rows.Next() {
 		var n types.Node
 		var fp, metaJSON sql.NullString
@@ -426,7 +426,7 @@ func (d *DB) ListStacks(ctx context.Context, envID string) ([]types.Stack, error
 		return nil, fmt.Errorf("list stacks: %w", err)
 	}
 	defer rows.Close()
-	var out []types.Stack
+	out := []types.Stack{}
 	for rows.Next() {
 		s, err := scanStack(rows)
 		if err != nil {

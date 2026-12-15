@@ -1,62 +1,243 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Rocket } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { FileJson, Plus, Rocket, Trash2 } from 'lucide-react';
+import { apiFetch, type EndpointItem, type NodeItem, type TemplateItem } from '../api/client';
 import { useI18n } from '../i18n';
 
-interface TemplateItem {
-  id: string;
-  format: string;
-  name: string;
-  description: string;
-  category: string;
-  variables?: Array<{ name: string; label: string; default: string; generator?: string }>;
-}
-
 interface Props {
+  orgId?: string;
   envId: string;
   projectSlug: string;
+  activeEndpoint?: EndpointItem | null;
   onDeployed: (stackId: string) => void;
 }
 
-export function TemplatesPage({ envId, projectSlug, onDeployed }: Props) {
+function toStrictSlug(raw: string): string {
+  const s = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z0-9]+|-+$/g, '').slice(0, 62);
+  return s || 'app-stack';
+}
+
+export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint = null, onDeployed }: Props) {
   const { t } = useI18n();
+  const qc = useQueryClient();
   const [selected, setSelected] = useState<TemplateItem | null>(null);
+  const [selectedIsCustom, setSelectedIsCustom] = useState(false);
   const [stackName, setStackName] = useState('');
+  const [nodeId, setNodeId] = useState('');
   const [values, setValues] = useState<Record<string, string>>({});
+  const [portainerJSON, setPortainerJSON] = useState('');
+  const [customTemplates, setCustomTemplates] = useState<TemplateItem[]>([]);
+  const [showImport, setShowImport] = useState(false);
+  const [showCreateCustom, setShowCreateCustom] = useState(false);
+  const [custName, setCustName] = useState('');
+  const [custCat, setCustCat] = useState('Custom');
+  const [custDesc, setCustDesc] = useState('');
+  const [custYAML, setCustYAML] = useState("services:\n  app:\n    image: nginx:${NGINX_TAG:-1.27-alpine}\n    restart: unless-stopped\n");
+  const [errorMsg, setErrorMsg] = useState('');
 
   const tplQ = useQuery({ queryKey: ['templates'], queryFn: () => apiFetch<TemplateItem[]>('/api/v1/templates') });
+  const savedTemplatesQ = useQuery({
+    queryKey: ['custom_templates', orgId],
+    queryFn: () => apiFetch<TemplateItem[]>(orgId ? `/api/v1/templates/custom?org_id=${encodeURIComponent(orgId)}` : '/api/v1/templates/custom'),
+  });
+  const nodesQ = useQuery({
+    queryKey: ['nodes', orgId],
+    queryFn: () => apiFetch<NodeItem[]>(orgId ? `/api/v1/nodes?org_id=${encodeURIComponent(orgId)}` : '/api/v1/nodes'),
+  });
 
-  function pickTemplate(item: TemplateItem) {
+  function pickTemplate(item: TemplateItem, isCustom = false) {
+    setErrorMsg('');
     setSelected(item);
-    setStackName(item.id.replace(/[^a-z0-9_-]/g, '-'));
+    setSelectedIsCustom(isCustom);
+    setStackName(toStrictSlug(item.id || item.name));
     const init: Record<string, string> = {};
     for (const v of item.variables || []) {
-      init[v.name] = v.default;
+      init[v.name] = v.default || '';
     }
     setValues(init);
+  }
+
+  async function parsePortainerCatalog(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    try {
+      const parsed = await apiFetch<TemplateItem[]>('/api/v1/templates/parse-portainer', {
+        method: 'POST',
+        body: JSON.stringify({ json: portainerJSON }),
+      });
+      setCustomTemplates(parsed || []);
+      setShowImport(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to parse Portainer v3 templates JSON');
+    }
+  }
+
+  async function saveCustomTemplate(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    try {
+      await apiFetch<TemplateItem>('/api/v1/templates/custom', {
+        method: 'POST',
+        body: JSON.stringify({
+          org_id: orgId,
+          name: custName.trim(),
+          category: custCat.trim() || 'Custom',
+          description: custDesc.trim(),
+          compose_yaml: custYAML,
+        }),
+      });
+      setCustName('');
+      setCustDesc('');
+      setShowCreateCustom(false);
+      void savedTemplatesQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save custom template');
+    }
+  }
+
+  async function deleteCustomTemplate(id: string, name: string) {
+    if (!window.confirm(`Delete custom template "${name}"?`)) return;
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/v1/templates/custom/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      void savedTemplatesQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete custom template');
+    }
   }
 
   async function handleDeploy(e: React.FormEvent) {
     e.preventDefault();
     if (!selected) return;
-    const st = await apiFetch<{ id: string }>('/api/v1/templates/deploy', {
-      method: 'POST',
-      body: JSON.stringify({
-        template_id: selected.id,
-        env_id: envId,
-        node_id: 'local-node',
-        project_slug: projectSlug || 'default',
-        stack_name: stackName,
-        values,
-      }),
-    });
-    onDeployed(st.id);
+    setErrorMsg('');
+    const targetNode = nodeId || activeEndpoint?.node_id || nodesQ.data?.[0]?.id || 'local-node';
+    try {
+      const st = await apiFetch<{ id: string }>('/api/v1/templates/deploy', {
+        method: 'POST',
+        body: JSON.stringify({
+          template_id: selected.id,
+          env_id: envId,
+          node_id: targetNode,
+          project_slug: projectSlug || 'default',
+          stack_name: toStrictSlug(stackName),
+          values,
+          template: selectedIsCustom ? selected : undefined,
+        }),
+      });
+      await qc.invalidateQueries({ queryKey: ['stacks'] });
+      onDeployed(st.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Template deployment failed');
+    }
   }
 
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold">{t.templates.title}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-xl font-bold">{t.templates.title}</h2>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setShowCreateCustom((v) => !v)} className="seaport-btn-primary text-xs">
+            <Plus className="h-3.5 w-3.5" /> New Custom Blueprint
+          </button>
+          <button type="button" onClick={() => setShowImport((v) => !v)} className="seaport-btn-secondary text-xs">
+            <FileJson className="h-3.5 w-3.5 text-cyan-400" /> Import Portainer v3 JSON Catalog
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">{errorMsg}</div>}
+
+      {showCreateCustom && (
+        <form onSubmit={saveCustomTemplate} className="seaport-card space-y-3 p-4 text-xs">
+          <div className="font-semibold text-slate-200">Save Reusable Organization App Blueprint</div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <input className="seaport-input" placeholder="Blueprint Name (e.g. Internal Wiki)" required value={custName} onChange={(e) => setCustName(e.target.value)} />
+            <input className="seaport-input" placeholder="Category (e.g. Internal)" value={custCat} onChange={(e) => setCustCat(e.target.value)} />
+            <input className="seaport-input" placeholder="Short description" value={custDesc} onChange={(e) => setCustDesc(e.target.value)} />
+          </div>
+          <textarea
+            className="seaport-input h-36 font-mono"
+            required
+            value={custYAML}
+            onChange={(e) => setCustYAML(e.target.value)}
+          />
+          <div className="flex gap-2">
+            <button type="submit" className="seaport-btn-primary">Save Blueprint</button>
+            <button type="button" onClick={() => setShowCreateCustom(false)} className="seaport-btn-secondary">Cancel</button>
+          </div>
+        </form>
+      )}
+
+      {showImport && (
+        <form onSubmit={parsePortainerCatalog} className="seaport-card space-y-3 p-4 text-xs">
+          <div className="font-semibold text-slate-200">Paste Portainer v3 templates.json payload</div>
+          <textarea
+            className="seaport-input h-32 font-mono"
+            placeholder='{"version":"3","templates":[...]}'
+            required
+            value={portainerJSON}
+            onChange={(e) => setPortainerJSON(e.target.value)}
+          />
+          <div className="flex gap-2">
+            <button type="submit" className="seaport-btn-primary">Parse Catalog</button>
+            <button type="button" onClick={() => setShowImport(false)} className="seaport-btn-secondary">Cancel</button>
+          </div>
+        </form>
+      )}
+
+      {(savedTemplatesQ.data || []).length > 0 && (
+        <div className="space-y-3">
+          <div className="text-xs font-semibold uppercase text-emerald-300">Saved Organization Blueprints ({(savedTemplatesQ.data || []).length})</div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {(savedTemplatesQ.data || []).map((tpl) => (
+              <div key={`saved-${tpl.id}`} className="seaport-card flex flex-col justify-between border-emerald-500/30 p-4">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-100">{tpl.name}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">{tpl.category || 'Custom'}</span>
+                      <button
+                        type="button"
+                        onClick={() => deleteCustomTemplate(tpl.id, tpl.name)}
+                        className="text-rose-400 hover:text-rose-300"
+                        title="Delete blueprint"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="mt-2 text-xs text-slate-400">{tpl.description || 'Persistent custom organization blueprint.'}</p>
+                </div>
+                <button type="button" onClick={() => pickTemplate(tpl, true)} className="seaport-btn-secondary mt-4 text-xs">
+                  <Rocket className="h-3.5 w-3.5" /> Configure &amp; Deploy
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {customTemplates.length > 0 && (
+        <div className="space-y-3">
+          <div className="text-xs font-semibold uppercase text-cyan-300">Imported Portainer v3 Templates ({customTemplates.length})</div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {customTemplates.map((tpl) => (
+              <div key={`custom-${tpl.id}`} className="seaport-card flex flex-col justify-between border-cyan-500/30 p-4">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-100">{tpl.name}</span>
+                    <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-[10px] text-cyan-300">{tpl.category || 'portainer_v3'}</span>
+                  </div>
+                  <p className="mt-2 text-xs text-slate-400">{tpl.description}</p>
+                </div>
+                <button type="button" onClick={() => pickTemplate(tpl, true)} className="seaport-btn-secondary mt-4 text-xs">
+                  <Rocket className="h-3.5 w-3.5" /> Configure & Deploy
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {(tplQ.data || []).map((tpl) => (
@@ -68,7 +249,7 @@ export function TemplatesPage({ envId, projectSlug, onDeployed }: Props) {
               </div>
               <p className="mt-2 text-xs text-slate-400">{tpl.description}</p>
             </div>
-            <button type="button" onClick={() => pickTemplate(tpl)} className="seaport-btn-secondary mt-4 text-xs">
+            <button type="button" onClick={() => pickTemplate(tpl, false)} className="seaport-btn-secondary mt-4 text-xs">
               <Rocket className="h-3.5 w-3.5" /> Configure & Deploy
             </button>
           </div>
@@ -78,9 +259,24 @@ export function TemplatesPage({ envId, projectSlug, onDeployed }: Props) {
       {selected && (
         <form onSubmit={handleDeploy} className="seaport-card space-y-4 p-5 text-xs">
           <div className="text-sm font-bold">Deploy {selected.name} ({selected.format})</div>
-          <div>
-            <label className="mb-1 block text-slate-400">Stack Name</label>
-            <input className="seaport-input max-w-sm" pattern="^[a-z0-9][a-z0-9_-]{0,62}$" required value={stackName} onChange={(e) => setStackName(e.target.value)} />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-slate-400">Stack Name</label>
+              <input className="seaport-input" pattern="^[a-z0-9][a-z0-9_-]{0,62}$" required value={stackName} onChange={(e) => setStackName(e.target.value)} />
+            </div>
+            <div>
+              <label className="mb-1 block text-slate-400">Target Node</label>
+              <select
+                className="seaport-input"
+                value={nodeId || activeEndpoint?.node_id || nodesQ.data?.[0]?.id || 'local-node'}
+                onChange={(e) => setNodeId(e.target.value)}
+              >
+                {(nodesQ.data || []).map((n) => (
+                  <option key={n.id} value={n.id}>{n.name} ({n.status})</option>
+                ))}
+                {(nodesQ.data || []).length === 0 && <option value="local-node">local-node</option>}
+              </select>
+            </div>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {(selected.variables || []).map((v) => (

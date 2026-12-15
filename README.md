@@ -1,12 +1,12 @@
 ![Compose Seaport Hero Banner](docs/assets/01-hero-banner.jpg)
 
-# Compose Seaport v1.0
+# Compose Seaport v1.5
 
 <p align="center">
   <img src="docs/assets/logo.png" alt="Compose Seaport Logo" width="88" />
 </p>
 
-**Compose Seaport** is a lightweight, production-hardened **File-First Docker Compose & Self-Hosted PaaS Control Plane** written in Go (`1.26+`, single static binary with embedded React 19 Web IDE). It combines low-level Docker Engine v29 infrastructure control (Portainer-style) with modern GitOps, Railpack/BuildKit builds, pluggable Reverse Proxy + Auto-TLS, zero-downtime rolling updates, and seamless **Portainer.io Bridge & Guided Migration**.
+**Compose Seaport** is a lightweight, production-hardened **File-First Docker Compose, K3s/Kubernetes & Self-Hosted PaaS Control Plane** written in Go (`1.26+`, single static binary with embedded React 19 Web IDE). It combines low-level Docker Engine v29 & K3s/K8s infrastructure control with private OCI registries, persistent Custom App Blueprints, GitOps, Railpack/BuildKit builds, geo-failover Reverse Proxy + Auto-TLS, zero-downtime rolling updates, encrypted Stack revision history & rollback, scoped Personal Access Tokens (`spt_pat_`), OWASP security headers & login rate limiting, AI diagnostics with Vault redaction, 30-day FinOps right-sizing + Prometheus metrics, DR restore runbooks, OpenTofu/Terraform HCL export, and seamless **Portainer.io Bridge & Guided Migration**.
 
 ---
 

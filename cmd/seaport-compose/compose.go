@@ -30,13 +30,14 @@ var allowedStackFiles = map[string]struct{}{
 }
 
 type DeployOptions struct {
-	StackDir       string         `json:"stack_dir"`
-	ProjectName    string         `json:"project_name"`
-	ComposeFiles   []string       `json:"compose_files"`
-	EnvFiles       []string       `json:"env_files"`
-	PullPolicy     string         `json:"pull_policy"`
-	RemoveOrphans  bool           `json:"remove_orphans"`
-	ScaleOverrides map[string]int `json:"scale_overrides,omitempty"`
+	StackDir       string            `json:"stack_dir"`
+	ProjectName    string            `json:"project_name"`
+	ComposeFiles   []string          `json:"compose_files"`
+	EnvFiles       []string          `json:"env_files"`
+	PullPolicy     string            `json:"pull_policy"`
+	RemoveOrphans  bool              `json:"remove_orphans"`
+	ScaleOverrides map[string]int    `json:"scale_overrides,omitempty"`
+	ExtraEnv       map[string]string `json:"extra_env,omitempty"`
 }
 
 type EnvPrecedenceEntry struct {
@@ -197,8 +198,13 @@ func ConfigResolved(ctx context.Context, opts DeployOptions) (*ResolvedComposeRe
 	}
 
 	res := &ResolvedComposeResult{
-		ResolvedYAML: string(yamlBytes),
+		ResolvedYAML:     string(yamlBytes),
+		EnvPrecedence:    []EnvPrecedenceEntry{},
+		PreFlightIssues:  []PreFlightIssue{},
+		BindMountSources: []string{},
 	}
+	res.Topology.Nodes = []TopologyNode{}
+	res.Topology.Edges = []TopologyEdge{}
 
 	for netName, netCfg := range proj.Networks {
 		res.Topology.Nodes = append(res.Topology.Nodes, TopologyNode{
@@ -327,14 +333,19 @@ func ComposeUp(ctx context.Context, opts DeployOptions, logSink func(string)) er
 		args = append(args, "--remove-orphans")
 	}
 	if opts.PullPolicy != "" {
-		args = append(args, "--pull", opts.PullPolicy)
+		switch opts.PullPolicy {
+		case "always", "missing", "never":
+			args = append(args, "--pull", opts.PullPolicy)
+		default:
+			return fmt.Errorf("invalid pull policy %q", opts.PullPolicy)
+		}
 	}
 	for svc, scale := range opts.ScaleOverrides {
 		if strictNameRegex.MatchString(svc) && scale >= 0 {
 			args = append(args, "--scale", svc+"="+strconv.Itoa(scale))
 		}
 	}
-	return runDockerCompose(ctx, absDir, args, logSink)
+	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, logSink)
 }
 
 // ComposeDown runs `docker compose down` via exec.CommandContext (zero sh -c).
@@ -347,7 +358,7 @@ func ComposeDown(ctx context.Context, opts DeployOptions, removeVolumes bool) er
 	if removeVolumes {
 		args = append(args, "-v")
 	}
-	return runDockerCompose(ctx, absDir, args, nil)
+	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, nil)
 }
 
 // ComposePull runs `docker compose pull` via exec.CommandContext (zero sh -c).
@@ -357,7 +368,17 @@ func ComposePull(ctx context.Context, opts DeployOptions, logSink func(string)) 
 		return err
 	}
 	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "pull")
-	return runDockerCompose(ctx, absDir, args, logSink)
+	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, logSink)
+}
+
+// ComposeRestart runs `docker compose restart` via exec.CommandContext (zero sh -c).
+func ComposeRestart(ctx context.Context, opts DeployOptions, logSink func(string)) error {
+	absDir, files, err := validateOptions(opts)
+	if err != nil {
+		return err
+	}
+	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "restart")
+	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, logSink)
 }
 
 // ComposePs runs `docker compose ps --format json` via exec.CommandContext.
@@ -373,21 +394,40 @@ func ComposePs(ctx context.Context, opts DeployOptions) ([]ServiceStatus, error)
 	if err != nil {
 		return nil, fmt.Errorf("docker compose ps: %w", err)
 	}
-	var statuses []ServiceStatus
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	statuses := []ServiceStatus{}
+	type psItem struct {
+		ID      string `json:"ID"`
+		Name    string `json:"Name"`
+		Service string `json:"Service"`
+		State   string `json:"State"`
+		Health  string `json:"Health"`
+		Status  string `json:"Status"`
+		Image   string `json:"Image"`
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if strings.HasPrefix(trimmed, "[") {
+		var items []psItem
+		if json.Unmarshal([]byte(trimmed), &items) == nil {
+			for _, item := range items {
+				statuses = append(statuses, ServiceStatus{
+					ContainerID: item.ID,
+					Name:        item.Name,
+					Service:     item.Service,
+					State:       item.State,
+					Health:      item.Health,
+					Status:      item.Status,
+					Image:       item.Image,
+				})
+			}
+			return statuses, nil
+		}
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		var item struct {
-			ID      string `json:"ID"`
-			Name    string `json:"Name"`
-			Service string `json:"Service"`
-			State   string `json:"State"`
-			Health  string `json:"Health"`
-			Status  string `json:"Status"`
-			Image   string `json:"Image"`
-		}
+		var item psItem
 		if json.Unmarshal([]byte(line), &item) == nil {
 			statuses = append(statuses, ServiceStatus{
 				ContainerID: item.ID,
@@ -403,9 +443,16 @@ func ComposePs(ctx context.Context, opts DeployOptions) ([]ServiceStatus, error)
 	return statuses, nil
 }
 
-func runDockerCompose(ctx context.Context, workDir string, args []string, logSink func(string)) error {
+func runDockerCompose(ctx context.Context, workDir string, args []string, extraEnv map[string]string, logSink func(string)) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = workDir
+	if len(extraEnv) > 0 {
+		env := os.Environ()
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -421,6 +468,7 @@ func runDockerCompose(ctx context.Context, workDir string, args []string, logSin
 	streamReader := func(r io.Reader) {
 		defer wg.Done()
 		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			if logSink != nil {
 				logSink(sc.Text())

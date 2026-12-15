@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -20,14 +21,19 @@ import (
 
 // RouteSpec defines reverse proxy routing and TLS settings for a stack/service.
 type RouteSpec struct {
-	RouteID       string   `json:"route_id"`
-	Domains       []string `json:"domains"`
-	UpstreamAddrs []string `json:"upstream_addrs"` // e.g. ["172.18.0.5:8080"]
-	EnableTLS     bool     `json:"enable_tls"`
-	ChallengeType string   `json:"challenge_type"` // http-01, dns-01
-	DNSProvider   string   `json:"dns_provider,omitempty"` // cloudflare, route53, ovh
-	RetryAttempts int      `json:"retry_attempts"`
-	DialTimeoutMs int      `json:"dial_timeout_ms"`
+	RouteID           string   `json:"route_id"`
+	Domains           []string `json:"domains"`
+	UpstreamAddrs     []string `json:"upstream_addrs"` // e.g. ["172.18.0.5:8080"]
+	EnableTLS         bool     `json:"enable_tls"`
+	ChallengeType     string   `json:"challenge_type"` // http-01, dns-01
+	DNSProvider       string   `json:"dns_provider,omitempty"` // cloudflare, route53, ovh
+	GeoRegion         string   `json:"geo_region,omitempty"`
+	LBPolicy          string   `json:"lb_policy,omitempty"` // first, round_robin, least_conn, random
+	HealthCheckPath   string   `json:"health_path,omitempty"`
+	HealthIntervalSec int      `json:"health_interval_sec,omitempty"`
+	FailoverAddrs     []string `json:"failover_addrs,omitempty"`
+	RetryAttempts     int      `json:"retry_attempts"`
+	DialTimeoutMs     int      `json:"dial_timeout_ms"`
 }
 
 // ProxyDriver abstracts Caddy v2 and Traefik v3 reverse proxy updates.
@@ -130,29 +136,54 @@ func (c *CaddyDriver) BuildCaddyConfigLocked() map[string]any {
 	var httpRoutes []map[string]any
 	var tlsPolicies []map[string]any
 	for _, spec := range c.routes {
-		upstreams := make([]map[string]any, 0, len(spec.UpstreamAddrs))
+		upstreams := make([]map[string]any, 0, len(spec.UpstreamAddrs)+len(spec.FailoverAddrs))
 		for _, addr := range spec.UpstreamAddrs {
+			upstreams = append(upstreams, map[string]any{"dial": addr})
+		}
+		for _, addr := range spec.FailoverAddrs {
 			upstreams = append(upstreams, map[string]any{"dial": addr})
 		}
 		dialTimeout := spec.DialTimeoutMs
 		if dialTimeout <= 0 {
 			dialTimeout = 1000
 		}
+		rpHandler := map[string]any{
+			"handler":   "reverse_proxy",
+			"upstreams": upstreams,
+			"transport": map[string]any{
+				"protocol":     "http",
+				"dial_timeout": fmt.Sprintf("%dms", dialTimeout),
+			},
+		}
+		if len(upstreams) > 1 || spec.LBPolicy != "" {
+			lbPolicy := strings.TrimSpace(spec.LBPolicy)
+			if lbPolicy == "" {
+				lbPolicy = "first"
+			}
+			rpHandler["load_balancing"] = map[string]any{
+				"selection_policy": map[string]any{"policy": lbPolicy},
+				"try_duration":     "5s",
+				"try_interval":     "250ms",
+			}
+		}
+		if spec.HealthCheckPath != "" {
+			interval := spec.HealthIntervalSec
+			if interval <= 0 {
+				interval = 15
+			}
+			rpHandler["health_checks"] = map[string]any{
+				"active": map[string]any{
+					"path":     spec.HealthCheckPath,
+					"interval": fmt.Sprintf("%ds", interval),
+				},
+			}
+		}
 		httpRoutes = append(httpRoutes, map[string]any{
 			"@id": spec.RouteID,
 			"match": []map[string]any{
 				{"host": spec.Domains},
 			},
-			"handle": []map[string]any{
-				{
-					"handler":   "reverse_proxy",
-					"upstreams": upstreams,
-					"transport": map[string]any{
-						"protocol":     "http",
-						"dial_timeout": fmt.Sprintf("%dms", dialTimeout),
-					},
-				},
-			},
+			"handle":   []map[string]any{rpHandler},
 			"terminal": true,
 		})
 		if spec.EnableTLS && spec.ChallengeType == "dns-01" && spec.DNSProvider != "" {
@@ -295,6 +326,9 @@ func (t *TraefikDriver) writeRouteFileLocked(spec RouteSpec) error {
 	for _, addr := range spec.UpstreamAddrs {
 		servers = append(servers, map[string]string{"url": "http://" + addr})
 	}
+	for _, addr := range spec.FailoverAddrs {
+		servers = append(servers, map[string]string{"url": "http://" + addr})
+	}
 	retries := spec.RetryAttempts
 	if retries <= 0 {
 		retries = 3
@@ -311,6 +345,19 @@ func (t *TraefikDriver) writeRouteFileLocked(spec RouteSpec) error {
 		}
 		router["tls"] = map[string]any{"certResolver": resolver}
 	}
+	lbCfg := map[string]any{
+		"servers": servers,
+	}
+	if spec.HealthCheckPath != "" {
+		interval := spec.HealthIntervalSec
+		if interval <= 0 {
+			interval = 15
+		}
+		lbCfg["healthCheck"] = map[string]any{
+			"path":     spec.HealthCheckPath,
+			"interval": fmt.Sprintf("%ds", interval),
+		}
+	}
 	doc := map[string]any{
 		"http": map[string]any{
 			"routers": map[string]any{spec.RouteID: router},
@@ -321,9 +368,7 @@ func (t *TraefikDriver) writeRouteFileLocked(spec RouteSpec) error {
 			},
 			"services": map[string]any{
 				spec.RouteID: map[string]any{
-					"loadBalancer": map[string]any{
-						"servers": servers,
-					},
+					"loadBalancer": lbCfg,
 				},
 			},
 		},
@@ -353,12 +398,54 @@ func (t *TraefikDriver) writeRouteFileLocked(spec RouteSpec) error {
 	return root.Rename(tmp, spec.RouteID+".yaml")
 }
 
+var validProxyDomainRegex = regexp.MustCompile(`^[a-zA-Z0-9*._-]+$`)
+
+var allowedLBPolicies = map[string]bool{
+	"":            true,
+	"first":       true,
+	"round_robin": true,
+	"least_conn":  true,
+	"random":      true,
+}
+
+func validateUpstreamAddr(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.ContainsAny(addr, " \t\r\n`$&|;\"'\\") {
+		return fmt.Errorf("invalid proxy upstream address %q", addr)
+	}
+	return nil
+}
+
 func validateRouteSpec(spec RouteSpec) error {
 	if err := security.ValidateName("route", spec.RouteID); err != nil {
 		return err
 	}
 	if len(spec.Domains) == 0 || len(spec.UpstreamAddrs) == 0 {
 		return fmt.Errorf("route %q requires at least one domain and one upstream address", spec.RouteID)
+	}
+	for _, d := range spec.Domains {
+		d = strings.TrimSpace(d)
+		if d == "" || !validProxyDomainRegex.MatchString(d) {
+			return fmt.Errorf("invalid proxy domain %q", d)
+		}
+	}
+	for _, addr := range spec.UpstreamAddrs {
+		if err := validateUpstreamAddr(addr); err != nil {
+			return err
+		}
+	}
+	for _, addr := range spec.FailoverAddrs {
+		if err := validateUpstreamAddr(addr); err != nil {
+			return err
+		}
+	}
+	if !allowedLBPolicies[strings.TrimSpace(spec.LBPolicy)] {
+		return fmt.Errorf("unsupported load balancing policy %q", spec.LBPolicy)
+	}
+	if hp := strings.TrimSpace(spec.HealthCheckPath); hp != "" {
+		if !strings.HasPrefix(hp, "/") || strings.ContainsAny(hp, " \t\r\n`$&|;\"'\\") {
+			return fmt.Errorf("invalid health check path %q", hp)
+		}
 	}
 	if spec.ChallengeType == "dns-01" && !AllowedDNSProviders[spec.DNSProvider] {
 		return fmt.Errorf("unsupported or unsafe ACME DNS provider %q", spec.DNSProvider)

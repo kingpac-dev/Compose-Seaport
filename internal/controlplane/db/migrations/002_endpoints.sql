@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS endpoint_groups (
     tags_json TEXT NOT NULL DEFAULT '[]',
     portainer_conn_id TEXT NOT NULL DEFAULT '',
     portainer_group_id INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
     UNIQUE(org_id, name)
 );
 
@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS endpoint_tags (
     name TEXT NOT NULL,
     portainer_conn_id TEXT NOT NULL DEFAULT '',
     portainer_tag_id INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
     UNIQUE(org_id, name)
 );
 
@@ -39,9 +39,9 @@ CREATE TABLE IF NOT EXISTS endpoints (
     portainer_conn_id TEXT NOT NULL DEFAULT '',
     portainer_endpoint_id INTEGER NOT NULL DEFAULT 0,
     snapshot_json TEXT NOT NULL DEFAULT '{}',
-    last_check_at INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    last_check_at BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_endpoints_org ON endpoints(org_id, group_name, name);
@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS endpoint_access (
     endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     role TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
+    created_at BIGINT NOT NULL,
     UNIQUE(endpoint_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS endpoint_join_links (
+    token_id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
+    created_at BIGINT NOT NULL
 );

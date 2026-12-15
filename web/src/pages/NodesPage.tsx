@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, HardDrive, Plus, Server } from 'lucide-react';
-import { apiFetch, type NodeItem, type StackItem } from '../api/client';
+import { Activity, Check, Copy, HardDrive, Plus, Server, Trash2 } from 'lucide-react';
+import { apiFetch, type BackupRunItem, type FinOpsNodeReport, type FinOpsSummary, type NodeItem, type StackItem, type TelemetryHistoryPoint } from '../api/client';
+import { copyToClipboard } from '../api/clipboard';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -13,6 +14,7 @@ export function NodesPage({ orgId }: Props) {
   const [nodeName, setNodeName] = useState('');
   const [nodeRole, setNodeRole] = useState<'runtime' | 'build' | 'hybrid'>('runtime');
   const [joinOutput, setJoinOutput] = useState<{ install_script: string; token: string } | null>(null);
+  const [copiedScript, setCopiedScript] = useState(false);
   const [telemetry, setTelemetry] = useState<{
     node_id: string;
     memory_actual: number;
@@ -27,48 +29,178 @@ export function NodesPage({ orgId }: Props) {
   const [bEndpoint, setBEndpoint] = useState('https://s3.example.com');
   const [bDBType, setBDBType] = useState('postgres');
   const [bDBSvc, setBDBSvc] = useState('app-postgres-1');
+  const [bCron, setBCron] = useState('0 2 * * *');
+  const [bRetention, setBRetention] = useState(14);
+  const [runningBackupId, setRunningBackupId] = useState('');
+  const [selectedHistoryNodeId, setSelectedHistoryNodeId] = useState('');
+  const [copiedSnippetId, setCopiedSnippetId] = useState('');
+  const [restorePlan, setRestorePlan] = useState<{
+    run_id: string;
+    stack_name: string;
+    snapshot_id: string;
+    restic_restore_cmd: string;
+    db_restore_cmd: string;
+    verify_cmd: string;
+    note: string;
+  } | null>(null);
+  const [copiedRestoreCmd, setCopiedRestoreCmd] = useState(false);
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const nodesQ = useQuery({ queryKey: ['nodes'], queryFn: () => apiFetch<NodeItem[]>('/api/v1/nodes') });
-  const stacksQ = useQuery({ queryKey: ['stacks'], queryFn: () => apiFetch<StackItem[]>('/api/v1/stacks') });
-  const backupsQ = useQuery({ queryKey: ['backups'], queryFn: () => apiFetch<Array<{ id: string; stack_id: string; schedule_cron: string; s3_bucket: string; db_type: string }>>('/api/v1/backups/configs') });
+  const orgQS = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+
+  const nodesQ = useQuery({ queryKey: ['nodes', orgId], queryFn: () => apiFetch<NodeItem[]>(`/api/v1/nodes${orgQS}`) });
+  const stacksQ = useQuery({ queryKey: ['stacks', orgId], queryFn: () => apiFetch<StackItem[]>(`/api/v1/stacks${orgQS}`) });
+  const backupsQ = useQuery({
+    queryKey: ['backups', orgId],
+    queryFn: () => apiFetch<Array<{ id: string; stack_id: string; schedule_cron: string; s3_bucket: string; db_type: string; db_service?: string; retention_days?: number }>>(`/api/v1/backups/configs${orgQS}`),
+  });
+  const backupRunsQ = useQuery({
+    queryKey: ['backup_runs', orgId],
+    queryFn: () => apiFetch<BackupRunItem[]>(`/api/v1/backups/runs${orgQS}`),
+  });
+  const finopsQ = useQuery({
+    queryKey: ['finops_recommendations', orgId],
+    queryFn: () => apiFetch<FinOpsSummary>(`/api/v1/finops/recommendations${orgQS ? `${orgQS}&days=30` : '?days=30'}`),
+    enabled: !!orgId,
+  });
+  const historyNodeId = selectedHistoryNodeId || nodesQ.data?.[0]?.id || '';
+  const historyQ = useQuery({
+    queryKey: ['telemetry_history', historyNodeId],
+    queryFn: () =>
+      apiFetch<{ node_id: string; days: number; items: TelemetryHistoryPoint[]; report: FinOpsNodeReport }>(
+        `/api/v1/nodes/${encodeURIComponent(historyNodeId)}/telemetry/history?days=30`
+      ),
+    enabled: !!historyNodeId,
+  });
 
   async function mintToken(e: React.FormEvent) {
     e.preventDefault();
-    const res = await apiFetch<typeof joinOutput>('/api/v1/nodes/tokens', {
-      method: 'POST',
-      body: JSON.stringify({ org_id: orgId, node_name: nodeName, role: nodeRole }),
-    });
-    setJoinOutput(res);
-    setNodeName('');
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<typeof joinOutput>('/api/v1/nodes/tokens', {
+        method: 'POST',
+        body: JSON.stringify({ org_id: orgId, node_name: nodeName, role: nodeRole }),
+      });
+      setJoinOutput(res);
+      setCopiedScript(false);
+      setNodeName('');
+      void nodesQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate node installer token');
+    }
+  }
+
+  async function handleCopyScript() {
+    if (!joinOutput?.install_script) return;
+    const ok = await copyToClipboard(joinOutput.install_script);
+    if (ok) {
+      setCopiedScript(true);
+      setTimeout(() => setCopiedScript(false), 2000);
+    } else {
+      setErrorMsg('Clipboard copy failed — copy the script manually.');
+    }
   }
 
   async function loadTelemetry(nodeId: string) {
-    const res = await apiFetch<typeof telemetry>(`/api/v1/nodes/${nodeId}/telemetry`);
-    setTelemetry(res);
+    setErrorMsg('');
+    setSelectedHistoryNodeId(nodeId);
+    try {
+      const res = await apiFetch<typeof telemetry>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/telemetry`);
+      setTelemetry(res);
+      void historyQ.refetch();
+      void finopsQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load node telemetry');
+    }
+  }
+
+  async function copyComposeSnippet(nodeId: string, snippet: string) {
+    const ok = await copyToClipboard(snippet);
+    if (ok) {
+      setCopiedSnippetId(nodeId);
+      setTimeout(() => setCopiedSnippetId(''), 2000);
+    } else {
+      setErrorMsg('Clipboard copy failed — copy the Compose snippet manually.');
+    }
+  }
+
+  async function loadRestorePlan(runId: string) {
+    setErrorMsg('');
+    try {
+      const plan = await apiFetch<NonNullable<typeof restorePlan>>(`/api/v1/backups/runs/${encodeURIComponent(runId)}/restore-plan`);
+      setRestorePlan(plan);
+      setCopiedRestoreCmd(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate backup restore plan');
+    }
   }
 
   async function createBackup(e: React.FormEvent) {
     e.preventDefault();
     const sid = bStackId || stacksQ.data?.[0]?.id;
-    if (!sid) return;
-    await apiFetch('/api/v1/backups/configs', {
-      method: 'POST',
-      body: JSON.stringify({
-        stack_id: sid,
-        schedule_cron: '0 2 * * *',
-        s3_endpoint: bEndpoint,
-        s3_bucket: bBucket,
-        retention_days: 14,
-        db_type: bDBType,
-        db_service: bDBSvc,
-      }),
-    });
-    void backupsQ.refetch();
+    if (!sid) {
+      setErrorMsg('Create or adopt a stack before adding a backup policy.');
+      return;
+    }
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/backups/configs', {
+        method: 'POST',
+        body: JSON.stringify({
+          stack_id: sid,
+          schedule_cron: bCron.trim() || '0 2 * * *',
+          s3_endpoint: bEndpoint.trim(),
+          s3_bucket: bBucket.trim(),
+          retention_days: Math.max(1, Number(bRetention) || 14),
+          db_type: bDBType,
+          db_service: bDBSvc.trim(),
+        }),
+      });
+      setStatusMsg('Backup policy saved.');
+      void backupsQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to create backup policy');
+    }
+  }
+
+  async function runBackupNow(id: string) {
+    setErrorMsg('');
+    setStatusMsg('');
+    setRunningBackupId(id);
+    try {
+      await apiFetch(`/api/v1/backups/${encodeURIComponent(id)}/run`, { method: 'POST' });
+      setStatusMsg('Snapshot job enqueued.');
+      void backupRunsQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to trigger backup snapshot');
+    } finally {
+      setRunningBackupId('');
+    }
+  }
+
+  async function deleteBackupConfig(id: string, bucket: string) {
+    if (!window.confirm(`Delete backup policy targeting "s3://${bucket}"?`)) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/backups/configs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      setStatusMsg('Backup policy deleted.');
+      void backupsQ.refetch();
+      void backupRunsQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete backup policy');
+    }
   }
 
   return (
     <div className="space-y-6">
       <h2 className="text-xl font-bold">{t.nodes.title}</h2>
+
+      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
+      {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
 
       <div className="seaport-card space-y-4 p-5">
         <div className="flex items-center gap-2 font-semibold"><Plus className="h-4 w-4 text-cyan-400" /> {t.nodes.addNode}</div>
@@ -83,7 +215,13 @@ export function NodesPage({ orgId }: Props) {
         </form>
         {joinOutput && (
           <div className="rounded-lg border border-cyan-500/30 bg-slate-950 p-3 text-xs">
-            <div className="mb-1 text-slate-400">Run on your Linux VPS behind NAT/Firewall (zero inbound ports required):</div>
+            <div className="mb-2 flex items-center justify-between gap-2 text-slate-400">
+              <span>Run on your Linux VPS behind NAT/Firewall (zero inbound ports required):</span>
+              <button type="button" onClick={handleCopyScript} className="seaport-btn-secondary py-1 text-[11px]">
+                {copiedScript ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedScript ? 'Copied' : 'Copy'}
+              </button>
+            </div>
             <pre className="overflow-auto font-mono text-emerald-300">{joinOutput.install_script}</pre>
           </div>
         )}
@@ -128,8 +266,106 @@ export function NodesPage({ orgId }: Props) {
       )}
 
       <div className="seaport-card space-y-4 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold">
+            <Activity className="h-4 w-4 text-emerald-400" /> FinOps 30-Day Telemetry &amp; Right-Sizing Advisor
+          </div>
+          {finopsQ.data && (
+            <span className="rounded bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-300">
+              Est. Monthly Savings: ${finopsQ.data.total_estimated_monthly_savings_usd.toFixed(2)}/mo
+            </span>
+          )}
+        </div>
+
+        {(historyQ.data?.items || []).length > 0 && (() => {
+          const pts = historyQ.data?.items || [];
+          const vals = pts.map((p) => (p.memory_actual || p.memory_current || 0) / (1024 * 1024));
+          const maxV = Math.max(...vals, 1);
+          const minV = Math.min(...vals, 0);
+          const span = Math.max(maxV - minV, 1);
+          const w = 320;
+          const h = 48;
+          const coords = vals
+            .map((v, i) => {
+              const x = vals.length === 1 ? w / 2 : (i / (vals.length - 1)) * w;
+              const y = h - 4 - ((v - minV) / span) * (h - 8);
+              return `${x.toFixed(1)},${y.toFixed(1)}`;
+            })
+            .join(' ');
+          return (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+              <div className="mb-1.5 flex items-center justify-between text-slate-400">
+                <span>Memory Trend ({pts.length} samples • node {historyQ.data?.report?.node_name || historyNodeId})</span>
+                <span className="font-mono text-cyan-300">
+                  P50 {((historyQ.data?.report?.mem_p50_bytes || 0) / (1024 * 1024)).toFixed(0)} MiB | P95 {((historyQ.data?.report?.mem_p95_bytes || 0) / (1024 * 1024)).toFixed(0)} MiB
+                </span>
+              </div>
+              <svg viewBox={`0 0 ${w} ${h}`} className="h-12 w-full overflow-visible">
+                <polyline fill="none" stroke="#22d3ee" strokeWidth="2" points={coords} />
+              </svg>
+            </div>
+          );
+        })()}
+
+        <div className="space-y-2 text-xs">
+          {(finopsQ.data?.nodes || []).map((rep) => (
+            <div key={rep.node_id} className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedHistoryNodeId(rep.node_id)}
+                    className="font-semibold text-slate-100 hover:text-cyan-300"
+                  >
+                    {rep.node_name || rep.node_id}
+                  </button>
+                  <span className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                    rep.status === 'scale_up'
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : rep.status === 'downsize'
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : rep.status === 'right_sized'
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}>
+                    {rep.status.replace('_', ' ')}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
+                  <span>P50 {(rep.mem_p50_bytes / (1024 * 1024)).toFixed(0)} MiB</span>
+                  <span>P95 {(rep.mem_p95_bytes / (1024 * 1024)).toFixed(0)} MiB</span>
+                  <span>Max {(rep.mem_max_bytes / (1024 * 1024)).toFixed(0)} MiB</span>
+                  <span>Peak CFS {rep.peak_cfs_throttle_pct.toFixed(1)}%</span>
+                  {rep.estimated_monthly_savings_usd > 0 && (
+                    <span className="text-emerald-300">-${rep.estimated_monthly_savings_usd.toFixed(2)}/mo</span>
+                  )}
+                </div>
+              </div>
+              <div className="text-slate-300">{rep.recommendation}</div>
+              {rep.compose_snippet && (
+                <div className="flex items-start justify-between gap-2 rounded border border-slate-800 bg-slate-900/70 p-2 font-mono text-[11px] text-emerald-300">
+                  <pre className="overflow-auto">{rep.compose_snippet}</pre>
+                  <button
+                    type="button"
+                    onClick={() => copyComposeSnippet(rep.node_id, rep.compose_snippet)}
+                    className="seaport-btn-secondary shrink-0 px-2 py-1 text-[10px]"
+                  >
+                    {copiedSnippetId === rep.node_id ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {copiedSnippetId === rep.node_id ? 'Copied' : 'Copy Limit'}
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+          {(finopsQ.data?.nodes || []).length === 0 && (
+            <div className="text-xs text-slate-500">No nodes registered in this organization yet.</div>
+          )}
+        </div>
+      </div>
+
+      <div className="seaport-card space-y-4 p-5">
         <div className="flex items-center gap-2 font-semibold"><HardDrive className="h-4 w-4 text-emerald-400" /> {t.nodes.backups}</div>
-        <form onSubmit={createBackup} className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-5">
+        <form onSubmit={createBackup} className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-4 lg:grid-cols-8">
           <select className="seaport-input" value={bStackId} onChange={(e) => setBStackId(e.target.value)}>
             {(stacksQ.data || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
@@ -141,21 +377,133 @@ export function NodesPage({ orgId }: Props) {
             <option value="mongodb">MongoDB (mongodump)</option>
             <option value="none">Files Only (Restic)</option>
           </select>
+          <input className="seaport-input" placeholder="DB Service" value={bDBSvc} onChange={(e) => setBDBSvc(e.target.value)} />
+          <input className="seaport-input font-mono" placeholder="0 2 * * *" value={bCron} onChange={(e) => setBCron(e.target.value)} />
+          <input
+            type="number"
+            min={1}
+            className="seaport-input"
+            placeholder="Retention (days)"
+            value={bRetention}
+            onChange={(e) => setBRetention(Number(e.target.value))}
+          />
           <button type="submit" className="seaport-btn-primary">Add Policy</button>
         </form>
         <div className="space-y-2 text-xs">
           {(backupsQ.data || []).map((b) => (
-            <div key={b.id} className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
-              <span className="font-mono">{b.db_type} → s3://{b.s3_bucket} ({b.schedule_cron})</span>
-              <button
-                type="button"
-                onClick={() => apiFetch(`/api/v1/backups/${b.id}/run`, { method: 'POST' })}
-                className="seaport-btn-secondary px-2.5 py-1 text-xs"
-              >
-                Trigger Snapshot
-              </button>
+            <div key={b.id} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
+              <span className="font-mono">
+                {b.db_type}
+                {b.db_service ? ` (${b.db_service})` : ''} → s3://{b.s3_bucket} ({b.schedule_cron}
+                {b.retention_days ? `, keep ${b.retention_days}d` : ''})
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={runningBackupId === b.id}
+                  onClick={() => runBackupNow(b.id)}
+                  className="seaport-btn-secondary px-2.5 py-1 text-xs disabled:opacity-50"
+                >
+                  {runningBackupId === b.id ? 'Starting...' : 'Trigger Snapshot'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => deleteBackupConfig(b.id, b.s3_bucket)}
+                  className="seaport-btn-secondary px-2 py-1 text-rose-300"
+                  title="Delete backup policy"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           ))}
+        </div>
+
+        <div className="border-t border-slate-800 pt-3">
+          <div className="mb-2 text-xs font-semibold uppercase text-slate-400">Backup Runs History</div>
+          {(backupRunsQ.data || []).length === 0 ? (
+            <div className="text-xs text-slate-500">No backup runs recorded yet.</div>
+          ) : (
+            <div className="max-h-56 overflow-auto text-xs">
+              <table className="w-full text-left">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="py-1.5">Status</th>
+                    <th>Kind</th>
+                    <th>Snapshot ID</th>
+                    <th>Size</th>
+                    <th>Duration</th>
+                    <th>Message</th>
+                    <th>Time</th>
+                    <th className="text-right">DR Runbook</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(backupRunsQ.data || []).map((run) => (
+                    <tr key={run.id} className="border-b border-slate-900">
+                      <td className="py-1.5">
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          run.status === 'success' || run.status === 'succeeded'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : run.status === 'failed'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-slate-800 text-cyan-300'
+                        }`}>
+                          {run.status}
+                        </span>
+                      </td>
+                      <td className="font-mono text-slate-300">{run.kind}</td>
+                      <td className="font-mono text-slate-400">{run.snapshot_id || '-'}</td>
+                      <td className="text-slate-400">{(run.size_bytes / 1024).toFixed(1)} KB</td>
+                      <td className="text-slate-400">{run.duration_ms} ms</td>
+                      <td className="max-w-xs truncate text-slate-400">{run.message || '-'}</td>
+                      <td className="text-slate-500">{run.created_at ? new Date(run.created_at).toLocaleString() : '-'}</td>
+                      <td className="py-1 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void loadRestorePlan(run.id)}
+                          className="seaport-btn-secondary px-2 py-0.5 text-[10px] text-cyan-300"
+                        >
+                          Restore Plan
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {restorePlan && (
+            <div className="mt-3 space-y-2 rounded-lg border border-cyan-500/30 bg-slate-950 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-cyan-300">
+                  Disaster Recovery Runbook: {restorePlan.stack_name} ({restorePlan.snapshot_id})
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const script = `${restorePlan.restic_restore_cmd}\n${restorePlan.db_restore_cmd}\n${restorePlan.verify_cmd}`;
+                      const ok = await copyToClipboard(script);
+                      if (ok) {
+                        setCopiedRestoreCmd(true);
+                        setTimeout(() => setCopiedRestoreCmd(false), 2000);
+                      }
+                    }}
+                    className="seaport-btn-secondary py-1 text-[10px]"
+                  >
+                    {copiedRestoreCmd ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {copiedRestoreCmd ? 'Copied' : 'Copy Commands'}
+                  </button>
+                  <button type="button" onClick={() => setRestorePlan(null)} className="text-slate-400 hover:text-slate-200">Close</button>
+                </div>
+              </div>
+              <pre className="overflow-auto font-mono text-[11px] text-emerald-300">
+                {`${restorePlan.restic_restore_cmd}\n${restorePlan.db_restore_cmd}\n${restorePlan.verify_cmd}`}
+              </pre>
+              <div className="text-[11px] text-slate-400">{restorePlan.note}</div>
+            </div>
+          )}
         </div>
       </div>
     </div>

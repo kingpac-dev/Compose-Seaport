@@ -8,6 +8,7 @@ export const en = {
     projects: 'Projects & PaaS',
     nodes: 'Nodes & Backups',
     endpoints: 'Environments',
+    registries: 'Registries',
     portainer: 'Portainer Bridge',
     templates: 'Templates',
     settings: 'Governance & Settings',
@@ -33,14 +34,18 @@ export const en = {
   },
   dashboard: {
     title: 'Control Plane Overview',
-    stacksCount: 'Managed Stacks',
+    stacksCount: 'Stacks Detected',
     nodesOnline: 'Nodes Online',
     containersCount: 'Containers',
+    imagesCount: 'Images',
+    volumesCount: 'Volumes',
+    networksCount: 'Networks',
     queuedJobs: 'Recent Jobs',
     cliDiscovery: 'CLI & Disk Stack Discovery',
     cliDiscoveryDesc: 'Adopt existing Docker Compose stacks running on host without Limited Control lock-in.',
-    scanBtn: 'Scan Host',
+    scanBtn: 'Refresh Scan',
     adoptBtn: 'Adopt File-First',
+    adoptAllBtn: 'Adopt All',
   },
   stacks: {
     title: 'File-First Stacks (/opt/stacks)',
@@ -127,6 +132,11 @@ export const en = {
     copyCommand: 'Copy command',
     copied: 'Copied!',
     moreSettings: 'More settings',
+  },
+  registries: {
+    title: 'Private Container Registries',
+    subtitle: 'Manage Docker Hub, GHCR, Harbor, GitLab, AWS ECR, and custom OCI credentials sealed in Envelope Vault.',
+    addBtn: 'Add Registry',
   },
 };
 

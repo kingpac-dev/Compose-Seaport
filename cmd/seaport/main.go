@@ -2,17 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	agentclient "github.com/kingpac-dev/compose-seaport/internal/agent/client"
-	"github.com/kingpac-dev/compose-seaport/internal/agent/composeclient"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/engine"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/proxy"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/api"
@@ -61,6 +62,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("init vault: %v", err)
 	}
+	if err := vaultSvc.PreloadRedactor(ctx); err != nil {
+		log.Printf("warning: preload secret redactor: %v", err)
+	}
 
 	jobQueue, err := queue.NewQueue(ctx, store, queue.Config{
 		PollInterval:         250 * time.Millisecond,
@@ -103,51 +107,23 @@ func main() {
 	bridgeSvc := bridge.NewService(store, vaultSvc, cfg.AllowPrivateURLs)
 
 	srv := api.NewServer(cfg, store, authSvc, orgSvc, vaultSvc, jobQueue, hub, gitSvc, auditSvc, bridgeSvc, localAgent)
+	srv.LoadPersistedOIDC(ctx)
+	if err := srv.ReloadProxyRoutes(ctx); err != nil {
+		log.Printf("warning: replay saved proxy routes: %v", err)
+	}
 
-	// Start background job workers
+	// Start background job workers & backup cron scheduler
 	go func() {
-		_ = jobQueue.StartWorkers(ctx, func(wctx context.Context, job *queue.Job) error {
-			var p struct {
-				StackID string `json:"stack_id"`
-				Action  string `json:"action"`
-			}
-			_ = json.Unmarshal(job.Payload, &p)
-			if p.StackID == "" {
-				return nil
-			}
-			st, err := store.GetStack(wctx, p.StackID)
-			if err != nil {
-				return err
-			}
-			opts := composeclient.DeployOptions{
-				StackDir:    st.DiskPath,
-				ProjectName: st.Name,
-			}
-			switch p.Action {
-			case "up":
-				err = localAgent.Compose.Up(wctx, opts, nil)
-				if err == nil {
-					st.Status = "running"
-					_ = store.UpsertStack(wctx, st)
-				}
-				return err
-			case "down":
-				err = localAgent.Compose.Down(wctx, opts, false)
-				if err == nil {
-					st.Status = "stopped"
-					_ = store.UpsertStack(wctx, st)
-				}
-				return err
-			case "pull":
-				return localAgent.Compose.Pull(wctx, opts, nil)
-			default:
-				return nil
-			}
-		})
+		if werr := jobQueue.StartWorkers(ctx, srv.ExecuteJob); werr != nil && ctx.Err() == nil {
+			log.Printf("job queue worker error: %v", werr)
+		}
 	}()
+	go srv.StartBackupScheduler(ctx)
 
-	// Start Outbound mTLS + yamux Tunnel Hub
+	// Configure SANs & Start Outbound mTLS + yamux Tunnel Hub
 	if cfg.TunnelAddr != "" {
+		dnsSANs, ipSANs := collectTunnelSANs(cfg.PublicURL, os.Getenv("SEAPORT_TUNNEL_SANS"))
+		hub.SetServerSANs(dnsSANs, ipSANs)
 		go func() {
 			log.Printf("Outbound mTLS+yamux Tunnel Hub listening on %s", cfg.TunnelAddr)
 			if err := hub.ListenAndServe(ctx, cfg.TunnelAddr); err != nil && ctx.Err() == nil {
@@ -173,4 +149,39 @@ func main() {
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http server failed: %v", err)
 	}
+}
+
+func collectTunnelSANs(publicURL, extraEnv string) ([]string, []net.IP) {
+	dns := []string{"localhost", "seaport"}
+	ips := []net.IP{net.ParseIP("127.0.0.1")}
+	addHostOrIP := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if ip := net.ParseIP(raw); ip != nil {
+			ips = append(ips, ip)
+		} else {
+			dns = append(dns, raw)
+		}
+	}
+	if u, err := url.Parse(publicURL); err == nil && u.Hostname() != "" {
+		addHostOrIP(u.Hostname())
+	}
+	if hn, err := os.Hostname(); err == nil && hn != "" {
+		addHostOrIP(hn)
+	}
+	for _, entry := range strings.Split(extraEnv, ",") {
+		addHostOrIP(entry)
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+				if ip4 := ipnet.IP.To4(); ip4 != nil {
+					ips = append(ips, ip4)
+				}
+			}
+		}
+	}
+	return dns, ips
 }

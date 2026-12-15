@@ -452,3 +452,82 @@ restic -r s3:https://s3.example.com/seaport-backups restore latest --target /tmp
 # กู้คืนฐานข้อมูล PostgreSQL จาก Logical Dump
 docker exec -i <postgres-container> pg_restore -U seaport -d app --clean --if-exists < /tmp/restore-verify/prod.dump
 ```
+
+---
+
+## 7. ฟีเจอร์ Day-2 Operations เพิ่มเติมใน Compose Seaport v1.1
+
+1. **Private Container Registries (`/registries`) + Authenticated Pulls:**
+   - รองรับ Docker Hub, GHCR, Harbor, GitLab Registry, AWS ECR และ Custom OCI v2 พร้อมเข้ารหัสรหัสผ่าน/PAT ด้วย AES-256-GCM Vault (`POST /api/v1/registries/{id}/test` เพื่อทดสอบการเชื่อมต่อและ Bearer Auth)
+   - เมื่อสั่ง Pull อิมเมจจากแท็บ **Docker Resources -> Images** ระบบจะแนบ credentials ของ Registry ที่ตรงกับโฮสต์ให้โดยอัตโนมัติ
+2. **Container Inspect, Live Stats (3s) และ Prune Unused:**
+   - ในหน้า **Docker Resources** สามารถกดปุ่ม **Stats** (รีเฟรชอัตโนมัติทุก 3 วินาที), **Inspect JSON** (คัดลอกโครงสร้าง Config/Mounts/Network ได้ทันที) และ **Prune Unused** สำหรับลบ Containers, Images, Volumes หรือ Networks ที่ไม่ใช้งานในคลิกเดียว
+3. **Zone 3 Dedicated Build Agent (`seaport-builder`) & Deployment History:**
+   - โหนด `seaport-builder` ใน `deploy/production-cluster/compose.build-node.yaml` รองรับการเชื่อมต่อ Outbound mTLS + yamux ด้วย `SEAPORT_CONTROL_URL` + `SEAPORT_JOIN_TOKEN`
+   - ในแท็บ **Deployments & Builds** ของหน้า **Stacks & IDE** สามารถสั่ง Build ผ่าน `Dockerfile (buildx)`, `Railpack` หรือ `Compose Build` พร้อมทำ Trivy/Grype CVE Scan และดูประวัติ Deployments + Logs ย้อนหลังได้ทั้งหมด
+4. **Automated Backup Cron Scheduler & GitOps Sync/Delete:**
+   - Control Plane รัน Cron Scheduler อัตโนมัติทุกนาทีตามตาราง `schedule_cron` ใน **Nodes & Backups** และลบ Policy ได้อย่างปลอดภัย
+   - ในหน้า **Projects & PaaS -> GitOps Webhooks** สามารถกด **Sync** เพื่อ Clone/Pull โค้ดจาก Repository และเขียนไฟล์ Compose ที่อนุญาตเข้าสู่ `/opt/stacks` ผ่าน `os.OpenRoot` ได้ทันทีโดยไม่ต้องรอ Webhook
+
+---
+
+## 8. ฟีเจอร์ Enterprise & AI Operations เพิ่มเติมใน Compose Seaport v1.2
+
+1. **Native Kubernetes / K3s Workload Management (`/endpoints` -> `/resources`):**
+   - รองรับทั้ง **Direct Kubernetes API (`kubernetes_api`)** ที่เก็บ TLS certs ใน Envelope Vault และ **Portainer Kubernetes Proxy**
+   - ในหน้า **Docker / K8s Resources** เมื่อเลือก Endpoint ประเภท Kubernetes/K3s สามารถสลับแท็บ **Pods**, **Deployments**, **Namespaces**, กรองตาม Namespace, ดู **Pod Logs** แบบ Redacted และสั่ง **Restart / Delete Pod** ได้ทันที
+2. **Docker Events Feed, Host Log-Driver Audit และ Container Archive Upload:**
+   - แท็บ **Events** ในหน้า **Docker Resources** แสดงเหตุการณ์ของ Docker Engine ย้อนหลัง 60 นาทีล่าสุดแบบเรียลไทม์ (`GET /api/v1/resources/events`)
+   - แท็บ **Host Audit** ตรวจสอบ Host Summary และ Log-Driver / `max-size` ของทุก Container เพื่อป้องกันปัญหาดิสก์เต็มจาก Unbounded JSON-File Logs (`GET /api/v1/resources/host-audit`)
+   - ใน **Archive File Browser** สามารถอัปโหลด/เขียนไฟล์คอนฟิกเข้าสู่โฟลเดอร์ของ Container ผ่าน `POST /api/v1/resources/containers/{id}/files` พร้อมตรวจสอบชื่อไฟล์ป้องกัน Path Traversal
+3. **AI-Assisted Failure Diagnostics พร้อม Privacy Secret Redaction:**
+   - ตั้งค่า **AI-Assisted Failure Diagnostics** ในหน้า **Governance & Settings** เพื่อเลือกโหมด **Deterministic Only (Offline)**, **Ollama (Local / Private LAN)** หรือ **OpenAI-Compatible API** โดยเก็บ API Key ใน AES-256-GCM Envelope Vault
+   - ปุ่ม **Smart Diagnose** ในหน้า **Stacks & IDE** และ **Diagnose Logs** ในหน้า **Docker Resources** จะตรวจจับ Signature ความผิดพลาดอัตโนมัติ (เช่น `OOMKilled` Exit 137, Port Conflict, Pull Error, `:latest` tag, Missing Healthcheck) พร้อม **Redact ความลับทั้งหมดจาก Vault ก่อนส่งออกไปยัง LLM ภายนอกเสมอ** และยังคงให้ผลวิเคราะห์ Deterministic ครบถ้วนแม้ LLM ออฟไลน์
+
+---
+
+## 9. ฟีเจอร์ FinOps, Geo-Failover Proxy และ OpenTofu IaC ใน Compose Seaport v1.3
+
+1. **FinOps 30-Day Telemetry History & Right-Sizing Advisor (`/nodes` -> `/api/v1/finops/recommendations`):**
+   - ระบบเก็บประวัติ Cgroups v2 และ Disk Telemetry ของทุกโหนดไว้ในฐานข้อมูลย้อนหลัง 30 วัน (`GET /api/v1/nodes/{id}/telemetry/history?days=30`) พร้อม Sampler อัตโนมัติทุก 5 นาทีสำหรับโหนดที่ออนไลน์
+   - คำนวณ P50/P95/Max Memory, Peak CPU CFS Throttling และ Shmem Ratio เพื่อแนะนำการ `scale_up`, `downsize` หรือ `right_sized` พร้อมประเมินค่าใช้จ่ายที่ประหยัดได้ต่อเดือน และปุ่ม Copy ค่า `deploy.resources.limits.memory` สำหรับไฟล์ Compose
+2. **Prometheus Native Metrics Endpoint (`GET /api/v1/metrics`):**
+   - ส่งออก Metrics ในรูปแบบ Prometheus OpenMetrics (`seaport_nodes_total`, `seaport_nodes_online`, `seaport_stacks_total`, `seaport_jobs_total`, `seaport_node_memory_actual_bytes`, `seaport_node_shmem_ratio_pct`, `seaport_node_cfs_throttle_pct`) โดยจำกัดสิทธิ์เฉพาะ `superadmin` หรือ `org_admin`
+3. **Multi-Region Geo-Routing & Active Health-Check Failover Proxy (`/projects`):**
+   - ฟอร์ม **Reverse Proxy & Auto-TLS** รองรับ **Geo Region**, **Load Balancing Policy** (`first`, `round_robin`, `least_conn`), **Active Health Probe Path** (เช่น `/healthz`) และ **Failover Upstreams** ทั้งบน Caddy v2 Admin JSON และ Traefik v3 Dynamic YAML
+4. **Kubernetes Deployment Scaling (`/resources`):**
+   - ในแท็บ **Deployments** ของ Endpoint ประเภท Kubernetes/K3s สามารถปรับจำนวน **Replicas (0–100)** แบบ Live ผ่าน `PATCH /api/v1/endpoints/{id}/k8s/deployments/{namespace}/{name}/scale` ได้ทันทีทั้งโหมด Direct K8s API และ Portainer Proxy
+5. **OpenTofu / Terraform HCL Exporter (`/settings` -> `/api/v1/iac/export`):**
+   - ส่งออกโครงสร้าง Organization, Projects, Environments, Endpoints, Registries และ Geo-Failover Proxy Routes เป็นไฟล์ `.tf` พร้อมใช้งาน **โดยแทนที่ความลับด้วย Sensitive Variables (`var.*`) อัตโนมัติ ไม่ส่งออก Secret จาก Vault เป็นตัวอักษรปกติ**
+
+---
+
+## 10. ฟีเจอร์ Governance, Automation Tokens และ Revision History ใน Compose Seaport v1.4
+
+1. **Scoped Personal Access Tokens (`spt_pat_`) (`/settings` -> `/api/v1/tokens`):**
+   - ออก API Token สำหรับ CI/CD, Prometheus Scraper และ OpenTofu พร้อมเลือก Scope ได้ 3 ระดับ: `full`, `read_only` (อ่านได้อย่างเดียว), และ `metrics_only` (เข้าถึงเฉพาะ `GET /api/v1/metrics` และ `/api/v1/health`) โดยเก็บเฉพาะ SHA-256 Hash ในฐานข้อมูล และแสดง Plaintext Token เพียงครั้งเดียวตอนสร้าง
+2. **Stack Compose Revision History & 1-Click Rollback (`/stacks` -> Tab `Revisions`):**
+   - ทุกครั้งที่สร้างหรือบันทึก Stack ระบบจะเก็บ Snapshot พร้อมเข้ารหัส `.env` ใน Envelope Vault สูงสุด 50 เวอร์ชัน และกด **Restore Revision** เพื่อย้อนกลับไปยังเวอร์ชันก่อนหน้าผ่าน `os.OpenRoot` ได้ในคลิกเดียว
+3. **Self-Service Password Change, Admin User Delete & Notification Ping (`/settings`):**
+   - ผู้ใช้งานเปลี่ยนรหัสผ่านเองได้ผ่าน **Account Security — Change My Password** (`POST /api/v1/auth/change-password`)
+   - Superadmin ลบผู้ใช้ส่วนเกินอย่างปลอดภัย (ระบบป้องกันการลบตัวเองและ Superadmin คนสุดท้าย) และกดปุ่ม **Test** บน Notification Channel เพื่อทดสอบส่ง Webhook ทันที
+4. **Immutable Audit Filter & Safe CSV Export (`/settings`):**
+   - กรอง Audit Logs ตาม Action และกด **Export CSV** (`GET /api/v1/audit?format=csv`) ซึ่งมีเกราะป้องกัน CSV Formula Injection อัตโนมัติ
+
+---
+
+## 11. ฟีเจอร์ Security Hardening, Custom Blueprints และ DR Runbooks ใน Compose Seaport v1.5
+
+1. **OWASP HTTP Security Headers & Login Brute-Force Rate Limiter:**
+   - ทุก HTTP Response แนบ `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy` และ `Strict-Transport-Security` (เมื่อเชื่อมผ่าน HTTPS)
+   - `/api/v1/auth/login` จำกัดการล็อกอินผิดพลาด 10 ครั้งต่อ 5 นาทีต่อ IP/Email (ตอบกลับ `HTTP 429` พร้อม `Retry-After`)
+2. **Persistent Custom App Blueprints Library (`/templates` -> `/api/v1/templates/custom`):**
+   - บันทึก YAML Blueprint ใช้ซ้ำภายใน Organization (ดึงตัวแปร `${VAR:-default}` ให้อัตโนมัติและตรวจสอบ Bind-Mount Security ก่อนบันทึก) เพื่อนำมา Deploy ได้ทันที
+3. **One-Click Job Retry & Disaster Recovery Restore Runbooks:**
+   - งานที่ `failed` หรือ `cancelled` ใน Job Queue สามารถกด **Retry** (`POST /api/v1/jobs/{id}/retry`) เพื่อส่งกลับเข้าคิวได้ทันที
+   - ในตาราง Backup Runs History สามารถกด **Restore Plan** (`GET /api/v1/backups/runs/{id}/restore-plan`) เพื่อสร้างคำสั่ง `restic restore` และ Logical DB Restore ลง `/tmp` อย่างปลอดภัยพร้อมคัดลอกใช้งานได้ทันที
+
+
+
+
+

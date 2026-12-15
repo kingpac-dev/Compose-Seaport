@@ -3,6 +3,7 @@ package audit
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -36,7 +37,15 @@ func NewService(store *db.DB, allowPrivateURLs bool) *Service {
 	return &Service{
 		store:            store,
 		allowPrivateURLs: allowPrivateURLs,
-		httpClient:       &http.Client{Timeout: 5 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("stopped after 5 redirects")
+				}
+				return security.ValidateExternalURL(req.URL.String(), allowPrivateURLs)
+			},
+		},
 	}
 }
 
@@ -90,14 +99,34 @@ func (s *Service) Record(ctx context.Context, entry types.AuditLog) error {
 }
 
 func (s *Service) ListLogs(ctx context.Context, orgID string, limit int) ([]types.AuditLog, error) {
+	return s.ListLogsFiltered(ctx, orgID, "", "", limit)
+}
+
+// ListLogsFiltered returns immutable audit logs optionally filtered by action prefix and resource_type.
+func (s *Service) ListLogsFiltered(ctx context.Context, orgID, actionFilter, resourceFilter string, limit int) ([]types.AuditLog, error) {
 	if limit <= 0 {
 		limit = 100
 	}
+	if limit > 1000 {
+		limit = 1000
+	}
 	q := `SELECT id, org_id, actor_user_id, actor_email, actor_ip, action, resource_type, resource_id, diff_text, created_at FROM audit_logs`
+	var clauses []string
 	var args []any
 	if orgID != "" {
-		q += ` WHERE org_id = ?`
+		clauses = append(clauses, `org_id = ?`)
 		args = append(args, orgID)
+	}
+	if af := strings.TrimSpace(actionFilter); af != "" {
+		clauses = append(clauses, `LOWER(action) LIKE ?`)
+		args = append(args, "%"+strings.ToLower(af)+"%")
+	}
+	if rf := strings.TrimSpace(resourceFilter); rf != "" {
+		clauses = append(clauses, `resource_type = ?`)
+		args = append(args, rf)
+	}
+	if len(clauses) > 0 {
+		q += ` WHERE ` + strings.Join(clauses, ` AND `)
 	}
 	q += ` ORDER BY created_at DESC LIMIT ?`
 	args = append(args, limit)
@@ -106,7 +135,7 @@ func (s *Service) ListLogs(ctx context.Context, orgID string, limit int) ([]type
 		return nil, err
 	}
 	defer rows.Close()
-	var out []types.AuditLog
+	out := []types.AuditLog{}
 	for rows.Next() {
 		var a types.AuditLog
 		if err := rows.Scan(&a.ID, &a.OrgID, &a.ActorUserID, &a.ActorEmail, &a.ActorIP, &a.Action, &a.ResourceType, &a.ResourceID, &a.DiffText, &a.CreatedAt); err != nil {
@@ -146,7 +175,7 @@ func (s *Service) ListChannels(ctx context.Context, orgID string) ([]Notificatio
 		return nil, err
 	}
 	defer rows.Close()
-	var out []NotificationChannel
+	out := []NotificationChannel{}
 	for rows.Next() {
 		var ch NotificationChannel
 		var en int
@@ -164,6 +193,57 @@ func (s *Service) DeleteChannel(ctx context.Context, orgID, id string) error {
 	return err
 }
 
+func buildNotificationPayload(kind, title, message string) any {
+	switch kind {
+	case "slack":
+		return map[string]string{"text": fmt.Sprintf("*%s*\n%s", title, message)}
+	case "discord":
+		return map[string]string{"content": fmt.Sprintf("**%s**\n%s", title, message)}
+	case "telegram":
+		return map[string]string{"text": fmt.Sprintf("%s\n%s", title, message)}
+	default:
+		return map[string]string{"event": title, "message": message}
+	}
+}
+
+func (s *Service) sendToChannel(ctx context.Context, ch NotificationChannel, title, message string) error {
+	if err := security.ValidateExternalURL(ch.TargetURL, s.allowPrivateURLs); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(buildNotificationPayload(ch.Kind, title, message))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ch.TargetURL, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// TestChannel delivers a synthetic test ping to a saved notification channel after SSRF check.
+func (s *Service) TestChannel(ctx context.Context, orgID, channelID string) error {
+	var ch NotificationChannel
+	var en int
+	err := s.store.QueryRow(ctx,
+		`SELECT id, org_id, kind, name, target_url, enabled, created_at FROM notification_channels WHERE id = ? AND org_id = ?`,
+		channelID, orgID,
+	).Scan(&ch.ID, &ch.OrgID, &ch.Kind, &ch.Name, &ch.TargetURL, &en, &ch.CreatedAt)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("notification channel not found")
+		}
+		return err
+	}
+	return s.sendToChannel(ctx, ch, "Compose Seaport Alert Test", fmt.Sprintf("Test ping from channel %q.", ch.Name))
+}
+
 // DispatchNotification sends alerts to all enabled channels for orgID after SSRF validation.
 func (s *Service) DispatchNotification(ctx context.Context, orgID, title, message string) {
 	channels, err := s.ListChannels(ctx, orgID)
@@ -174,29 +254,6 @@ func (s *Service) DispatchNotification(ctx context.Context, orgID, title, messag
 		if !ch.Enabled {
 			continue
 		}
-		if err := security.ValidateExternalURL(ch.TargetURL, s.allowPrivateURLs); err != nil {
-			continue
-		}
-		var payload any
-		switch ch.Kind {
-		case "slack":
-			payload = map[string]string{"text": fmt.Sprintf("*%s*\n%s", title, message)}
-		case "discord":
-			payload = map[string]string{"content": fmt.Sprintf("**%s**\n%s", title, message)}
-		case "telegram":
-			payload = map[string]string{"text": fmt.Sprintf("%s\n%s", title, message)}
-		default:
-			payload = map[string]string{"event": title, "message": message}
-		}
-		b, _ := json.Marshal(payload)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ch.TargetURL, bytes.NewReader(b))
-		if err != nil {
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := s.httpClient.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
+		_ = s.sendToChannel(ctx, ch, title, message)
 	}
 }

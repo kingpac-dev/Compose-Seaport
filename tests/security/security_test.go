@@ -216,3 +216,51 @@ func TestCWE639CrossTenantIDORBlocked(t *testing.T) {
 		t.Fatalf("CRITICAL IDOR (CWE-639): Alice from Org A was authorized to access Stack B in Org B!")
 	}
 }
+
+func TestRelativeDotDotBindMountAndComposeSecurity(t *testing.T) {
+	traversalMounts := []string{
+		"../etc/passwd:/mnt/p:ro",
+		"./safe/../../etc/shadow:/mnt/s",
+		`..\secret:/app/sec`,
+	}
+	for _, m := range traversalMounts {
+		if err := security.ValidateBindMounts([]string{m}, false); err == nil {
+			t.Errorf("ValidateBindMounts failed to block relative .. traversal %q", m)
+		}
+	}
+
+	riskyCompose := `services:
+  pwn:
+    image: alpine:3.20
+    privileged: true
+    network_mode: host
+    volumes:
+      - ../escape:/host
+      - /var/run/docker.sock:/var/run/docker.sock
+`
+	risks, err := security.ExtractComposeSecurityRisks(riskyCompose)
+	if err != nil {
+		t.Fatalf("ExtractComposeSecurityRisks failed: %v", err)
+	}
+	if len(risks.PrivilegedServices) == 0 {
+		t.Fatalf("expected privileged service detected in %+v", risks)
+	}
+	if err := security.ValidateComposeSecurity(riskyCompose, false); err == nil {
+		t.Fatalf("expected non-superadmin ValidateComposeSecurity to reject privileged/host/bind mount bypass")
+	}
+	if err := security.ValidateComposeSecurity(riskyCompose, true); err != nil {
+		t.Fatalf("superadmin should be allowed explicit privileged compose, got: %v", err)
+	}
+}
+
+func TestSecretRedactorLongestFirstAndExternalURL(t *testing.T) {
+	redactor := security.NewSecretRedactor("secret", "secret_longer_token")
+	out := redactor.Redact("token=secret_longer_token short=secret")
+	if strings.Contains(out, "_longer_token") || strings.Contains(out, "secret") {
+		t.Fatalf("expected longest-first redaction to scrub entire token without partial leak, got: %q", out)
+	}
+
+	if err := security.ValidateExternalURL("http://nonexistent.invalid.example/hook", false); err == nil {
+		t.Fatalf("expected ValidateExternalURL to fail closed on unresolvable host")
+	}
+}

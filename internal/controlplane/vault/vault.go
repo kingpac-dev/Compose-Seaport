@@ -136,19 +136,46 @@ func (v *Vault) SetSecret(ctx context.Context, orgID, scopeType, scopeID, keyNam
 		return nil, fmt.Errorf("encrypt secret: %w", err)
 	}
 	v.redactor.Add(plaintext)
+	now := db.NowMillis()
+
+	var existingOrg string
+	var existingID string
+	err = v.store.QueryRow(ctx,
+		`SELECT id, org_id FROM secrets WHERE scope_type = ? AND scope_id = ? AND key_name = ?`,
+		scopeType, scopeID, keyName,
+	).Scan(&existingID, &existingOrg)
+	if err == nil {
+		if existingOrg != orgID {
+			return nil, fmt.Errorf("secret scope belongs to another organization")
+		}
+		_, err = v.store.Exec(ctx,
+			`UPDATE secrets SET encrypted_dek = ?, nonce = ?, ciphertext = ?, key_version = ?, updated_at = ? WHERE id = ?`,
+			packedDEK, nonce, ciphertext, keyVer, now, existingID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("update secret: %w", err)
+		}
+		return &SecretItem{
+			ID:         existingID,
+			OrgID:      orgID,
+			ScopeType:  scopeType,
+			ScopeID:    scopeID,
+			KeyName:    keyName,
+			KeyVersion: keyVer,
+			UpdatedAt:  now,
+		}, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("lookup secret: %w", err)
+	}
 
 	id := db.NewID()
-	now := db.NowMillis()
 	_, err = v.store.Exec(ctx,
 		`INSERT INTO secrets (id, org_id, scope_type, scope_id, key_name, encrypted_dek, nonce, ciphertext, key_version, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(scope_type, scope_id, key_name) DO UPDATE SET
-		 encrypted_dek = excluded.encrypted_dek, nonce = excluded.nonce, ciphertext = excluded.ciphertext,
-		 key_version = excluded.key_version, updated_at = excluded.updated_at`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, orgID, scopeType, scopeID, keyName, packedDEK, nonce, ciphertext, keyVer, now,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("upsert secret: %w", err)
+		return nil, fmt.Errorf("insert secret: %w", err)
 	}
 	return &SecretItem{
 		ID:         id,
@@ -175,7 +202,7 @@ func (v *Vault) ListSecrets(ctx context.Context, orgID, scopeType, scopeID strin
 		return nil, err
 	}
 	defer rows.Close()
-	var out []SecretItem
+	out := []SecretItem{}
 	for rows.Next() {
 		var it SecretItem
 		if err := rows.Scan(&it.ID, &it.OrgID, &it.ScopeType, &it.ScopeID, &it.KeyName, &it.KeyVersion, &it.UpdatedAt); err != nil {
@@ -215,8 +242,8 @@ func (v *Vault) ResolveScopedEnv(ctx context.Context, orgID, projectID, envID, s
 			continue
 		}
 		rows, err := v.store.Query(ctx,
-			`SELECT key_name, encrypted_dek, nonce, ciphertext FROM secrets WHERE scope_type = ? AND scope_id = ?`,
-			layer.scopeType, layer.scopeID,
+			`SELECT key_name, encrypted_dek, nonce, ciphertext FROM secrets WHERE org_id = ? AND scope_type = ? AND scope_id = ?`,
+			orgID, layer.scopeType, layer.scopeID,
 		)
 		if err != nil {
 			return nil, err
@@ -239,6 +266,58 @@ func (v *Vault) ResolveScopedEnv(ctx context.Context, orgID, projectID, envID, s
 		_ = rows.Close()
 	}
 	return resolved, nil
+}
+
+// PreloadRedactor loads all encrypted secrets at startup so log redaction remains active after restarts.
+func (v *Vault) PreloadRedactor(ctx context.Context) error {
+	rows, err := v.store.Query(ctx, `SELECT encrypted_dek, nonce, ciphertext FROM secrets`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var packedDEK, nonce, ct []byte
+		if err := rows.Scan(&packedDEK, &nonce, &ct); err != nil {
+			continue
+		}
+		if plain, derr := v.decryptPacked(packedDEK, nonce, ct); derr == nil && plain != "" {
+			v.redactor.Add(plain)
+		}
+	}
+	return rows.Err()
+}
+
+// SealString encrypts a platform-level setting string (e.g. OIDC client_secret) under MasterKEK.
+func (v *Vault) SealString(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	nonce, ct, err := sealGCM(v.masterKEK, []byte(plaintext))
+	if err != nil {
+		return "", err
+	}
+	packed := append(append([]byte{}, nonce...), ct...)
+	return fmt.Sprintf("gcm:%x", packed), nil
+}
+
+// OpenString decrypts a platform-level setting sealed by SealString.
+func (v *Vault) OpenString(sealed string) (string, error) {
+	if sealed == "" {
+		return "", nil
+	}
+	const prefix = "gcm:"
+	if len(sealed) <= len(prefix) || sealed[:len(prefix)] != prefix {
+		return "", fmt.Errorf("invalid sealed format")
+	}
+	var packed []byte
+	if _, err := fmt.Sscanf(sealed[len(prefix):], "%x", &packed); err != nil || len(packed) <= 12 {
+		return "", fmt.Errorf("decode sealed value: %w", err)
+	}
+	plain, err := openGCM(v.masterKEK, packed[:12], packed[12:])
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
 }
 
 // DeleteSecret removes a secret entry.

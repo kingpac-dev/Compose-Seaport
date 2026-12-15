@@ -22,20 +22,25 @@ import (
 // or reads raw lines when Tty: true, redacts any registered secrets, and emits structured LogEvents.
 func DemuxLogs(ctx context.Context, src io.Reader, hasTTY bool, redactor *security.SecretRedactor, emit func(rpc.LogEvent)) error {
 	var seq atomic.Int64
+	var emitMu sync.Mutex
 	emitLine := func(streamName, line string) {
 		if redactor != nil {
 			line = redactor.Redact(line)
 		}
-		emit(rpc.LogEvent{
+		ev := rpc.LogEvent{
 			SeqID:     seq.Add(1),
 			Stream:    streamName,
 			Line:      line,
 			Timestamp: time.Now().UnixMilli(),
-		})
+		}
+		emitMu.Lock()
+		emit(ev)
+		emitMu.Unlock()
 	}
 
 	if hasTTY {
 		sc := bufio.NewScanner(src)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			select {
 			case <-ctx.Done():
@@ -55,6 +60,7 @@ func DemuxLogs(ctx context.Context, src io.Reader, hasTTY bool, redactor *securi
 	readPipe := func(streamName string, r io.Reader) {
 		defer wg.Done()
 		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			emitLine(streamName, sc.Text())
 		}
@@ -159,10 +165,19 @@ func (b *LogBroker) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	for _, ev := range replay {
 		writeEv(ev)
 	}
+	if len(replay) == 0 {
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		flusher.Flush()
+	}
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
 		case ev := <-ch:
 			writeEv(ev)
 		}
@@ -171,8 +186,12 @@ func (b *LogBroker) ServeSSE(w http.ResponseWriter, r *http.Request) {
 
 // BridgeWebSocketPTY bridges a browser @xterm/xterm WebSocket with an interactive container PTY.
 // Binary protocol: 0x00 + raw stdin/stdout, 0x01 + JSON {"cols": N, "rows": M}.
-func BridgeWebSocketPTY(ctx context.Context, w http.ResponseWriter, r *http.Request, pty io.ReadWriteCloser, onResize func(cols, rows uint) error) error {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+func BridgeWebSocketPTY(ctx context.Context, w http.ResponseWriter, r *http.Request, pty io.ReadWriteCloser, onResize func(cols, rows uint) error, originPatterns ...string) error {
+	var opts *websocket.AcceptOptions
+	if len(originPatterns) > 0 {
+		opts = &websocket.AcceptOptions{OriginPatterns: originPatterns}
+	}
+	conn, err := websocket.Accept(w, r, opts)
 	if err != nil {
 		return err
 	}

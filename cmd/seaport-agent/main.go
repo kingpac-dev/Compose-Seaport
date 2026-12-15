@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -87,6 +89,7 @@ func loadOrEnroll(ctx context.Context, dataDir, controlURL, joinToken, tunnelOve
 			return &creds, nil
 		}
 	}
+	controlURL = strings.TrimRight(strings.TrimSpace(controlURL), "/")
 	if controlURL == "" || joinToken == "" {
 		return nil, fmt.Errorf("agent not enrolled; set SEAPORT_CONTROL_URL and SEAPORT_JOIN_TOKEN")
 	}
@@ -97,6 +100,9 @@ func loadOrEnroll(ctx context.Context, dataDir, controlURL, joinToken, tunnelOve
 	}
 	req.Header.Set("Content-Type", "application/json")
 	hc := &http.Client{Timeout: 15 * time.Second}
+	if strings.EqualFold(os.Getenv("SEAPORT_INSECURE_TLS"), "true") {
+		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("enroll request: %w", err)

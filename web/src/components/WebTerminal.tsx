@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -9,13 +9,25 @@ interface WebTerminalProps {
   height?: string;
 }
 
+function withShellQuery(wsPath: string, shell: string): string {
+  const qIdx = wsPath.indexOf('?');
+  const base = qIdx >= 0 ? wsPath.slice(0, qIdx) : wsPath;
+  const params = new URLSearchParams(qIdx >= 0 ? wsPath.slice(qIdx + 1) : '');
+  params.set('shell', shell);
+  return `${base}?${params.toString()}`;
+}
+
 // WebTerminal speaks Compose Seaport's binary PTY protocol:
 // 0x00 + raw bytes (stdin/stdout), 0x01 + JSON {"cols": N, "rows": M}.
 export function WebTerminal({ wsPath, height = '400px' }: WebTerminalProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const [shell, setShell] = useState<'/bin/sh' | '/bin/bash'>('/bin/sh');
+  const [reconnectTick, setReconnectTick] = useState(0);
+  const effectivePath = useMemo(() => withShellQuery(wsPath, shell), [wsPath, shell]);
 
   useEffect(() => {
-    if (!hostRef.current) return;
+    const el = hostRef.current;
+    if (!el) return;
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 13,
@@ -27,10 +39,14 @@ export function WebTerminal({ wsPath, height = '400px' }: WebTerminalProps) {
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.loadAddon(new WebLinksAddon());
-    term.open(hostRef.current);
-    fitAddon.fit();
+    term.open(el);
+    try {
+      fitAddon.fit();
+    } catch {
+      // Host may not have measurable layout yet
+    }
 
-    const ws = new WebSocket(buildAuthWSURL(wsPath));
+    const ws = new WebSocket(buildAuthWSURL(effectivePath));
     ws.binaryType = 'arraybuffer';
 
     const sendResize = () => {
@@ -44,11 +60,17 @@ export function WebTerminal({ wsPath, height = '400px' }: WebTerminalProps) {
     };
 
     ws.onopen = () => {
-      term.writeln('\x1b[36m[Compose Seaport Web Terminal connected]\x1b[0m');
+      try {
+        fitAddon.fit();
+      } catch {
+        // Ignore resize race
+      }
+      term.writeln(`\x1b[36m[Compose Seaport Web Terminal connected (${shell})]\x1b[0m`);
       sendResize();
     };
     ws.onmessage = (ev) => {
-      const bytes = new Uint8Array(ev.data as ArrayBuffer);
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const bytes = new Uint8Array(ev.data);
       if (bytes.length > 1 && bytes[0] === 0x00) {
         term.write(bytes.slice(1));
       }
@@ -69,25 +91,63 @@ export function WebTerminal({ wsPath, height = '400px' }: WebTerminalProps) {
       ws.send(frame);
     });
 
-    const onWinResize = () => {
-      fitAddon.fit();
-      sendResize();
+    const fitAndSync = () => {
+      try {
+        fitAddon.fit();
+        sendResize();
+      } catch {
+        // Ignore collapsed container size
+      }
     };
-    window.addEventListener('resize', onWinResize);
+
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(fitAndSync) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', fitAndSync);
 
     return () => {
-      window.removeEventListener('resize', onWinResize);
+      ro?.disconnect();
+      window.removeEventListener('resize', fitAndSync);
       dataSub.dispose();
-      ws.close();
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
       term.dispose();
     };
-  }, [wsPath]);
+  }, [effectivePath, shell, reconnectTick]);
 
   return (
-    <div
-      ref={hostRef}
-      style={{ height }}
-      className="w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 p-2"
-    />
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+        <div className="flex items-center gap-2">
+          <span>Shell</span>
+          <select
+            value={shell}
+            onChange={(e) => setShell(e.target.value as '/bin/sh' | '/bin/bash')}
+            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+          >
+            <option value="/bin/sh">/bin/sh</option>
+            <option value="/bin/bash">/bin/bash</option>
+          </select>
+        </div>
+        <button
+          type="button"
+          onClick={() => setReconnectTick((n) => n + 1)}
+          className="rounded border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800"
+        >
+          Reconnect
+        </button>
+      </div>
+      <div
+        ref={hostRef}
+        style={{ height }}
+        className="w-full overflow-hidden rounded-lg border border-slate-800 bg-slate-950 p-2"
+      />
+    </div>
   );
 }
+
+export default WebTerminal;

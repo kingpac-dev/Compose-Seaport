@@ -98,6 +98,8 @@ func (m *Manager) WriteStackFiles(project, stack string, files types.StackFiles)
 		if err := sfs.WriteFileAtomic(".env", []byte(files.DotEnv)); err != nil {
 			return "", err
 		}
+	} else {
+		_ = sfs.DeleteFile(".env")
 	}
 	return sfs.BaseDir(), nil
 }

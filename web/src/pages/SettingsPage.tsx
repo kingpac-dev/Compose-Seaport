@@ -1,37 +1,111 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Bell, Shield, UploadCloud, Users } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { Bell, Check, Copy, KeyRound, Shield, Sparkles, Trash2, UploadCloud, Users } from 'lucide-react';
+import { apiFetch, type AIDiagnosticsConfig, type APITokenItem, type OIDCConfig } from '../api/client';
+import { copyToClipboard } from '../api/clipboard';
 import { useI18n } from '../i18n';
 
 interface Props {
   orgId: string;
 }
 
+interface RoleBindingRow {
+  id: string;
+  user_id: string;
+  org_id: string;
+  project_id: string;
+  env_id: string;
+  role: string;
+}
+
 export function SettingsPage({ orgId }: Props) {
   const { t } = useI18n();
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
   const [newEmail, setNewEmail] = useState('');
   const [newPass, setNewPass] = useState('');
   const [newRole, setNewRole] = useState('developer');
+
+  const [bindUserId, setBindUserId] = useState('');
+  const [bindRole, setBindRole] = useState('developer');
 
   const [chKind, setChKind] = useState<'slack' | 'discord' | 'telegram' | 'webhook'>('slack');
   const [chName, setChName] = useState('');
   const [chURL, setChURL] = useState('');
 
+  const [oidcEnabled, setOidcEnabled] = useState(false);
+  const [oidcProvider, setOidcProvider] = useState('Keycloak');
+  const [oidcIssuer, setOidcIssuer] = useState('');
+  const [oidcClientId, setOidcClientId] = useState('');
+  const [oidcClientSecret, setOidcClientSecret] = useState('');
+  const [oidcRedirectURL, setOidcRedirectURL] = useState('');
+
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [aiProvider, setAiProvider] = useState<'ollama' | 'openai_compatible'>('ollama');
+  const [aiBaseURL, setAiBaseURL] = useState('http://127.0.0.1:11434');
+  const [aiModel, setAiModel] = useState('llama3.2');
+  const [aiApiKey, setAiApiKey] = useState('');
+  const [aiHasKey, setAiHasKey] = useState(false);
+
   const [upgradeCmd, setUpgradeCmd] = useState('');
+  const [copiedUpgrade, setCopiedUpgrade] = useState(false);
+  const [iacHCL, setIacHCL] = useState('');
+  const [iacLoading, setIacLoading] = useState(false);
+  const [copiedIac, setCopiedIac] = useState(false);
+  const [copiedProm, setCopiedProm] = useState(false);
+
+  const [curPass, setCurPass] = useState('');
+  const [nextPass, setNextPass] = useState('');
+  const [tokName, setTokName] = useState('');
+  const [tokScope, setTokScope] = useState<'full' | 'read_only' | 'metrics_only'>('full');
+  const [tokDays, setTokDays] = useState(90);
+  const [mintedToken, setMintedToken] = useState('');
+  const [copiedMintToken, setCopiedMintToken] = useState(false);
+  const [auditActionFilter, setAuditActionFilter] = useState('');
+  const [testingChannelId, setTestingChannelId] = useState('');
 
   const usersQ = useQuery({
     queryKey: ['users'],
-    queryFn: () => apiFetch<{ users: Array<{ id: string; email: string; display_name: string; is_superadmin: boolean }> }>('/api/v1/users'),
+    queryFn: () =>
+      apiFetch<{
+        users: Array<{ id: string; email: string; display_name: string; is_superadmin: boolean }>;
+        bindings?: RoleBindingRow[];
+      }>('/api/v1/users'),
+    retry: false,
+  });
+  const oidcQ = useQuery({
+    queryKey: ['oidc_settings'],
+    queryFn: () => apiFetch<OIDCConfig>('/api/v1/settings/oidc'),
+    retry: false,
+  });
+  const aiQ = useQuery({
+    queryKey: ['ai_settings'],
+    queryFn: () => apiFetch<AIDiagnosticsConfig>('/api/v1/settings/ai'),
+    retry: false,
   });
   const auditQ = useQuery({
-    queryKey: ['audit', orgId],
-    queryFn: () => apiFetch<Array<{ id: string; actor_email: string; action: string; resource_type: string; diff_text: string; created_at: number }>>(`/api/v1/audit?org_id=${orgId}`),
+    queryKey: ['audit', orgId, auditActionFilter],
+    queryFn: () => {
+      const qs = new URLSearchParams();
+      if (orgId) qs.set('org_id', orgId);
+      if (auditActionFilter.trim()) qs.set('action', auditActionFilter.trim());
+      return apiFetch<Array<{ id: string; actor_email: string; actor_ip?: string; action: string; resource_type: string; resource_id?: string; diff_text: string; created_at: number }>>(
+        `/api/v1/audit?${qs.toString()}`
+      );
+    },
     enabled: !!orgId,
+  });
+  const tokensQ = useQuery({
+    queryKey: ['api_tokens'],
+    queryFn: () => apiFetch<APITokenItem[]>('/api/v1/tokens'),
   });
   const notifQ = useQuery({
     queryKey: ['notifications', orgId],
-    queryFn: () => apiFetch<Array<{ id: string; kind: string; name: string; target_url: string }>>(`/api/v1/notifications?org_id=${orgId}`),
+    queryFn: () =>
+      apiFetch<Array<{ id: string; kind: string; name: string; target_url: string }>>(
+        `/api/v1/notifications?org_id=${encodeURIComponent(orgId)}`
+      ),
     enabled: !!orgId,
   });
   const swarmQ = useQuery({
@@ -39,61 +113,391 @@ export function SettingsPage({ orgId }: Props) {
     queryFn: () => apiFetch<{ enabled: boolean; live_restore_enabled: boolean; conflict_warning?: string }>('/api/v1/swarm/status'),
   });
 
+  useEffect(() => {
+    if (!oidcQ.data) return;
+    setOidcEnabled(Boolean(oidcQ.data.enabled));
+    setOidcProvider(oidcQ.data.provider_name || 'OIDC');
+    setOidcIssuer(oidcQ.data.issuer_url || '');
+    setOidcClientId(oidcQ.data.client_id || '');
+    setOidcRedirectURL(oidcQ.data.redirect_url || `${window.location.origin}/api/v1/auth/oidc/callback`);
+  }, [oidcQ.data]);
+
+  useEffect(() => {
+    if (!aiQ.data) return;
+    setAiEnabled(Boolean(aiQ.data.enabled));
+    const prov = aiQ.data.provider === 'openai_compatible' ? 'openai_compatible' : 'ollama';
+    setAiProvider(prov);
+    setAiBaseURL(aiQ.data.base_url || (prov === 'openai_compatible' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:11434'));
+    setAiModel(aiQ.data.model || 'llama3.2');
+    setAiHasKey(Boolean(aiQ.data.has_api_key));
+  }, [aiQ.data]);
+
   async function addUser(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/v1/users', {
-      method: 'POST',
-      body: JSON.stringify({ email: newEmail, display_name: newEmail.split('@')[0], password: newPass, org_id: orgId, role: newRole }),
-    });
-    setNewEmail('');
-    setNewPass('');
-    void usersQ.refetch();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/users', {
+        method: 'POST',
+        body: JSON.stringify({ email: newEmail, display_name: newEmail.split('@')[0], password: newPass, org_id: orgId, role: newRole }),
+      });
+      setNewEmail('');
+      setNewPass('');
+      setStatusMsg('User created and role binding applied.');
+      void usersQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to create user');
+    }
+  }
+
+  async function assignRoleBinding(e: React.FormEvent) {
+    e.preventDefault();
+    const uid = bindUserId || usersQ.data?.users?.[0]?.id;
+    if (!uid) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/rbac/bindings', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_id: uid,
+          org_id: orgId || '*',
+          project_id: '*',
+          env_id: '*',
+          role: bindRole,
+        }),
+      });
+      setStatusMsg('RBAC role binding updated.');
+      void usersQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update RBAC binding');
+    }
+  }
+
+  async function saveOIDC(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/settings/oidc', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: oidcEnabled,
+          provider_name: oidcProvider,
+          issuer_url: oidcIssuer,
+          client_id: oidcClientId,
+          client_secret: oidcClientSecret,
+          redirect_url: oidcRedirectURL,
+        }),
+      });
+      setOidcClientSecret('');
+      setStatusMsg('OIDC configuration saved and persisted.');
+      void oidcQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to configure OIDC');
+    }
+  }
+
+  async function saveAI(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/settings/ai', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: aiEnabled,
+          provider: aiProvider,
+          base_url: aiBaseURL,
+          model: aiModel,
+          api_key: aiApiKey,
+        }),
+      });
+      setAiApiKey('');
+      setStatusMsg('AI Diagnostics configuration saved (API key encrypted in Envelope Vault).');
+      void aiQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save AI Diagnostics configuration');
+    }
   }
 
   async function addNotif(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/v1/notifications', {
-      method: 'POST',
-      body: JSON.stringify({ org_id: orgId, kind: chKind, name: chName, target_url: chURL }),
-    });
-    setChName('');
-    setChURL('');
-    void notifQ.refetch();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/notifications', {
+        method: 'POST',
+        body: JSON.stringify({ org_id: orgId, kind: chKind, name: chName, target_url: chURL }),
+      });
+      setChName('');
+      setChURL('');
+      setStatusMsg('Alert channel saved.');
+      void notifQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save notification channel');
+    }
+  }
+
+  async function deleteNotif(id: string, label: string) {
+    if (!window.confirm(`Delete notification channel "${label}"?`)) return;
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+      void notifQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete notification channel');
+    }
   }
 
   async function checkUpgrade() {
-    const res = await apiFetch<{ command: string; note: string }>('/api/v1/upgrade/check', {
-      method: 'POST',
-      body: JSON.stringify({ target_tag: 'latest' }),
-    });
-    setUpgradeCmd(`${res.command}\n# ${res.note}`);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{ command: string; note: string }>('/api/v1/upgrade/check', {
+        method: 'POST',
+        body: JSON.stringify({ target_tag: 'latest' }),
+      });
+      setUpgradeCmd(`${res.command}\n# ${res.note}`);
+      setCopiedUpgrade(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate upgrade command');
+    }
   }
+
+  async function copyUpgradeCmd() {
+    if (!upgradeCmd) return;
+    const ok = await copyToClipboard(upgradeCmd);
+    if (ok) {
+      setCopiedUpgrade(true);
+      setTimeout(() => setCopiedUpgrade(false), 2000);
+    } else {
+      setErrorMsg('Clipboard copy failed — copy the command manually.');
+    }
+  }
+
+  async function changePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch('/api/v1/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: curPass, new_password: nextPass }),
+      });
+      setCurPass('');
+      setNextPass('');
+      setStatusMsg('Your account password has been updated.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to change password');
+    }
+  }
+
+  async function deleteUser(id: string, email: string) {
+    if (!window.confirm(`Delete user "${email}"? Their tokens and role bindings will be revoked.`)) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await apiFetch(`/api/v1/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      setStatusMsg(`Deleted user "${email}".`);
+      void usersQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete user');
+    }
+  }
+
+  async function mintToken(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ token: string }>('/api/v1/tokens', {
+        method: 'POST',
+        body: JSON.stringify({ name: tokName.trim(), scope: tokScope, expires_in_days: Number(tokDays) || 90 }),
+      });
+      setMintedToken(res.token);
+      setCopiedMintToken(false);
+      setTokName('');
+      setStatusMsg('Personal Access Token created. Copy it now — it will not be shown again.');
+      void tokensQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to create API token');
+    }
+  }
+
+  async function revokeToken(id: string, name: string) {
+    if (!window.confirm(`Revoke API token "${name}"? Integrations using it will immediately receive HTTP 401.`)) return;
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      void tokensQ.refetch();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke API token');
+    }
+  }
+
+  async function testNotif(id: string, name: string) {
+    setErrorMsg('');
+    setStatusMsg('');
+    setTestingChannelId(id);
+    try {
+      await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}/test?org_id=${encodeURIComponent(orgId)}`, { method: 'POST' });
+      setStatusMsg(`Test ping delivered to "${name}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Test ping failed for "${name}"`);
+    } finally {
+      setTestingChannelId('');
+    }
+  }
+
+  async function exportAuditCSV() {
+    setErrorMsg('');
+    try {
+      const token = localStorage.getItem('seaport_token');
+      const qs = new URLSearchParams({ format: 'csv' });
+      if (orgId) qs.set('org_id', orgId);
+      if (auditActionFilter.trim()) qs.set('action', auditActionFilter.trim());
+      const resp = await fetch(`/api/v1/audit?${qs.toString()}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}: failed to export CSV`);
+      const text = await resp.text();
+      const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'seaport-audit.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export audit CSV');
+    }
+  }
+
+  async function fetchIaCHCL(): Promise<string> {
+    setErrorMsg('');
+    setIacLoading(true);
+    try {
+      const token = localStorage.getItem('seaport_token');
+      const qs = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+      const resp = await fetch(`/api/v1/iac/export${qs}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}: failed to export HCL`);
+      }
+      const text = await resp.text();
+      setIacHCL(text);
+      return text;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export OpenTofu/Terraform HCL');
+      return '';
+    } finally {
+      setIacLoading(false);
+    }
+  }
+
+  async function downloadIaCHCL() {
+    const text = iacHCL || (await fetchIaCHCL());
+    if (!text) return;
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `seaport-${orgId ? orgId.slice(0, 8) : 'org'}.tf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  const promScrapeSnippet = [
+    'scrape_configs:',
+    '  - job_name: compose-seaport',
+    '    metrics_path: /api/v1/metrics',
+    '    authorization:',
+    '      type: Bearer',
+    '      credentials: "<SEAPORT_ADMIN_JWT_OR_SERVICE_TOKEN>"',
+    '    static_configs:',
+    `      - targets: ["${window.location.host}"]`,
+  ].join('\n');
+
+  const users = usersQ.data?.users || [];
+  const bindings = usersQ.data?.bindings || [];
 
   return (
     <div className="space-y-6">
       <h2 className="text-xl font-bold">{t.settings.title}</h2>
 
+      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
+      {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-4 p-5 text-xs">
           <div className="flex items-center gap-2 text-sm font-semibold"><Users className="h-4 w-4 text-cyan-400" /> {t.settings.users}</div>
-          <form onSubmit={addUser} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-            <input className="seaport-input" type="email" placeholder="dev@org.com" required value={newEmail} onChange={(e) => setNewEmail(e.target.value)} />
-            <input className="seaport-input" type="password" minLength={8} placeholder="Password" required value={newPass} onChange={(e) => setNewPass(e.target.value)} />
-            <select className="seaport-input" value={newRole} onChange={(e) => setNewRole(e.target.value)}>
-              <option value="org_admin">org_admin</option>
-              <option value="developer">developer</option>
-              <option value="viewer">viewer</option>
-            </select>
-            <button type="submit" className="seaport-btn-primary">Add User</button>
-          </form>
-          <div className="space-y-1.5">
-            {(usersQ.data?.users || []).map((u) => (
-              <div key={u.id} className="flex justify-between rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
-                <span>{u.email}</span>
-                <span className="text-cyan-300">{u.is_superadmin ? 'superadmin' : 'scoped'}</span>
+          {usersQ.isError ? (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+              {usersQ.error instanceof Error && usersQ.error.message.includes('403')
+                ? 'Superadmin permission required to manage users and global RBAC bindings.'
+                : usersQ.error instanceof Error
+                ? usersQ.error.message
+                : 'Unable to load users.'}
+            </div>
+          ) : (
+            <>
+              <form onSubmit={addUser} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                <input className="seaport-input" type="email" placeholder="dev@org.com" required value={newEmail} onChange={(e) => setNewEmail(e.target.value)} />
+                <input className="seaport-input" type="password" minLength={8} placeholder="Password" required value={newPass} onChange={(e) => setNewPass(e.target.value)} />
+                <select className="seaport-input" value={newRole} onChange={(e) => setNewRole(e.target.value)}>
+                  <option value="org_admin">org_admin</option>
+                  <option value="developer">developer</option>
+                  <option value="viewer">viewer</option>
+                </select>
+                <button type="submit" className="seaport-btn-primary">Add User</button>
+              </form>
+
+              <form onSubmit={assignRoleBinding} className="grid grid-cols-1 gap-2 border-t border-slate-800 pt-3 sm:grid-cols-3">
+                <select className="seaport-input" value={bindUserId || users[0]?.id || ''} onChange={(e) => setBindUserId(e.target.value)}>
+                  {users.map((u) => <option key={u.id} value={u.id}>{u.email}</option>)}
+                </select>
+                <select className="seaport-input" value={bindRole} onChange={(e) => setBindRole(e.target.value)}>
+                  <option value="superadmin">superadmin</option>
+                  <option value="org_admin">org_admin</option>
+                  <option value="developer">developer</option>
+                  <option value="viewer">viewer</option>
+                </select>
+                <button type="submit" disabled={users.length === 0} className="seaport-btn-secondary disabled:opacity-50">Assign Org Role</button>
+              </form>
+
+              <div className="space-y-1.5">
+                {users.map((u) => {
+                  const userBindings = bindings.filter((b) => b.user_id === u.id);
+                  return (
+                    <div key={u.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
+                      <span>{u.email}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {userBindings.map((b) => (
+                          <span key={b.id} className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
+                            {b.role} ({b.org_id === '*' ? 'global' : b.org_id.slice(0, 8)})
+                          </span>
+                        ))}
+                        <span className="text-cyan-300">{u.is_superadmin ? 'superadmin' : 'scoped'}</span>
+                        <button
+                          type="button"
+                          onClick={() => deleteUser(u.id, u.email)}
+                          className="text-rose-400 hover:text-rose-300"
+                          title="Delete user"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-            ))}
-          </div>
+            </>
+          )}
         </div>
 
         <div className="seaport-card space-y-4 p-5 text-xs">
@@ -111,9 +515,27 @@ export function SettingsPage({ orgId }: Props) {
           </form>
           <div className="space-y-1.5">
             {(notifQ.data || []).map((c) => (
-              <div key={c.id} className="flex justify-between rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
+              <div key={c.id} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
                 <span>[{c.kind}] {c.name}</span>
-                <span className="truncate text-slate-500 max-w-[200px]">{c.target_url}</span>
+                <div className="flex items-center gap-2">
+                  <span className="max-w-[200px] truncate text-slate-500">{c.target_url}</span>
+                  <button
+                    type="button"
+                    disabled={testingChannelId === c.id}
+                    onClick={() => testNotif(c.id, c.name)}
+                    className="seaport-btn-secondary px-2 py-0.5 text-[10px] text-cyan-300 disabled:opacity-50"
+                  >
+                    {testingChannelId === c.id ? '...' : 'Test'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteNotif(c.id, c.name)}
+                    className="text-rose-400 hover:text-rose-300"
+                    title="Delete channel"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -121,14 +543,170 @@ export function SettingsPage({ orgId }: Props) {
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="seaport-card space-y-4 p-5 text-xs">
+          <div className="flex items-center gap-2 text-sm font-semibold"><KeyRound className="h-4 w-4 text-emerald-400" /> API Access Tokens (CI/CD, Prometheus &amp; OpenTofu)</div>
+          <form onSubmit={mintToken} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <input className="seaport-input sm:col-span-2" placeholder="Token Name (e.g. prometheus-scraper)" required value={tokName} onChange={(e) => setTokName(e.target.value)} />
+            <select className="seaport-input" value={tokScope} onChange={(e) => setTokScope(e.target.value as 'full' | 'read_only' | 'metrics_only')}>
+              <option value="full">full</option>
+              <option value="read_only">read_only</option>
+              <option value="metrics_only">metrics_only</option>
+            </select>
+            <div className="flex gap-1.5">
+              <input type="number" min={1} max={3650} className="seaport-input w-20" title="Expiry (days)" value={tokDays} onChange={(e) => setTokDays(Number(e.target.value))} />
+              <button type="submit" className="seaport-btn-primary flex-1">Mint</button>
+            </div>
+          </form>
+          {mintedToken && (
+            <div className="space-y-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 p-3">
+              <div className="flex items-center justify-between text-emerald-200">
+                <span className="font-semibold">One-Time Token (copy now):</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(mintedToken);
+                    if (ok) {
+                      setCopiedMintToken(true);
+                      setTimeout(() => setCopiedMintToken(false), 2000);
+                    }
+                  }}
+                  className="seaport-btn-secondary py-1 text-[10px]"
+                >
+                  {copiedMintToken ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copiedMintToken ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <pre className="overflow-auto font-mono text-[11px] text-emerald-300">{mintedToken}</pre>
+            </div>
+          )}
+          <div className="space-y-1.5">
+            {(tokensQ.data || []).map((tk) => (
+              <div key={tk.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
+                <div>
+                  <span className="font-semibold text-slate-200">{tk.name}</span>
+                  <span className="ml-2 font-mono text-slate-400">{tk.token_prefix}...</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-cyan-300">{tk.scope}</span>
+                  <button type="button" onClick={() => revokeToken(tk.id, tk.name)} className="text-rose-400 hover:text-rose-300" title="Revoke token">
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+            {(tokensQ.data || []).length === 0 && <div className="text-slate-500">No Personal Access Tokens created yet.</div>}
+          </div>
+        </div>
+
+        <div className="seaport-card space-y-4 p-5 text-xs">
+          <div className="flex items-center gap-2 text-sm font-semibold"><KeyRound className="h-4 w-4 text-cyan-400" /> Account Security — Change My Password</div>
+          <form onSubmit={changePassword} className="space-y-2.5">
+            <input className="seaport-input" type="password" required placeholder="Current Password" value={curPass} onChange={(e) => setCurPass(e.target.value)} />
+            <input className="seaport-input" type="password" minLength={8} required placeholder="New Password (min 8 chars)" value={nextPass} onChange={(e) => setNextPass(e.target.value)} />
+            <button type="submit" className="seaport-btn-primary">Update Password</button>
+          </form>
+        </div>
+      </div>
+
+      <div className="seaport-card space-y-4 p-5 text-xs">
+        <div className="flex items-center gap-2 text-sm font-semibold"><KeyRound className="h-4 w-4 text-indigo-400" /> {t.settings.oidc}</div>
+        {oidcQ.isError ? (
+          <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+            Superadmin permission required to inspect or modify OIDC / SSO settings.
+          </div>
+        ) : (
+          <form onSubmit={saveOIDC} className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="flex items-center gap-2 sm:col-span-3 text-slate-300">
+              <input type="checkbox" checked={oidcEnabled} onChange={(e) => setOidcEnabled(e.target.checked)} />
+              Enable OIDC / SSO login on Login screen
+            </label>
+            <input className="seaport-input" placeholder="Provider Name (e.g. Keycloak)" value={oidcProvider} onChange={(e) => setOidcProvider(e.target.value)} />
+            <input className="seaport-input" placeholder="Issuer URL (https://idp.example.com/realms/main)" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} />
+            <input className="seaport-input" placeholder="Client ID" value={oidcClientId} onChange={(e) => setOidcClientId(e.target.value)} />
+            <input className="seaport-input" type="password" placeholder="Client Secret (leave blank to keep)" value={oidcClientSecret} onChange={(e) => setOidcClientSecret(e.target.value)} />
+            <input className="seaport-input sm:col-span-2" placeholder="Redirect URL" value={oidcRedirectURL} onChange={(e) => setOidcRedirectURL(e.target.value)} />
+            <div>
+              <button type="submit" className="seaport-btn-primary">Save OIDC Configuration</button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      <div className="seaport-card space-y-4 p-5 text-xs">
+        <div className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="h-4 w-4 text-cyan-400" /> AI-Assisted Failure Diagnostics (Ollama / OpenAI)</div>
+        <div className="rounded border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-slate-300">
+          Privacy Guard: All Vault secrets, passwords, and bearer tokens are automatically redacted before deterministic signatures or external LLM requests leave the Control Plane.
+        </div>
+        {aiQ.isError ? (
+          <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+            Superadmin permission required to inspect or modify AI diagnostics settings.
+          </div>
+        ) : (
+          <form onSubmit={saveAI} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+            <label className="flex items-center gap-2 sm:col-span-4 text-slate-300">
+              <input type="checkbox" checked={aiEnabled} onChange={(e) => setAiEnabled(e.target.checked)} />
+              Enable optional LLM root-cause enhancement (deterministic analyzer always runs)
+            </label>
+            <select
+              className="seaport-input"
+              value={aiProvider}
+              onChange={(e) => setAiProvider(e.target.value as 'ollama' | 'openai_compatible')}
+            >
+              <option value="ollama">Ollama (Local / Private LAN)</option>
+              <option value="openai_compatible">OpenAI-Compatible API</option>
+            </select>
+            <input
+              className="seaport-input sm:col-span-2"
+              placeholder="Base URL (e.g. http://127.0.0.1:11434 or https://api.openai.com/v1)"
+              value={aiBaseURL}
+              onChange={(e) => setAiBaseURL(e.target.value)}
+            />
+            <input
+              className="seaport-input"
+              placeholder="Model (e.g. llama3.2, gpt-4o-mini)"
+              value={aiModel}
+              onChange={(e) => setAiModel(e.target.value)}
+            />
+            <input
+              className="seaport-input sm:col-span-3"
+              type="password"
+              placeholder={aiHasKey ? 'API Key configured in Vault (leave blank to keep existing)' : 'Optional API Key (encrypted in Envelope Vault)'}
+              value={aiApiKey}
+              onChange={(e) => setAiApiKey(e.target.value)}
+            />
+            <div>
+              <button type="submit" className="seaport-btn-primary w-full">Save AI Settings</button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-3 p-5 text-xs">
-          <div className="flex items-center gap-2 text-sm font-semibold"><Shield className="h-4 w-4 text-emerald-400" /> {t.settings.audit}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold"><Shield className="h-4 w-4 text-emerald-400" /> {t.settings.audit}</div>
+            <div className="flex items-center gap-2">
+              <input
+                className="seaport-input w-36 py-1 text-[11px]"
+                placeholder="Filter action..."
+                value={auditActionFilter}
+                onChange={(e) => setAuditActionFilter(e.target.value)}
+              />
+              <button type="button" onClick={() => void exportAuditCSV()} className="seaport-btn-secondary py-1 text-[11px]">
+                Export CSV
+              </button>
+            </div>
+          </div>
           <div className="max-h-64 space-y-2 overflow-auto">
             {(auditQ.data || []).map((a) => (
               <div key={a.id} className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
-                <div className="flex justify-between font-semibold">
-                  <span className="text-cyan-300">{a.action}</span>
-                  <span className="text-slate-400">{a.actor_email}</span>
+                <div className="flex flex-wrap justify-between gap-2 font-semibold">
+                  <span className="text-cyan-300">
+                    {a.action} <span className="font-normal text-slate-400">[{a.resource_type}]</span>
+                  </span>
+                  <span className="text-slate-400">
+                    {a.actor_email}{a.actor_ip ? ` @ ${a.actor_ip}` : ''} • {a.created_at ? new Date(a.created_at).toLocaleString() : '-'}
+                  </span>
                 </div>
                 {a.diff_text && <pre className="mt-1.5 overflow-auto font-mono text-[11px] text-slate-300">{a.diff_text}</pre>}
               </div>
@@ -143,7 +721,77 @@ export function SettingsPage({ orgId }: Props) {
             {swarmQ.data?.conflict_warning && <div className="mt-1 text-rose-400">{swarmQ.data.conflict_warning}</div>}
           </div>
           <button type="button" onClick={checkUpgrade} className="seaport-btn-secondary">Prepare Zero-Interrupt Self-Upgrade</button>
-          {upgradeCmd && <pre className="overflow-auto rounded border border-slate-800 bg-slate-950 p-3 font-mono text-emerald-300">{upgradeCmd}</pre>}
+          {upgradeCmd && (
+            <div className="space-y-2 rounded border border-slate-800 bg-slate-950 p-3">
+              <div className="flex justify-end">
+                <button type="button" onClick={copyUpgradeCmd} className="seaport-btn-secondary py-1 text-[11px]">
+                  {copiedUpgrade ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copiedUpgrade ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <pre className="overflow-auto font-mono text-emerald-300">{upgradeCmd}</pre>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="seaport-card space-y-4 p-5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <Shield className="h-4 w-4 text-emerald-400" /> Infrastructure-as-Code (OpenTofu / Terraform HCL) &amp; Prometheus Metrics
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => void fetchIaCHCL()} disabled={iacLoading} className="seaport-btn-secondary">
+              {iacLoading ? 'Generating...' : 'Preview HCL (.tf)'}
+            </button>
+            <button type="button" onClick={() => void downloadIaCHCL()} disabled={iacLoading} className="seaport-btn-primary">
+              Download .tf
+            </button>
+          </div>
+        </div>
+        <div className="text-slate-400">
+          Export your Organization, Projects, Environments, Endpoints, Registries (without plaintext Vault secrets), and Geo-Failover Proxy Routes cleanly as reproducible HCL.
+        </div>
+        {iacHCL && (
+          <div className="space-y-2 rounded border border-slate-800 bg-slate-950 p-3">
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyToClipboard(iacHCL);
+                  if (ok) {
+                    setCopiedIac(true);
+                    setTimeout(() => setCopiedIac(false), 2000);
+                  }
+                }}
+                className="seaport-btn-secondary py-1 text-[11px]"
+              >
+                {copiedIac ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedIac ? 'Copied HCL' : 'Copy HCL'}
+              </button>
+            </div>
+            <pre className="max-h-72 overflow-auto font-mono text-[11px] text-emerald-300">{iacHCL}</pre>
+          </div>
+        )}
+        <div className="space-y-2 border-t border-slate-800 pt-3">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-slate-300">Prometheus Scrape Config (/api/v1/metrics)</span>
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await copyToClipboard(promScrapeSnippet);
+                if (ok) {
+                  setCopiedProm(true);
+                  setTimeout(() => setCopiedProm(false), 2000);
+                }
+              }}
+              className="seaport-btn-secondary py-1 text-[11px]"
+            >
+              {copiedProm ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+              {copiedProm ? 'Copied' : 'Copy Scrape YAML'}
+            </button>
+          </div>
+          <pre className="overflow-auto rounded border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-cyan-300">{promScrapeSnippet}</pre>
         </div>
       </div>
     </div>

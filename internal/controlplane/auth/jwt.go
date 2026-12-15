@@ -13,12 +13,13 @@ import (
 
 const SessionCookieName = "seaport_session"
 
-// Claims represents the authenticated JWT session payload.
+// Claims represents the authenticated JWT or PAT session payload.
 type Claims struct {
 	UserID       string `json:"sub"`
 	Email        string `json:"email"`
 	DisplayName  string `json:"name"`
 	IsSuperAdmin bool   `json:"sa"`
+	TokenScope   string `json:"scope,omitempty"`
 	IssuedAt     int64  `json:"iat"`
 	ExpiresAt    int64  `json:"exp"`
 }

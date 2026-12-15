@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -41,6 +42,9 @@ func Load() (*Config, error) {
 	}
 
 	dbDriver := strings.ToLower(getenv("SEAPORT_DB_DRIVER", "sqlite"))
+	if dbDriver == "postgresql" {
+		dbDriver = "postgres"
+	}
 	defaultDSN := filepath.Join(dataDir, "seaport.db")
 	if dbDriver == "postgres" {
 		defaultDSN = ""
@@ -88,8 +92,14 @@ func Load() (*Config, error) {
 
 	rawJWT := strings.TrimSpace(os.Getenv("SEAPORT_JWT_SECRET"))
 	if rawJWT != "" {
+		if strings.EqualFold(cfg.Env, "production") && len(rawJWT) < 32 {
+			log.Printf("WARNING: SEAPORT_JWT_SECRET is shorter than 32 bytes in production mode")
+		}
 		cfg.JWTSecret = []byte(rawJWT)
 	} else {
+		if strings.EqualFold(cfg.Env, "production") {
+			log.Printf("WARNING: SEAPORT_JWT_SECRET not set in production mode; using ephemeral secret (sessions will reset on restart)")
+		}
 		secret := make([]byte, 32)
 		if _, err := rand.Read(secret); err != nil {
 			return nil, fmt.Errorf("generate JWT secret: %w", err)

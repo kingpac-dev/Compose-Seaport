@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/kingpac-dev/compose-seaport/pkg/security"
@@ -38,6 +39,17 @@ const MinBuildKitFreeBytes uint64 = 10 << 30 // 10 GB reserve per spec
 func BuildCommandPlan(req BuildRequest, secretFiles map[string]string) (bin string, args []string, err error) {
 	if req.SourceDir == "" || req.ImageTag == "" {
 		return "", nil, fmt.Errorf("source_dir and image_tag are required")
+	}
+	if strings.HasPrefix(req.ImageTag, "-") || strings.ContainsAny(req.ImageTag, " \t\r\n") {
+		return "", nil, fmt.Errorf("invalid image_tag %q", req.ImageTag)
+	}
+	if req.Dockerfile != "" && (strings.HasPrefix(req.Dockerfile, "-") || strings.ContainsAny(req.Dockerfile, "\r\n\x00")) {
+		return "", nil, fmt.Errorf("invalid dockerfile path %q", req.Dockerfile)
+	}
+	for k := range secretFiles {
+		if containsBadChars(k) {
+			return "", nil, fmt.Errorf("invalid build secret key %q", k)
+		}
 	}
 	switch req.Builder {
 	case "railpack", "":
@@ -146,6 +158,7 @@ func runCommand(ctx context.Context, dir, bin string, args []string, redactor *s
 	pipeFn := func(r io.Reader) {
 		defer wg.Done()
 		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			line := sc.Text()
 			if redactor != nil {
@@ -177,7 +190,7 @@ func stringsToLowerKey(s string) string {
 
 func containsBadChars(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] == '/' || s[i] == '\\' || s[i] == 0 || s[i] == '.' {
+		if s[i] == '/' || s[i] == '\\' || s[i] == 0 || s[i] == '.' || s[i] == ',' || s[i] == '=' || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' {
 			return true
 		}
 	}

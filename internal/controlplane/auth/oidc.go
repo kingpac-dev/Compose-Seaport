@@ -84,8 +84,8 @@ func (m *OIDCManager) AuthCodeURL() (urlStr string, state string, err error) {
 	return m.oauthCfg.AuthCodeURL(state), state, nil
 }
 
-// Exchange verifies an authorization code and extracts subject + email + display name.
-func (m *OIDCManager) Exchange(ctx context.Context, code string) (sub, email, name string, err error) {
+// Exchange verifies an authorization code and extracts subject + email + email_verified + display name.
+func (m *OIDCManager) Exchange(ctx context.Context, code string) (sub, email string, emailVerified bool, name string, err error) {
 	m.mu.RLock()
 	oauthCfg := m.oauthCfg
 	verifier := m.verifier
@@ -93,30 +93,31 @@ func (m *OIDCManager) Exchange(ctx context.Context, code string) (sub, email, na
 	m.mu.RUnlock()
 
 	if !enabled || verifier == nil {
-		return "", "", "", fmt.Errorf("oidc is not configured")
+		return "", "", false, "", fmt.Errorf("oidc is not configured")
 	}
 	tok, err := oauthCfg.Exchange(ctx, code)
 	if err != nil {
-		return "", "", "", fmt.Errorf("oidc token exchange: %w", err)
+		return "", "", false, "", fmt.Errorf("oidc token exchange: %w", err)
 	}
 	rawID, ok := tok.Extra("id_token").(string)
 	if !ok {
-		return "", "", "", fmt.Errorf("oidc response missing id_token")
+		return "", "", false, "", fmt.Errorf("oidc response missing id_token")
 	}
 	idToken, err := verifier.Verify(ctx, rawID)
 	if err != nil {
-		return "", "", "", fmt.Errorf("verify id_token: %w", err)
+		return "", "", false, "", fmt.Errorf("verify id_token: %w", err)
 	}
 	var claims struct {
-		Subject string `json:"sub"`
-		Email   string `json:"email"`
-		Name    string `json:"name"`
+		Subject       string `json:"sub"`
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
+		Name          string `json:"name"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
-		return "", "", "", fmt.Errorf("parse id_token claims: %w", err)
+		return "", "", false, "", fmt.Errorf("parse id_token claims: %w", err)
 	}
 	if claims.Name == "" {
 		claims.Name = claims.Email
 	}
-	return claims.Subject, claims.Email, claims.Name, nil
+	return claims.Subject, claims.Email, claims.EmailVerified, claims.Name, nil
 }

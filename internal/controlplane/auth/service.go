@@ -23,6 +23,7 @@ type SetupStatus struct {
 	KEKConfigured  bool   `json:"kek_configured"`
 	DBDriver       string `json:"db_driver"`
 	DefaultStacks  string `json:"default_stacks_dir"`
+	PublicURL      string `json:"public_url,omitempty"`
 	OIDCEnabled    bool   `json:"oidc_enabled"`
 	OIDCProvider   string `json:"oidc_provider,omitempty"`
 }
@@ -96,6 +97,7 @@ func (s *Service) SetupStatus(ctx context.Context) (*SetupStatus, error) {
 		KEKConfigured: s.cfg.KEKConfigured,
 		DBDriver:      s.cfg.DBDriver,
 		DefaultStacks: s.cfg.StacksDir,
+		PublicURL:     s.cfg.PublicURL,
 		OIDCEnabled:   oidcStatus.Enabled,
 		OIDCProvider:  oidcStatus.ProviderName,
 	}, nil
@@ -243,6 +245,9 @@ func (s *Service) AuthenticateRequest(r *http.Request) (*Claims, error) {
 	}
 	if token == "" {
 		return nil, fmt.Errorf("missing authentication token")
+	}
+	if strings.HasPrefix(token, patPrefix) {
+		return s.AuthenticatePAT(r.Context(), token)
 	}
 	return ParseToken(s.cfg.JWTSecret, token)
 }
