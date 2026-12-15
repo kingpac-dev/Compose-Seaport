@@ -4,11 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 	"github.com/moby/moby/api/types/container"
@@ -59,6 +62,35 @@ func NewMobyEngine() (*MobyEngine, error) {
 	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, fmt.Errorf("create moby client: %w", err)
+	}
+	return &MobyEngine{cli: cli}, nil
+}
+
+// NewMobyEngineWithConfig initializes a Docker Engine client targeting a specific socket or TCP/TLS endpoint URL.
+func NewMobyEngineWithConfig(hostURL string, tlsCfg *tls.Config) (*MobyEngine, error) {
+	hostURL = strings.TrimSpace(hostURL)
+	if hostURL != "" && !strings.Contains(hostURL, "://") {
+		hostURL = "tcp://" + hostURL
+	}
+	opts := []client.Opt{
+		client.WithAPIVersionNegotiation(),
+		client.WithTimeout(10 * time.Second),
+	}
+	if hostURL != "" {
+		opts = append(opts, client.WithHost(hostURL))
+	} else {
+		opts = append(opts, client.WithHostFromEnv())
+	}
+	if tlsCfg != nil {
+		hc := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		}
+		opts = append(opts, client.WithHTTPClient(hc), client.WithScheme("https"))
+	}
+	cli, err := client.New(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("create moby client for %q: %w", hostURL, err)
 	}
 	return &MobyEngine{cli: cli}, nil
 }

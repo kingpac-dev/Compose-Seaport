@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -101,18 +102,31 @@ func (d *DB) Close() error {
 
 // Migrate executes all embedded SQL migration statements idempotently.
 func (d *DB) Migrate(ctx context.Context) error {
-	raw, err := migrationsFS.ReadFile("migrations/001_init.sql")
+	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
-		return fmt.Errorf("read migration 001_init.sql: %w", err)
+		return fmt.Errorf("read migrations dir: %w", err)
 	}
-	sqlText := string(raw)
-	if d.Driver == "postgres" {
-		sqlText = strings.ReplaceAll(sqlText, "BLOB", "BYTEA")
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
 	}
-	stmts := splitSQLStatements(sqlText)
-	for _, stmt := range stmts {
-		if _, err := d.SQL.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("exec migration statement: %w\nSQL: %s", err, stmt)
+	sort.Strings(names)
+	for _, name := range names {
+		raw, err := migrationsFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", name, err)
+		}
+		sqlText := string(raw)
+		if d.Driver == "postgres" {
+			sqlText = strings.ReplaceAll(sqlText, "BLOB", "BYTEA")
+		}
+		stmts := splitSQLStatements(sqlText)
+		for _, stmt := range stmts {
+			if _, err := d.SQL.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("exec migration %s statement: %w\nSQL: %s", name, err, stmt)
+			}
 		}
 	}
 	return nil

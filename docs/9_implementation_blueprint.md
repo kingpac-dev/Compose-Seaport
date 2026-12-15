@@ -17,11 +17,11 @@
 | **ชื่อผลิตภัณฑ์ & แบรนด์** | **Compose Seaport** (UI, Docs, Labels) |
 | **ชื่อไบนารี (5 ตัว)** | `seaport`, `seaport-agent`, `seaport-compose`, `seaport-builder`, `seaport-upgrader` |
 | **Environment Prefix** | `SEAPORT_*` (`SEAPORT_MASTER_KEK`, `SEAPORT_DB_DRIVER`, `SEAPORT_DB_DSN`, `SEAPORT_STACKS_DIR`, `SEAPORT_HTTP_ADDR`, `SEAPORT_ADMIN_EMAIL`, `SEAPORT_ADMIN_PASSWORD`) |
-| **ขอบเขตการส่งมอบ** | Full Platform v1.0 ครบ 20 โมดูล แบ่งเป็น 4 Milestones พร้อมชุดทดสอบอัตโนมัติทุก Gate |
+| **ขอบเขตการส่งมอบ** | Full Platform v1.0 ครบ 21 โมดูล (รวม Unified Environment Management `/endpoints`) พร้อมชุดทดสอบอัตโนมัติทุก Gate |
 | **ชุดติดตั้ง Production** | รองรับทั้ง 2 โหมด: `deploy/single-node/` (SQLite WAL + Caddy v2) และ `deploy/production-cluster/` (PostgreSQL 16 + Multi-Host Agent + Build Agent) พร้อม Multi-stage Dockerfiles และ Static Binaries (`linux/amd64`, `linux/arm64`) |
 | **Tunnel Wire Protocol** | Pure Go **mTLS (Ed25519 Internal CA) + `hashicorp/yamux`** ใช้ Typed JSON-RPC 2.0 สำหรับ Control Streams และ Binary Frame (`0x00` Data, `0x01` PTY Resize) สำหรับ Streams — ไม่ต้องพึ่งพา `protoc` |
 | **Web UI & Onboarding** | React 19 + TypeScript 5 + Vite 8 + Tailwind CSS 4 ฝังในไบนารี (`//go:embed all:dist`), รองรับ 2 ภาษา **EN / TH** (เริ่มต้น EN), First-Run Web Setup Wizard + Env Bootstrap |
-| **การเชื่อมต่อ Portainer.io** | รองรับ Co-existence API Proxy + Migration Readiness Dry-Run Audit + Guided File-First Takeover โดยไม่หยุดคอนเทนเนอร์เดิม |
+| **การเชื่อมต่อ Portainer.io** | รองรับ Co-existence API Proxy + Two-Way Environment Sync (`/endpoints`, Groups, Tags, Docker/Kubernetes Proxy) + Migration Readiness Dry-Run Audit + Guided File-First Takeover โดยไม่หยุดคอนเทนเนอร์เดิม |
 
 ---
 
@@ -72,7 +72,7 @@ Compose-Seaport/
 ├── internal/
 │   ├── controlplane/
 │   │   ├── config/                   # SEAPORT_* config + Env Bootstrap
-│   │   ├── db/                       # Dual-DB Store (SQLite WAL + PostgreSQL 16+) + Migrations
+│   │   ├── db/                       # Dual-DB Store (SQLite WAL + PostgreSQL 16+) + 001_init.sql & 002_endpoints.sql
 │   │   ├── auth/                     # [01] Argon2id, JWT, OIDC/SSO, Casbin Domain RBAC, IDOR Guard, Setup Wizard
 │   │   ├── org/                      # [02] Org -> Project -> Environment + Quotas
 │   │   ├── vault/                    # [03] Envelope Encryption (KEK/DEK AES-256-GCM) + Log Masker
@@ -81,9 +81,10 @@ Compose-Seaport/
 │   │   ├── gitops/                   # [06] GitHub/GitLab/Bitbucket HMAC-SHA256 Webhooks + Watch Paths + PR Previews
 │   │   ├── templates/                # [07] Dual-Format Parser (Dokploy template.toml + Portainer v3 JSON)
 │   │   ├── audit/                    # [08] Immutable Audit Logs (YAML Diff) + Slack/Discord/Telegram/Webhook
-│   │   ├── bridge/                   # [18] Portainer.io Co-existence API Proxy + Dry-Run Audit + Guided Takeover
+│   │   ├── bridge/                   # [18] Portainer.io Two-Way Proxy (Endpoints, Groups, Tags, Docker/K8s) + Dry-Run Audit + Takeover
+│   │   ├── endpoints/                # [21] Unified /endpoints Service (Groups, Tags, Wizard, Manage Access RBAC, 4-Backend Router)
 │   │   ├── swarm/                    # Optional Swarm Inspector + live-restore:true Conflict Detector
-│   │   └── api/                      # REST + SSE + WebSocket PTY + SPA Embedded Server
+│   │   └── api/                      # REST (handlers_core/ops/endpoints) + SSE + WebSocket PTY + SPA Embedded Server
 │   ├── agent/
 │   │   ├── engine/                   # [09] Moby v29 Client (Auto Negotiation) + Container/Image/Volume+Archive/Network
 │   │   ├── composeclient/            # [10] ComposeDeployer Subprocess Client
@@ -96,7 +97,7 @@ Compose-Seaport/
 │   └── builder/
 │       ├── pipeline/                 # [16] Railpack / Dockerfile / Compose Build + BuildKit GC (≥10GB) + Registry Push
 │       └── scanner/                  # [17] Trivy / Grype CVE Scanner + Compose Security Linter
-├── web/                              # [19, 20] React 19 + TS + Tailwind 4 + EN/TH i18n (//go:embed all:dist)
+├── web/                              # [19, 20] React 19 + TS + Tailwind 4 + EN/TH i18n (รวม EndpointsPage.tsx & //go:embed all:dist)
 ├── deploy/
 │   ├── Dockerfile.seaport / Dockerfile.agent / Dockerfile.builder
 │   ├── single-node/                  # SQLite WAL + Caddy v2 All-in-One
@@ -131,4 +132,19 @@ Compose-Seaport/
 - **Milestone 1 (Core File-First Engine & Embedded IDE):** `go.work`, `pkg/security`, `pkg/rpc`, Dual-DB Schema, Argon2id Auth + Setup Wizard, `seaport-compose`, `securefs`, `engine` (Moby v29 + CLI Stack Adoption + Volume File Browser), `streammux` (SSE + PTY), Embedded React 19 UI (EN/TH, Monaco YAML, Virtualized Logs, xterm.js) -> **Gate 1:** Red-Team CWE-22/CWE-78/AST Tests + Frontend Build + `seaport` Build
 - **Milestone 2 (PaaS Layer, Queue, Vault, GitOps, Proxy, Build):** `org`, `vault` (KEK/DEK + Log Masker), Dual-Mode `queue` (`river` + SQLite `BEGIN IMMEDIATE` Lease Recovery), `gitops` (HMAC + Watch Paths + PR Previews), `proxy` (Caddy v2 + Traefik v3 + ACME DNS-01), `seaport-builder` (Railpack/Dockerfile + BuildKit GC >= 10GB) -> **Gate 2:** Queue Crash Recovery, Vault Isolation, Proxy Config, GitOps Webhook Tests
 - **Milestone 3 (Multi-Host Agent, Zero-Downtime Rollout, Backups, Telemetry):** Ed25519 CA & `tunnel` Hub, Outbound `seaport-agent` (Full Jitter Backoff), 4-Step `rollout` Controller + Pre-Flight Check + Auto-Rollback, `hostops` (Cgroups v2 Shmem/CFS + Log Audit + Logical DB Dump + Restic/Rclone) -> **Gate 3:** Real mTLS+yamux Tunnel Test, `10 req/s` Zero-Downtime Load Test (`0 Failed Requests`), Auto-Rollback Test
-- **Milestone 4 (Enterprise, Portainer Bridge, Topology, Templates & Bundles):** Casbin Domain RBAC + CWE-639 IDOR Guard + OIDC, Immutable Audit Logs (YAML Diff) + Notifications, `bridge` (3-Step Portainer.io Co-existence -> Dry-Run -> Guided File-First Takeover), `templates` (Dokploy TOML + Portainer v3 JSON), `scanner`, `seaport-upgrader`, `swarm`, `@xyflow/react + elkjs` Topology UI, `deploy/` Production Bundles, `README.md` -> **Gate 4:** Full `go test -race ./...`, Full Red-Team Pentest Suite, Cross-Compile 5 Binaries (`linux/amd64`, `linux/arm64`, `windows/amd64`), Live Smoke Test (Setup Wizard + Embedded UI + Idle RAM < 95 MB)
+- **Milestone 4 (Enterprise, Portainer Bridge, Topology, Templates & Bundles):** Casbin Domain RBAC + CWE-639 IDOR Guard + OIDC, Immutable Audit Logs (YAML Diff) + Notifications, `bridge` (3-Step Portainer.io Co-existence -> Dry-Run -> Guided File-First Takeover), `endpoints` (`/endpoints` Environment Management, Groups, Tags, 2-Step Quick Setup Wizard, Two-Way Portainer Sync), `templates` (Dokploy TOML + Portainer v3 JSON), `scanner`, `seaport-upgrader`, `swarm`, `@xyflow/react + elkjs` Topology UI, `deploy/` Production Bundles, `README.md` -> **Gate 4:** Full `go test -race ./...`, Full Red-Team Pentest Suite, Cross-Compile 5 Binaries (`linux/amd64`, `linux/arm64`, `windows/amd64`), Live Smoke Test (Setup Wizard + Embedded UI + Idle RAM < 95 MB)
+
+---
+
+## 6. สถาปัตยกรรมระบบบริหารจัดการ Environments (`/endpoints`) และการผสาน Portainer.io แบบ 2 ทาง
+
+![Unified Environment Management (/endpoints)](assets/08-endpoints-environment-management.jpg)
+![2-Step Environment Quick Setup Wizard & Per-Endpoint RBAC](assets/09-environment-quick-setup-wizard.jpg)
+
+- **การแยก Domain ชัดเจน:** ตาราง `environments` (`001_init.sql`) ใช้แทน Stage ของแอปพลิเคชัน (`Org -> Project -> Environment` เช่น `dev`, `staging`, `production`) ส่วน `002_endpoints.sql` เพิ่ม `endpoints`, `endpoint_groups`, `endpoint_tags` และ `endpoint_access` สำหรับโครงสร้างพื้นฐาน (`/endpoints`) โดยเฉพาะ จึงไม่ชนกันทั้งใน SQLite WAL และ PostgreSQL 16+
+- **Unified Endpoint Router (4 Backends):** เมนู **Active Environment** และ `/api/v1/endpoints/{id}/...` รวมถึง `/api/v1/resources/...?endpoint_id=` กระจายคำสั่งไปยังปลายทาง 4 รูปแบบอัตโนมัติ:
+  1. `socket` — Docker Engine ผ่าน Local Unix Socket / Windows Named Pipe
+  2. `seaport_agent` / `edge_agent` — Outbound `mTLS 1.3 + yamux` Tunnel Hub (`Hub.CallRPC`)
+  3. `docker_api` — Direct Moby Engine v29 Client (`NewMobyEngineWithConfig`) พร้อมถอดรหัส TLS CA/Cert/Key จาก Envelope Vault
+  4. `portainer_synced` — Two-Way Portainer Proxy (`bridge.Service`) รองรับทั้ง Docker Proxy (`/api/endpoints/{id}/docker/...`), Kubernetes Namespaces Proxy (`/kubernetes/api/v1/namespaces`) และการซิงค์สร้าง/แก้ไข/ลบ Endpoint (`POST/PUT/DELETE /api/endpoints`)
+- **2-Step Quick Setup Wizard & CWE-639 Manage Access Guard:** สร้างคำสั่งติดตั้ง Copy-Ready แยก OS (`Linux & Windows WSL` / `Windows WCS`) และออก One-Time Join Token อัตโนมัติ พร้อมตรวจสอบสิทธิ์ราย Endpoint ใน `AuthorizeEndpoint` (`endpoint_admin`, `operator`, `helpdesk`, `read_only`)

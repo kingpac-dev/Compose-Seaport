@@ -148,4 +148,36 @@ func TestEndToEndSetupStackResolvedAndSecurityHTTP(t *testing.T) {
 	if rec.Code != 200 || !bytes.Contains(rec.Body.Bytes(), []byte("nginx:1.27-alpine")) {
 		t.Fatalf("expected resolved YAML with nginx:1.27-alpine, got %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 6. Verify /endpoints CRUD, Groups, Tags & SPA fallback HTTP routes
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/endpoints", nil)
+	req.Header.Set("Authorization", "Bearer "+setupResp.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || !bytes.Contains(rec.Body.Bytes(), []byte(`"name":"local"`)) {
+		t.Fatalf("expected 200 with seeded local endpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	epBody, _ := json.Marshal(map[string]any{
+		"name":         "docker-prod02",
+		"env_type":     "docker_standalone",
+		"connect_mode": "portainer_agent",
+		"url":          "tcp://192.168.1.88:9001",
+		"group_name":   "Production",
+		"tags":         []string{"prod", "thailand"},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/endpoints", bytes.NewReader(epBody))
+	req.Header.Set("Authorization", "Bearer "+setupResp.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 201 || !bytes.Contains(rec.Body.Bytes(), []byte("portainer/agent")) {
+		t.Fatalf("expected 201 creating endpoint with wizard commands, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Embedded SPA client route /endpoints returns index.html 200 OK
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/endpoints", nil))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 for SPA route /endpoints, got %d", rec.Code)
+	}
 }

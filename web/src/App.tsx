@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { Anchor, ArrowRightLeft, Box, FolderKanban, LayoutDashboard, Layers, LogOut, Rocket, Server, Settings } from 'lucide-react';
-import { apiFetch, type Environment, type Organization, type Project, type SetupStatus } from './api/client';
+import { Anchor, ArrowRightLeft, Box, FolderKanban, Globe, LayoutDashboard, Layers, LogOut, Rocket, Server, Settings } from 'lucide-react';
+import { apiFetch, type EndpointItem, type Environment, type Organization, type Project, type SetupStatus } from './api/client';
 import { I18nProvider, useI18n } from './i18n';
 import { DashboardPage } from './pages/DashboardPage';
+import { EndpointsPage } from './pages/EndpointsPage';
 import { LoginPage } from './pages/LoginPage';
 import { NodesPage } from './pages/NodesPage';
 import { PortainerBridgePage } from './pages/PortainerBridgePage';
@@ -16,15 +17,23 @@ import { TemplatesPage } from './pages/TemplatesPage';
 
 const queryClient = new QueryClient();
 
-type PageKey = 'dashboard' | 'stacks' | 'resources' | 'projects' | 'nodes' | 'portainer' | 'templates' | 'settings';
+type PageKey = 'dashboard' | 'stacks' | 'resources' | 'projects' | 'nodes' | 'endpoints' | 'portainer' | 'templates' | 'settings';
+
+function initialPageFromLocation(): PageKey {
+  const path = window.location.pathname.toLowerCase();
+  const hash = window.location.hash.toLowerCase();
+  if (path.startsWith('/endpoints') || hash.includes('/endpoints')) return 'endpoints';
+  return 'dashboard';
+}
 
 function Shell() {
   const { t, locale, setLocale } = useI18n();
-  const [page, setPage] = useState<PageKey>('dashboard');
+  const [page, setPage] = useState<PageKey>(initialPageFromLocation);
   const [selectedStackId, setSelectedStackId] = useState<string>('');
   const [orgId, setOrgId] = useState('');
   const [projectId, setProjectId] = useState('');
   const [envId, setEnvId] = useState('');
+  const [activeEndpointId, setActiveEndpointId] = useState('');
 
   const setupQ = useQuery({ queryKey: ['setup_status'], queryFn: () => apiFetch<SetupStatus>('/api/v1/setup/status') });
   const meQ = useQuery({
@@ -49,6 +58,11 @@ function Shell() {
     queryFn: () => apiFetch<Environment[]>(`/api/v1/environments?project_id=${projectId}`),
     enabled: !!projectId,
   });
+  const endpointsQ = useQuery({
+    queryKey: ['endpoints_sidebar', orgId],
+    queryFn: () => apiFetch<EndpointItem[]>(`/api/v1/endpoints?org_id=${orgId}`),
+    enabled: !!orgId,
+  });
 
   useEffect(() => {
     if (!orgId && orgsQ.data && orgsQ.data.length > 0) setOrgId(orgsQ.data[0].id);
@@ -61,6 +75,20 @@ function Shell() {
   useEffect(() => {
     if (!envId && envsQ.data && envsQ.data.length > 0) setEnvId(envsQ.data[0].id);
   }, [envsQ.data, envId]);
+
+  useEffect(() => {
+    if (!activeEndpointId && endpointsQ.data && endpointsQ.data.length > 0) {
+      setActiveEndpointId(endpointsQ.data[0].id);
+    }
+  }, [endpointsQ.data, activeEndpointId]);
+
+  function navigateTo(nextPage: PageKey) {
+    setPage(nextPage);
+    const targetPath = nextPage === 'endpoints' ? '/endpoints' : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.replaceState(null, '', targetPath);
+    }
+  }
 
   if (setupQ.isLoading) {
     return <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">Loading Compose Seaport...</div>;
@@ -90,12 +118,15 @@ function Shell() {
   }
 
   const activeProj = (projsQ.data || []).find((p) => p.id === projectId);
+  const endpointsList = endpointsQ.data || [];
+  const activeEndpoint = endpointsList.find((ep) => ep.id === activeEndpointId) || null;
 
   const navItems: Array<{ key: PageKey; label: string; icon: React.ReactNode }> = [
     { key: 'dashboard', label: t.nav.dashboard, icon: <LayoutDashboard className="h-4 w-4" /> },
     { key: 'stacks', label: t.nav.stacks, icon: <Layers className="h-4 w-4" /> },
     { key: 'resources', label: t.nav.resources, icon: <Box className="h-4 w-4" /> },
     { key: 'projects', label: t.nav.projects, icon: <FolderKanban className="h-4 w-4" /> },
+    { key: 'endpoints', label: t.nav.endpoints, icon: <Globe className="h-4 w-4" /> },
     { key: 'nodes', label: t.nav.nodes, icon: <Server className="h-4 w-4" /> },
     { key: 'portainer', label: t.nav.portainer, icon: <ArrowRightLeft className="h-4 w-4" /> },
     { key: 'templates', label: t.nav.templates, icon: <Rocket className="h-4 w-4" /> },
@@ -122,12 +153,40 @@ function Shell() {
           </div>
         </div>
 
+        {/* Active Environment Selector (Portainer-style Sidebar Switcher) */}
+        <div className="mb-4 rounded-xl border border-slate-800 bg-slate-950/80 p-2.5 text-xs">
+          <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <span>{t.endpoints.activeEnvLabel}</span>
+            {activeEndpoint && (
+              <span
+                className={`rounded-full px-1.5 py-0.2 ${
+                  activeEndpoint.status === 'online' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                }`}
+              >
+                {activeEndpoint.status}
+              </span>
+            )}
+          </div>
+          <select
+            className="seaport-input py-1 text-xs"
+            value={activeEndpointId}
+            onChange={(e) => setActiveEndpointId(e.target.value)}
+          >
+            <option value="">{t.endpoints.noneSelected}</option>
+            {endpointsList.map((ep) => (
+              <option key={ep.id} value={ep.id}>
+                {ep.name} ({ep.group_name}){ep.portainer_conn_id ? ' [Portainer]' : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <nav className="flex-1 space-y-1">
           {navItems.map((it) => (
             <button
               key={it.key}
               type="button"
-              onClick={() => setPage(it.key)}
+              onClick={() => navigateTo(it.key)}
               className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
                 page === it.key ? 'bg-cyan-500/15 text-cyan-300' : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
               }`}
@@ -178,20 +237,39 @@ function Shell() {
               projectSlug={activeProj?.slug || 'default'}
               onSelectStack={(id) => {
                 setSelectedStackId(id);
-                setPage('stacks');
+                navigateTo('stacks');
               }}
             />
           )}
           {page === 'stacks' && <StacksPage envId={envId} projectSlug={activeProj?.slug || 'default'} initialStackId={selectedStackId} />}
-          {page === 'resources' && <ResourcesPage />}
+          {page === 'resources' && (
+            <ResourcesPage
+              activeEndpoint={activeEndpoint}
+              endpoints={endpointsList}
+              onSelectEndpoint={(ep) => setActiveEndpointId(ep ? ep.id : '')}
+              onManageEndpoints={() => navigateTo('endpoints')}
+            />
+          )}
           {page === 'projects' && <ProjectsPage orgId={orgId} projectId={projectId} envId={envId} />}
+          {page === 'endpoints' && (
+            <EndpointsPage
+              orgId={orgId}
+              activeEndpointId={activeEndpointId}
+              onSelectEndpoint={(ep) => setActiveEndpointId(ep ? ep.id : '')}
+              onOpenResources={(ep) => {
+                setActiveEndpointId(ep.id);
+                navigateTo('resources');
+              }}
+            />
+          )}
           {page === 'nodes' && <NodesPage orgId={orgId} />}
           {page === 'portainer' && (
             <PortainerBridgePage
               orgId={orgId}
               envId={envId}
               projectSlug={activeProj?.slug || 'default'}
-              onTakeoverDone={() => setPage('stacks')}
+              onTakeoverDone={() => navigateTo('stacks')}
+              onOpenEndpoints={() => navigateTo('endpoints')}
             />
           )}
           {page === 'templates' && (
@@ -200,7 +278,7 @@ function Shell() {
               projectSlug={activeProj?.slug || 'default'}
               onDeployed={(sid) => {
                 setSelectedStackId(sid);
-                setPage('stacks');
+                navigateTo('stacks');
               }}
             />
           )}

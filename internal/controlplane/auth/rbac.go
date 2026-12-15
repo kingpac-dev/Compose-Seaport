@@ -55,6 +55,7 @@ func NewRBAC(store *db.DB) (*RBAC, error) {
 		{"role:org_admin", "*", "node/*", "*"},
 		{"role:org_admin", "*", "secret/*", "*"},
 		{"role:org_admin", "*", "bridge/*", "*"},
+		{"role:org_admin", "*", "endpoint/*", "*"},
 		{"role:org_admin", "*", "backup/*", "*"},
 		{"role:org_admin", "*", "audit/*", "read"},
 		{"role:developer", "*", "stack/*", "read"},
@@ -62,10 +63,12 @@ func NewRBAC(store *db.DB) (*RBAC, error) {
 		{"role:developer", "*", "stack/*", "deploy"},
 		{"role:developer", "*", "secret/*", "read"},
 		{"role:developer", "*", "secret/*", "write"},
+		{"role:developer", "*", "endpoint/*", "read"},
 		{"role:developer", "*", "backup/*", "read"},
 		{"role:viewer", "*", "stack/*", "read"},
 		{"role:viewer", "*", "project/*", "read"},
 		{"role:viewer", "*", "node/*", "read"},
+		{"role:viewer", "*", "endpoint/*", "read"},
 		{"role:viewer", "*", "audit/*", "read"},
 	}
 	for _, p := range policies {
@@ -114,6 +117,7 @@ func (r *RBAC) Reload(ctx context.Context) error {
 		{"role:org_admin", "*", "node/*", "*"},
 		{"role:org_admin", "*", "secret/*", "*"},
 		{"role:org_admin", "*", "bridge/*", "*"},
+		{"role:org_admin", "*", "endpoint/*", "*"},
 		{"role:org_admin", "*", "backup/*", "*"},
 		{"role:org_admin", "*", "audit/*", "read"},
 		{"role:developer", "*", "stack/*", "read"},
@@ -121,10 +125,12 @@ func (r *RBAC) Reload(ctx context.Context) error {
 		{"role:developer", "*", "stack/*", "deploy"},
 		{"role:developer", "*", "secret/*", "read"},
 		{"role:developer", "*", "secret/*", "write"},
+		{"role:developer", "*", "endpoint/*", "read"},
 		{"role:developer", "*", "backup/*", "read"},
 		{"role:viewer", "*", "stack/*", "read"},
 		{"role:viewer", "*", "project/*", "read"},
 		{"role:viewer", "*", "node/*", "read"},
+		{"role:viewer", "*", "endpoint/*", "read"},
 		{"role:viewer", "*", "audit/*", "read"},
 	}
 	for _, p := range policies {

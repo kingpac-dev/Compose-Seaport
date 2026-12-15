@@ -33,6 +33,7 @@
 
 ![4-Layer Defense-in-Depth & Envelope Vault](docs/assets/05-security-defense-in-depth.jpg)
 - **Portainer.io Bridge & Guided Takeover:** Connect existing Portainer servers via `X-API-Key`, manage endpoints/containers in Co-existence mode, run a Dry-Run Migration Readiness Audit, and adopt stacks into `/opt/stacks` **without stopping running containers**.
+- **Unified Environment Management (`/endpoints`):** Portainer-parity Environment management with **Groups** (`Production`, `UAT`, `DevOps`, `Unassigned`), **Tags**, per-endpoint **Manage access** RBAC policies, a 2-step **Environment Quick Setup Wizard** (Docker Standalone/Swarm, Podman, Kubernetes, ACI, Seaport Outbound mTLS Agent, Portainer Agent `:9001`, API, Socket), and two-way sync of **Portainer.io Environments** (`GET/POST/PUT/DELETE /api/endpoints` + Docker/Kubernetes proxy).
 - **Bilingual Embedded Web UI:** React 19 + TypeScript + Tailwind 4 + `monaco-yaml` + `@xterm/xterm` (binary resize `0x01`) + Virtualized SSE Logs (`Last-Event-ID`, pure text nodes) + `@xyflow/react` & `elkjs` Topology Graph, supporting **English / Thai (EN/TH)**.
 
 ---
@@ -73,6 +74,18 @@ Open `http://<server-ip>:8080` to complete the **First-Run Web Setup Wizard** (o
    ```bash
    docker compose -f deploy/production-cluster/compose.build-node.yaml up -d --build
    ```
+
+---
+
+## Unified Environment Management (`/endpoints`) & Two-Way Portainer.io Sync
+
+![Unified Environment Management (/endpoints)](docs/assets/08-endpoints-environment-management.jpg)
+![2-Step Environment Quick Setup Wizard & Per-Endpoint RBAC](docs/assets/09-environment-quick-setup-wizard.jpg)
+
+- **Portainer-Parity `/endpoints` Console:** Search, filter by source (`Compose Seaport` / `Portainer.io`) or **Group** (`Production`, `UAT`, `DevOps`, `Unassigned`), sort columns, live `Ping` snapshot inspection, bulk `Remove` (with optional remote Portainer deletion), and **Tags** management.
+- **2-Step Quick Setup Wizard:** Connect **Docker Standalone**, **Docker Swarm**, **Podman**, **Kubernetes**, **ACI**, or **Portainer.io Sync** via **Outbound Seaport Agent (`mTLS + yamux`)**, **Portainer Agent (`:9001`)**, **Direct TLS API (`:2376`, certs encrypted in Envelope Vault)**, or **Local Socket** with copy-ready commands for `Linux & Windows WSL` and `Windows WCS`.
+- **Per-Endpoint `Manage access` (CWE-639 Guard):** Assign granular roles (`endpoint_admin`, `operator`, `helpdesk`, `read_only`) per environment.
+- **Active Environment Switcher & Two-Way Portainer Operations:** Switch your active sidebar Environment to manage containers, images, volumes, networks, logs, or Kubernetes namespaces directly across native hosts or Portainer-backed endpoints, and push name/group/tag edits back to Portainer.io (`PUT /api/endpoints/{id}`).
 
 ---
 

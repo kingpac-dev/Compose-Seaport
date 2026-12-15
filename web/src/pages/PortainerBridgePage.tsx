@@ -9,9 +9,10 @@ interface Props {
   envId: string;
   projectSlug: string;
   onTakeoverDone: () => void;
+  onOpenEndpoints?: () => void;
 }
 
-export function PortainerBridgePage({ orgId, envId, projectSlug, onTakeoverDone }: Props) {
+export function PortainerBridgePage({ orgId, envId, projectSlug, onTakeoverDone, onOpenEndpoints }: Props) {
   const { t } = useI18n();
   const [name, setName] = useState('Primary Portainer');
   const [baseURL, setBaseURL] = useState('https://portainer.internal:9443');
@@ -80,9 +81,31 @@ export function PortainerBridgePage({ orgId, envId, projectSlug, onTakeoverDone 
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-xl font-bold">{t.portainer.title}</h2>
-        <p className="text-xs text-slate-400">{t.portainer.subtitle}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold">{t.portainer.title}</h2>
+          <p className="text-xs text-slate-400">{t.portainer.subtitle}</p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              const sum = await apiFetch<{ endpoints_synced: number; groups_synced: number; tags_synced: number }>(
+                '/api/v1/endpoints/sync-portainer',
+                { method: 'POST', body: JSON.stringify({ org_id: orgId, connection_id: activeConnId }) }
+              );
+              setStatusMsg(`Synced ${sum.endpoints_synced} Environments, ${sum.groups_synced} Groups, and ${sum.tags_synced} Tags to /endpoints.`);
+            }}
+            className="seaport-btn-primary text-xs"
+          >
+            Sync Environments to /endpoints
+          </button>
+          {onOpenEndpoints && (
+            <button type="button" onClick={onOpenEndpoints} className="seaport-btn-secondary text-xs">
+              Open /endpoints
+            </button>
+          )}
+        </div>
       </div>
 
       <form onSubmit={handleConnect} className="seaport-card space-y-3 p-5 text-xs">
