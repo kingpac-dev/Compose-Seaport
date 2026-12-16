@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 	agentclient "github.com/kingpac-dev/compose-seaport/internal/agent/client"
@@ -1541,6 +1542,33 @@ func (s *Service) PingAndRefresh(ctx context.Context, endpointID string) (*types
 		status, string(snapJSON), now, now, ep.ID,
 	)
 	return s.GetEndpoint(ctx, ep.ID)
+}
+
+// PingAll refreshes multiple endpoints concurrently using a bounded worker pool.
+func (s *Service) PingAll(ctx context.Context, list []types.Endpoint) []types.Endpoint {
+	out := make([]types.Endpoint, len(list))
+	if len(list) == 0 {
+		return out
+	}
+	const maxWorkers = 6
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+	for idx := range list {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ep := list[i]
+			if updated, err := s.PingAndRefresh(ctx, ep.ID); err == nil && updated != nil {
+				out[i] = *updated
+			} else {
+				out[i] = ep
+			}
+		}(idx)
+	}
+	wg.Wait()
+	return out
 }
 
 func updateSnapshotCounts(snap *types.EndpointSnapshot, ctrs []types.ContainerSummary) {

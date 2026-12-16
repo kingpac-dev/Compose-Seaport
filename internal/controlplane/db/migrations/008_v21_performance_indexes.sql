@@ -1,0 +1,12 @@
+CREATE INDEX IF NOT EXISTS idx_audit_logs_org_time ON audit_logs(org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deployments_stack_time ON deployments(stack_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stacks_env_updated ON stacks(env_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_role_bindings_user_org ON role_bindings(user_id, org_id);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_cfg_time ON backup_runs(config_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_job_queue_fifo_state ON job_queue_leases(service_fifo_key, state);
+CREATE INDEX IF NOT EXISTS idx_job_queue_created ON job_queue_leases(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_proxy_routes_stack ON proxy_routes(stack_id);
+CREATE INDEX IF NOT EXISTS idx_git_sources_stack ON git_sources(stack_id);
+CREATE INDEX IF NOT EXISTS idx_backup_configs_stack ON backup_configs(stack_id);
+CREATE INDEX IF NOT EXISTS idx_endpoints_org_group ON endpoints(org_id, group_id);
+CREATE INDEX IF NOT EXISTS idx_endpoint_access_ep_user ON endpoint_access(endpoint_id, user_id);

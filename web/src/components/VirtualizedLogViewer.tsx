@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { Check, Copy, Download } from 'lucide-react';
 import { buildAuthSSEURL, type LogEvent } from '../api/client';
+import { copyToClipboard } from '../api/clipboard';
 
 interface VirtualizedLogViewerProps {
   ssePath: string;
   height?: number;
 }
+
+type StreamFilter = 'all' | 'stdout' | 'stderr' | 'system';
 
 // VirtualizedLogViewer connects over SSE (with Last-Event-ID support via EventSource)
 // and renders pure text nodes only (never dangerouslySetInnerHTML) to guarantee XSS safety.
@@ -14,6 +18,8 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
   const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
   const [follow, setFollow] = useState(true);
   const [filterText, setFilterText] = useState('');
+  const [streamFilter, setStreamFilter] = useState<StreamFilter>('all');
+  const [copied, setCopied] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
   const parentRef = useRef<HTMLDivElement | null>(null);
   const seenRef = useRef<Set<number>>(new Set());
@@ -50,14 +56,40 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
 
   const filteredLogs = useMemo(() => {
     const q = filterText.trim().toLowerCase();
-    if (!q) return logs;
-    return logs.filter(
-      (item) =>
+    return logs.filter((item) => {
+      if (streamFilter !== 'all' && item.stream !== streamFilter) return false;
+      if (!q) return true;
+      return (
         (item.line || '').toLowerCase().includes(q) ||
         (item.stream || '').toLowerCase().includes(q) ||
         String(item.seq_id ?? '').includes(q)
-    );
-  }, [logs, filterText]);
+      );
+    });
+  }, [logs, filterText, streamFilter]);
+
+  async function handleCopyLogs() {
+    if (filteredLogs.length === 0) return;
+    const text = filteredLogs.map((l) => `#${l.seq_id} [${l.stream}] ${l.line}`).join('\n');
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }
+  }
+
+  function handleDownloadLogs() {
+    if (filteredLogs.length === 0) return;
+    const text = filteredLogs.map((l) => `#${l.seq_id} [${l.stream}] ${l.line}`).join('\n');
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `seaport-logs-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
 
   const virtualizer = useVirtualizer({
     count: filteredLogs.length,
@@ -88,25 +120,62 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
   return (
     <div className="rounded-lg border border-slate-800 bg-slate-950">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-1.5 text-xs text-slate-400">
-        <span className="flex items-center gap-2">
-          <span className={`h-2 w-2 rounded-full ${dotClass}`} />
-          {statusLabel}
-        </span>
         <div className="flex flex-wrap items-center gap-2">
+          <span className="flex items-center gap-2">
+            <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+            {statusLabel}
+          </span>
+          <div className="flex items-center rounded border border-slate-800 bg-slate-900/70 p-0.5 text-[11px]">
+            {(['all', 'stdout', 'stderr', 'system'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStreamFilter(st)}
+                className={`rounded px-1.5 py-0.5 font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 ${
+                  streamFilter === st
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
           <input
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder="Filter logs..."
-            className="w-36 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-slate-200 placeholder:text-slate-500"
+            className="w-36 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-slate-200 placeholder:text-slate-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
           />
-          <span>
+          <span className="tabular-nums text-[11px] text-slate-400">
             {filteredLogs.length}
-            {filterText.trim() ? ` / ${logs.length}` : ''} lines
+            {filterText.trim() || streamFilter !== 'all' ? ` / ${logs.length}` : ''} lines
           </span>
           <button
             type="button"
+            onClick={() => void handleCopyLogs()}
+            disabled={filteredLogs.length === 0}
+            className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+            title="Copy visible logs"
+          >
+            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadLogs}
+            disabled={filteredLogs.length === 0}
+            className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+            title="Download .log"
+          >
+            <Download className="h-3 w-3" /> .log
+          </button>
+          <button
+            type="button"
             onClick={() => setFollow((v) => !v)}
-            className={`rounded border px-2 py-0.5 ${
+            className={`rounded border px-2 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 ${
               follow
                 ? 'border-cyan-500/40 bg-cyan-950/40 text-cyan-200'
                 : 'border-slate-700 text-slate-300 hover:bg-slate-800'
@@ -117,7 +186,7 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
           <button
             type="button"
             onClick={() => setReconnectTick((n) => n + 1)}
-            className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800"
+            className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
           >
             Reconnect
           </button>
@@ -127,7 +196,7 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
               seenRef.current = new Set();
               setLogs([]);
             }}
-            className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800"
+            className="rounded border border-slate-700 px-2 py-0.5 text-slate-300 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
           >
             Clear
           </button>
@@ -139,7 +208,7 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
         className="overflow-auto font-mono text-xs leading-5"
       >
         {filteredLogs.length === 0 ? (
-          <div className="p-4 text-slate-500">
+          <div className="p-4 text-slate-400">
             {logs.length > 0 ? 'No matching log lines.' : 'Waiting for log events...'}
           </div>
         ) : (
@@ -165,8 +234,8 @@ export function VirtualizedLogViewer({ ssePath, height = 380 }: VirtualizedLogVi
                   }}
                   className={`flex gap-2 px-3 whitespace-pre ${color}`}
                 >
-                  <span className="w-12 shrink-0 select-none text-slate-600">#{item.seq_id}</span>
-                  <span className="w-14 shrink-0 select-none text-slate-500">[{item.stream}]</span>
+                  <span className="w-12 shrink-0 select-none text-slate-500 tabular-nums">#{item.seq_id}</span>
+                  <span className="w-14 shrink-0 select-none text-slate-400">[{item.stream}]</span>
                   <span>{item.line}</span>
                 </div>
               );

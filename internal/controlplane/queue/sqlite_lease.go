@@ -222,7 +222,7 @@ func (q *SQLiteLeaseQueue) ClaimNext(ctx context.Context) (*Job, error) {
 			  AND r2.state = 'running'
 			  AND (r2.lease_expires_at IS NULL OR r2.lease_expires_at >= ?)
 		  ) < ?
-		ORDER BY j.created_at ASC
+		ORDER BY j.created_at ASC, j.id ASC
 		LIMIT 1
 	`)
 	err = conn.QueryRowContext(ctx, selectQ, now, now, q.cfg.PerServerConcurrency).Scan(

@@ -11,6 +11,7 @@ import (
 
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/gitops"
 	"github.com/kingpac-dev/compose-seaport/pkg/security"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 )
@@ -107,6 +108,16 @@ func (s *Server) handleCloneStack(w http.ResponseWriter, r *http.Request, claims
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	// A clone of an administrators-only stack keeps that restriction.
+	srcAdminOnly, err := s.Store.IsStackAdminOnly(r.Context(), srcID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if srcAdminOnly && !s.Auth.RBAC.CanAdministerStacks(claims, targetOrgID, targetProjID, targetEnvID) {
+		writeError(w, http.StatusForbidden, "cloning an administrators-only stack requires an administrator role in the target environment")
+		return
+	}
 	if err := s.Org.CheckStackQuota(r.Context(), targetOrgID); err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
@@ -167,6 +178,14 @@ func (s *Server) handleCloneStack(w http.ResponseWriter, r *http.Request, claims
 	if err := s.Store.UpsertStack(r.Context(), cloned); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if srcAdminOnly {
+		cfg := &gitops.StackBuildConfig{StackID: cloned.ID, AccessMode: "administrators"}
+		if err := s.GitOps.UpsertStackBuildConfig(r.Context(), cfg, "", s.Vault); err != nil {
+			_ = s.Store.DeleteStackRecord(r.Context(), cloned.ID)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save stack access mode: %v", err))
+			return
+		}
 	}
 	s.recordStackRevision(r.Context(), cloned.ID, claims.Email, fmt.Sprintf("Promoted/cloned from %s/%s", src.ProjectSlug, src.Name), files)
 	_ = s.Audit.Record(r.Context(), types.AuditLog{

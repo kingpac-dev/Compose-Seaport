@@ -86,7 +86,7 @@ func NewServer(
 }
 
 func (s *Server) Handler() http.Handler {
-	return securityHeadersMiddleware(s.mux)
+	return securityHeadersMiddleware(gzipMiddleware(s.mux))
 }
 
 func (s *Server) getLogBroker(key string) *streammux.LogBroker {
@@ -273,6 +273,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}", s.requireAuth(s.handleGetEndpoint))
 	s.mux.HandleFunc("PUT /api/v1/endpoints/{id}", s.requireAuth(s.handleUpdateEndpoint))
 	s.mux.HandleFunc("DELETE /api/v1/endpoints/{id}", s.requireAuth(s.handleDeleteEndpoint))
+	s.mux.HandleFunc("POST /api/v1/endpoints/ping-all", s.requireAuth(s.handlePingAllEndpoints))
 	s.mux.HandleFunc("POST /api/v1/endpoints/{id}/ping", s.requireAuth(s.handlePingEndpoint))
 	s.mux.HandleFunc("GET /api/v1/endpoints/{id}/access", s.requireAuth(s.handleListEndpointAccess))
 	s.mux.HandleFunc("PUT /api/v1/endpoints/{id}/access", s.requireAuth(s.handleSetEndpointAccess))
@@ -356,10 +357,16 @@ func (s *Server) registerRoutes() {
 			}
 			if _, err := fs.Stat(distFS, clean); err != nil {
 				// SPA client-side route fallback
+				w.Header().Set("Cache-Control", "no-cache")
 				r2 := r.Clone(r.Context())
 				r2.URL.Path = "/"
 				fileServer.ServeHTTP(w, r2)
 				return
+			}
+			if strings.HasPrefix(clean, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				w.Header().Set("Cache-Control", "no-cache")
 			}
 			fileServer.ServeHTTP(w, r)
 		})

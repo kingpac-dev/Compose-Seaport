@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileJson, Plus, Rocket, Trash2 } from 'lucide-react';
+import { FileJson, Plus, Rocket, Search, Trash2, X } from 'lucide-react';
 import { apiFetch, type EndpointItem, type NodeItem, type TemplateItem } from '../api/client';
+import { useConfirm } from '../components/ConfirmDialog';
+import { TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -19,7 +22,11 @@ function toStrictSlug(raw: string): string {
 
 export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint = null, onDeployed }: Props) {
   const { t } = useI18n();
+  const toast = useToast();
+  const confirm = useConfirm();
   const qc = useQueryClient();
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('all');
   const [selected, setSelected] = useState<TemplateItem | null>(null);
   const [selectedIsCustom, setSelectedIsCustom] = useState(false);
   const [stackName, setStackName] = useState('');
@@ -33,7 +40,6 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
   const [custCat, setCustCat] = useState('Custom');
   const [custDesc, setCustDesc] = useState('');
   const [custYAML, setCustYAML] = useState("services:\n  app:\n    image: nginx:${NGINX_TAG:-1.27-alpine}\n    restart: unless-stopped\n");
-  const [errorMsg, setErrorMsg] = useState('');
 
   const tplQ = useQuery({ queryKey: ['templates'], queryFn: () => apiFetch<TemplateItem[]>('/api/v1/templates') });
   const savedTemplatesQ = useQuery({
@@ -45,8 +51,34 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
     queryFn: () => apiFetch<NodeItem[]>(orgId ? `/api/v1/nodes?org_id=${encodeURIComponent(orgId)}` : '/api/v1/nodes'),
   });
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowCreateCustom(false);
+        setShowImport(false);
+        setSelected(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>(['all']);
+    for (const tpl of [...(tplQ.data || []), ...(savedTemplatesQ.data || []), ...customTemplates]) {
+      if (tpl.category) set.add(tpl.category);
+    }
+    return Array.from(set);
+  }, [tplQ.data, savedTemplatesQ.data, customTemplates]);
+
+  const filterTemplate = (tpl: TemplateItem) => {
+    if (categoryFilter !== 'all' && (tpl.category || 'Custom') !== categoryFilter) return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `${tpl.name} ${tpl.category || ''} ${tpl.description || ''}`.toLowerCase().includes(q);
+  };
+
   function pickTemplate(item: TemplateItem, isCustom = false) {
-    setErrorMsg('');
     setSelected(item);
     setSelectedIsCustom(isCustom);
     setStackName(toStrictSlug(item.name || item.id));
@@ -59,7 +91,6 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
 
   async function parsePortainerCatalog(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
     try {
       const parsed = await apiFetch<TemplateItem[]>('/api/v1/templates/parse-portainer', {
         method: 'POST',
@@ -67,14 +98,14 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
       });
       setCustomTemplates(parsed || []);
       setShowImport(false);
+      toast.success(`Parsed ${(parsed || []).length} templates from Portainer catalog.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to parse Portainer v3 templates JSON');
+      toast.error(err instanceof Error ? err.message : 'Failed to parse Portainer v3 templates JSON');
     }
   }
 
   async function saveCustomTemplate(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
     try {
       await apiFetch<TemplateItem>('/api/v1/templates/custom', {
         method: 'POST',
@@ -89,30 +120,36 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
       setCustName('');
       setCustDesc('');
       setShowCreateCustom(false);
+      toast.success('Saved organization app blueprint.');
       void savedTemplatesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save custom template');
+      toast.error(err instanceof Error ? err.message : 'Failed to save custom template');
     }
   }
 
   async function deleteCustomTemplate(id: string, name: string) {
-    if (!window.confirm(`Delete custom template "${name}"?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Delete custom template "${name}"?`,
+      description: 'Existing deployed stacks are unaffected, but this blueprint will be removed.',
+      confirmLabel: 'Delete Blueprint',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/templates/custom/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (selected?.id === id) {
         setSelected(null);
       }
+      toast.success(`Deleted blueprint "${name}".`);
       void savedTemplatesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete custom template');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete custom template');
     }
   }
 
   async function handleDeploy(e: React.FormEvent) {
     e.preventDefault();
     if (!selected) return;
-    setErrorMsg('');
     const targetNode = nodeId || activeEndpoint?.node_id || nodesQ.data?.[0]?.id || 'local-node';
     try {
       const st = await apiFetch<{ id: string }>('/api/v1/templates/deploy', {
@@ -128,9 +165,10 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
         }),
       });
       await qc.invalidateQueries({ queryKey: ['stacks'] });
+      toast.success(`Deployed stack "${toStrictSlug(stackName)}" from template.`);
       onDeployed(st.id);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Template deployment failed');
+      toast.error(err instanceof Error ? err.message : 'Template deployment failed');
     }
   }
 
@@ -138,7 +176,28 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-xl font-bold">{t.templates.title}</h2>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+            <input
+              data-seaport-search
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search blueprints..."
+              className="seaport-input w-52 py-1 pl-8 pr-7 text-xs"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                aria-label="Clear search"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
           <button type="button" onClick={() => setShowCreateCustom((v) => !v)} className="seaport-btn-primary text-xs">
             <Plus className="h-3.5 w-3.5" /> New Custom Blueprint
           </button>
@@ -148,7 +207,22 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
         </div>
       </div>
 
-      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">{errorMsg}</div>}
+      {categories.length > 1 && (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          {categories.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCategoryFilter(cat)}
+              className={`rounded-lg px-2.5 py-1 font-medium capitalize transition ${
+                categoryFilter === cat ? 'bg-cyan-500 text-slate-950 font-semibold' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+      )}
 
       {showCreateCustom && (
         <form onSubmit={saveCustomTemplate} className="seaport-card space-y-3 p-4 text-xs">
@@ -192,7 +266,7 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
         <div className="space-y-3">
           <div className="text-xs font-semibold uppercase text-emerald-300">Saved Organization Blueprints ({(savedTemplatesQ.data || []).length})</div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {(savedTemplatesQ.data || []).map((tpl) => (
+            {(savedTemplatesQ.data || []).filter(filterTemplate).map((tpl) => (
               <div key={`saved-${tpl.id}`} className="seaport-card flex flex-col justify-between border-emerald-500/30 p-4">
                 <div>
                   <div className="flex items-center justify-between gap-2">
@@ -224,7 +298,7 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
         <div className="space-y-3">
           <div className="text-xs font-semibold uppercase text-cyan-300">Imported Portainer v3 Templates ({customTemplates.length})</div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {customTemplates.map((tpl) => (
+            {customTemplates.filter(filterTemplate).map((tpl) => (
               <div key={`custom-${tpl.id}`} className="seaport-card flex flex-col justify-between border-cyan-500/30 p-4">
                 <div>
                   <div className="flex items-center justify-between">
@@ -242,22 +316,26 @@ export function TemplatesPage({ orgId = '', envId, projectSlug, activeEndpoint =
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {(tplQ.data || []).map((tpl) => (
-          <div key={tpl.id} className="seaport-card flex flex-col justify-between p-4">
-            <div>
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-100">{tpl.name}</span>
-                <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-cyan-300">{tpl.category}</span>
+      {tplQ.isLoading ? (
+        <TableRowsSkeleton rows={3} cols={3} />
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {(tplQ.data || []).filter(filterTemplate).map((tpl) => (
+            <div key={tpl.id} className="seaport-card flex flex-col justify-between p-4">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-100">{tpl.name}</span>
+                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-cyan-300">{tpl.category}</span>
+                </div>
+                <p className="mt-2 text-xs text-slate-400">{tpl.description}</p>
               </div>
-              <p className="mt-2 text-xs text-slate-400">{tpl.description}</p>
+              <button type="button" onClick={() => pickTemplate(tpl, false)} className="seaport-btn-secondary mt-4 text-xs">
+                <Rocket className="h-3.5 w-3.5" /> Configure & Deploy
+              </button>
             </div>
-            <button type="button" onClick={() => pickTemplate(tpl, false)} className="seaport-btn-secondary mt-4 text-xs">
-              <Rocket className="h-3.5 w-3.5" /> Configure & Deploy
-            </button>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
 
       {selected && (
         <form onSubmit={handleDeploy} className="seaport-card space-y-4 p-5 text-xs">

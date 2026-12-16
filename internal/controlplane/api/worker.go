@@ -20,6 +20,7 @@ import (
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/endpoints"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/gitops"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
 	"github.com/kingpac-dev/compose-seaport/pkg/security"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
@@ -282,54 +283,19 @@ func (s *Server) executeGitOpsJob(ctx context.Context, job *queue.Job) error {
 		broker.Publish("stdout", line)
 	}
 
-	if (st.NodeID == "" || st.NodeID == "local-node") && st.DiskPath != "" {
+	if job.JobType == "gitops_cleanup_preview" {
+		// Tearing down a preview needs no fresh manifests and must work even if the repository is unreachable.
+	} else if synced, syncErr := s.syncStackFromGitIfConfigured(ctx, st, p.CommitSHA, sink); syncErr != nil {
+		sink("gitops sync error: " + s.Vault.Redactor().Redact(syncErr.Error()))
+		return syncErr
+	} else if !synced && (st.NodeID == "" || st.NodeID == "local-node") && st.DiskPath != "" {
 		if gitBin, gerr := exec.LookPath("git"); gerr == nil {
 			if _, statErr := os.Stat(filepath.Join(st.DiskPath, ".git")); statErr == nil {
 				cmd := exec.CommandContext(ctx, gitBin, "-C", st.DiskPath, "pull", "--ff-only")
 				if out, perr := cmd.CombinedOutput(); perr != nil {
-					sink("git pull warning: " + strings.TrimSpace(string(out)))
+					sink("git pull warning: " + s.Vault.Redactor().Redact(strings.TrimSpace(string(out))))
 				} else {
-					sink("git pull: " + strings.TrimSpace(string(out)))
-				}
-			} else {
-				var repoURL, branch string
-				if qerr := s.Store.QueryRow(ctx, `SELECT repo_url, branch FROM git_sources WHERE stack_id = ? LIMIT 1`, st.ID).Scan(&repoURL, &branch); qerr == nil && repoURL != "" {
-					if branch == "" {
-						branch = "main"
-					}
-					if strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, " \t\r\n\x00") {
-						return fmt.Errorf("invalid gitops branch %q", branch)
-					}
-					if verr := security.ValidateExternalURL(repoURL, s.Cfg.AllowPrivateURLs); verr != nil {
-						return fmt.Errorf("blocked gitops repo_url: %w", verr)
-					}
-					tmpDir, terr := os.MkdirTemp("", "seaport-gitops-*")
-					if terr == nil {
-						defer os.RemoveAll(tmpDir)
-						cmd := exec.CommandContext(ctx, gitBin, "clone", "--depth", "1", "--branch", branch, "--", repoURL, tmpDir)
-						if out, cerr := cmd.CombinedOutput(); cerr != nil {
-							sink("git clone warning: " + strings.TrimSpace(string(out)))
-						} else if s.LocalAgent != nil && s.LocalAgent.FS != nil {
-							var files types.StackFiles
-							for _, candidate := range []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"} {
-								if raw, rerr := os.ReadFile(filepath.Join(tmpDir, candidate)); rerr == nil {
-									files.ComposeFilename = candidate
-									files.ComposeYAML = string(raw)
-									break
-								}
-							}
-							if envRaw, eerr := os.ReadFile(filepath.Join(tmpDir, ".env")); eerr == nil {
-								files.DotEnv = string(envRaw)
-							}
-							if files.ComposeYAML != "" {
-								if _, werr := s.LocalAgent.FS.WriteStackFiles(st.ProjectSlug, st.Name, files); werr != nil {
-									sink("sync stack files warning: " + werr.Error())
-								} else {
-									sink("synced " + files.ComposeFilename + " from " + repoURL + " (" + branch + ")")
-								}
-							}
-						}
-					}
+					sink("git pull: " + s.Vault.Redactor().Redact(strings.TrimSpace(string(out))))
 				}
 			}
 		}
@@ -365,6 +331,95 @@ func (s *Server) executeGitOpsJob(ctx context.Context, job *queue.Job) error {
 		s.Audit.DispatchNotification(ctx, orgID, fmt.Sprintf("GitOps %s (%s)", st.Name, job.JobType), fmt.Sprintf("Status: %s", status))
 	}
 	return execErr
+}
+
+func (s *Server) syncStackFromGitIfConfigured(ctx context.Context, st *types.Stack, commitHint string, sink func(string)) (bool, error) {
+	if s.GitOps == nil || st == nil {
+		return false, nil
+	}
+	var fetchOpts gitops.FetchOptions
+	var hasConfig bool
+	if cfg, encPass, err := s.GitOps.GetStackBuildConfig(ctx, st.ID); err == nil && cfg != nil && cfg.RepoURL != "" {
+		hasConfig = true
+		fetchOpts = gitops.FetchOptions{
+			RepoURL:         cfg.RepoURL,
+			Reference:       cfg.Reference,
+			ComposePath:     cfg.ComposePath,
+			AdditionalPaths: cfg.AdditionalPaths,
+			AuthEnabled:     cfg.AuthEnabled,
+			AuthUsername:    cfg.AuthUsername,
+			SkipTLSVerify:   cfg.SkipTLSVerify,
+		}
+		if cfg.AuthEnabled && encPass != "" && s.Vault != nil {
+			plain, derr := s.Vault.OpenString(encPass)
+			if derr != nil {
+				return false, fmt.Errorf("decrypt git auth credentials: %w", derr)
+			}
+			fetchOpts.AuthPassword = plain
+			s.Vault.Redactor().Add(plain)
+		}
+	} else {
+		var repoURL, branch string
+		if qerr := s.Store.QueryRow(ctx, `SELECT repo_url, branch FROM git_sources WHERE stack_id = ? LIMIT 1`, st.ID).Scan(&repoURL, &branch); qerr == nil && repoURL != "" {
+			hasConfig = true
+			fetchOpts = gitops.FetchOptions{
+				RepoURL:   repoURL,
+				Reference: branch,
+			}
+		}
+	}
+	if !hasConfig {
+		return false, nil
+	}
+	if err := security.ValidateExternalURL(fetchOpts.RepoURL, s.Cfg.AllowPrivateURLs); err != nil {
+		return true, fmt.Errorf("blocked gitops repo_url: %w", err)
+	}
+	res, err := gitops.FetchRepoCompose(ctx, fetchOpts, s.Vault.Redactor())
+	if err != nil {
+		return true, err
+	}
+	// Keep .env values edited in Compose Seaport, but let values that came from the repository follow the repository.
+	repoEnvBaseline, berr := s.GitOps.LoadRepoEnvBaseline(ctx, st.ID, s.Vault)
+	if berr != nil {
+		return true, fmt.Errorf("load repository env baseline: %w", berr)
+	}
+	mergedEnv, composeFilename := res.DotEnv, res.ComposeFilename
+	if existing := s.readStackFilesWithRevisionFallback(ctx, st); strings.TrimSpace(existing.ComposeYAML) != "" {
+		mergedEnv = gitops.RebaseDotEnv(repoEnvBaseline, res.DotEnv, existing.DotEnv)
+		// Writing a second compose file would leave the old one winning Docker Compose discovery.
+		composeFilename = existing.ComposeFilename
+	}
+	files := types.StackFiles{
+		ComposeFilename: composeFilename,
+		ComposeYAML:     res.ComposeYAML,
+		DotEnv:          mergedEnv,
+	}
+	// GitOps sync only pulls validated compose definitions into File-First storage; privileged runtime flags remain guarded.
+	if err := security.ValidateComposeSecurity(files.ComposeYAML, false); err != nil {
+		return true, fmt.Errorf("gitops compose security policy blocked sync: %w", err)
+	}
+	if _, err := s.WriteStackFiles(ctx, st.NodeID, st.ProjectSlug, st.Name, files); err != nil {
+		return true, err
+	}
+	if err := s.GitOps.SaveRepoEnvBaseline(ctx, st.ID, res.DotEnv, s.Vault); err != nil {
+		return true, err
+	}
+	shortSHA := res.CommitSHA
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	if res.CommitSHA != "" {
+		_ = s.GitOps.UpdateLastCommitSHA(ctx, st.ID, res.CommitSHA)
+	}
+	msg := "GitOps sync"
+	if shortSHA != "" {
+		msg = fmt.Sprintf("GitOps sync @ %s", shortSHA)
+	} else if commitHint != "" {
+		msg = fmt.Sprintf("GitOps sync (%s)", commitHint)
+	}
+	s.recordStackRevision(ctx, st.ID, "gitops-sync", msg, files)
+	sink(fmt.Sprintf("synced %s (%s) from %s", res.ComposePath, res.Branch, fetchOpts.RepoURL))
+	return true, nil
 }
 
 func (s *Server) executeBackupJob(ctx context.Context, job *queue.Job) error {

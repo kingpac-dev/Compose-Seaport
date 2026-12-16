@@ -1,8 +1,8 @@
 # คู่มือการติดตั้ง ตั้งค่า และใช้งานบน Ubuntu 26.04 LTS
-## แพลตฟอร์ม Compose Seaport v1.0 (File-First Docker Compose & Self-Hosted PaaS)
+## แพลตฟอร์ม Compose Seaport v2.1 (File-First Docker Compose & Self-Hosted PaaS)
 
 **รหัสเอกสาร:** DOC-10-UBUNTU-26-04-GUIDE  
-**เวอร์ชัน:** 1.0  
+**เวอร์ชัน:** 2.1 (ดูคู่มือฉบับรวมทุกแพลตฟอร์มได้ที่ [11_installation_and_user_manual_v2_1.md](11_installation_and_user_manual_v2_1.md))  
 **ระบบปฏิบัติการเป้าหมาย:** Ubuntu 26.04 LTS (`x86_64` / `arm64`) + Docker Engine v29+ + Docker Compose v5+
 
 ![Compose Seaport Hero Banner](assets/01-hero-banner.jpg)
@@ -16,6 +16,7 @@
 4. [บทที่ 4: คู่มือการตั้งค่าระบบอย่างละเอียด (Configuration Reference)](#บทที่-4-คู่มือการตั้งค่าระบบอย่างละเอียด-configuration-reference)
 5. [บทที่ 5: คู่มือการใช้งานแพลตฟอร์มครบทุกเมนู (User Manual)](#บทที่-5-คู่มือการใช้งานแพลตฟอร์มครบทุกเมนู-user-manual)
 6. [บทที่ 6: การดูแลรักษาและการแก้ไขปัญหาที่พบบ่อย (Runbook & Troubleshooting)](#บทที่-6-การดูแลรักษาและการแก้ไขปัญหาที่พบบ่อย-runbook--troubleshooting)
+7. [บทที่ 18: ระบบประสิทธิภาพสูงสุดและ UX/UI ระดับสากลใน Compose Seaport v2.1](#18-ระบบประสิทธิภาพสูงสุดและ-uxui-ระดับสากลใน-compose-seaport-v21)
 
 ---
 
@@ -123,6 +124,8 @@ sudo ufw status
 ---
 
 ## บทที่ 3: คู่มือการติดตั้ง Compose Seaport (4 รูปแบบ)
+
+![Compose Seaport v2.1 Deployment Topologies and Install Matrix](assets/19-deployment-topologies-and-install-matrix.jpg)
 
 ดึงซอร์สโค้ดลงเครื่อง Ubuntu 26.04 LTS ก่อนเริ่มติดตั้ง:
 
@@ -610,6 +613,23 @@ docker exec -i <postgres-container> pg_restore -U seaport -d app --clean --if-ex
    - จัดกลุ่มเมนูเป็น 4 Planes ชัดเจน (`Overview`, `Compute & Workloads`, `Delivery & Fleet`, `Governance`) พร้อม Responsive Mobile Drawer และ Breadcrumb Bar (`Org › Project › Environment`)
 3. **Asymmetric Split-Screen Onboarding/Login & Keyboard-First Command Palette:**
    - หน้า Login & First-Run Setup Wizard ออกแบบเป็น Split-Screen พร้อมสรุปคุณสมบัติสถาปัตยกรรมฝั่งซ้าย และกล่อง **Quick Jump (`Ctrl+K`)** รองรับการนำทางด้วยคีย์บอร์ด (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`) ทั้งภาษาอังกฤษและภาษาไทย (EN/TH)
+
+---
+
+## 18. ระบบประสิทธิภาพสูงสุดและ UX/UI ระดับสากลใน Compose Seaport v2.1
+
+![Compose Seaport v2.1 Full-Stack Performance Architecture](assets/16-v21-performance-architecture.jpg)
+
+1. **Backend & Database Performance Engine:**
+   - เพิ่ม **12 Secondary Indexes** (`008_v21_performance_indexes.sql`), ปรับ SQLite WAL (`temp_store=MEMORY`, `cache_size=-16000`) และแก้ลำดับคิว FIFO เป็น `ORDER BY created_at ASC, id ASC` (UUIDv7)
+   - เพิ่ม `gzipMiddleware` (`gzip.BestSpeed`) ที่บายพาส WebSocket/SSE/`/logs`/`/terminal`, `Cache-Control: public, max-age=31536000, immutable` บน `/assets/*`, O(1) `userOrgs` RBAC cache และ `POST /api/v1/endpoints/ping-all` แบบ 6-worker parallel
+2. **Frontend Bundle & Sub-Second UX Primitives:**
+   - ทำ Route-Level `React.lazy` Splitting + Hover Prefetch และ CSS Splitting ทำให้ initial JS ลดลงเหลือ `323.65 kB` (`99.13 kB` gzip) และ CSS เหลือ `71.01 kB` (`11.03 kB` gzip)
+   - แทนที่ `window.confirm()` ทั้งหมด 25 จุดด้วย `<ConfirmDialog />` + `<ToastProvider />`, เพิ่ม Skeleton Loaders, `useDebouncedValue(..., 250)`, และคีย์ลัดสากล (`Ctrl+K`, `/`, `?`, `G + <key>`, `Ctrl+S`, `Esc`)
+3. **Stacks Web IDE v2.1, Sticky Inspector & Governance Console:**
+   - ![Stacks Web IDE v2.1 & Sticky Container Inspector](assets/17-stacks-ide-and-container-inspector.jpg)
+   - ![Keyboard-First UX & 5-Tab Governance Console](assets/18-keyboard-first-ux-and-governance-console.jpg)
+   - แบ่ง `Projects & PaaS` เป็น 4 sub-tabs, แบ่ง `Governance & Settings` เป็น 5 sub-tabs พร้อม `maskWebhookURL`, และเพิ่ม Sticky Container Inspector บน `/resources` พร้อม Virtualized Stream Filter (`all | stdout | stderr | system`) + Copy / `.log` export
 
 
 

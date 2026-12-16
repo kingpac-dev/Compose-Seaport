@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
@@ -221,8 +222,7 @@ func (s *Server) handleFleetDriftSummary(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	items := []stackDriftResult{}
-	inSync, drifted, unreachable := 0, 0, 0
+	targets := make([]types.Stack, 0, len(stacks))
 	for i := range stacks {
 		st := stacks[i]
 		if orgFilter != "" {
@@ -235,26 +235,48 @@ func (s *Server) handleFleetDriftSummary(w http.ResponseWriter, r *http.Request,
 		if aerr != nil || !ok {
 			continue
 		}
-		res := s.inspectStackDrift(r.Context(), &st)
-		// Strip bulky YAML from fleet summary to keep payload lightweight.
-		res.DiskComposeYAML = ""
-		res.RevisionComposeYAML = ""
-		if !res.Reachable {
+		targets = append(targets, st)
+	}
+
+	results := make([]stackDriftResult, len(targets))
+	if len(targets) > 0 {
+		const maxWorkers = 6
+		sem := make(chan struct{}, maxWorkers)
+		var wg sync.WaitGroup
+		for idx := range targets {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				st := targets[i]
+				res := s.inspectStackDrift(r.Context(), &st)
+				// Strip bulky YAML from fleet summary to keep payload lightweight.
+				res.DiskComposeYAML = ""
+				res.RevisionComposeYAML = ""
+				results[i] = res
+			}(idx)
+		}
+		wg.Wait()
+	}
+
+	inSync, drifted, unreachable := 0, 0, 0
+	for i := range results {
+		if !results[i].Reachable {
 			unreachable++
-		} else if res.Drifted {
+		} else if results[i].Drifted {
 			drifted++
 		} else {
 			inSync++
 		}
-		items = append(items, res)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"total":       len(items),
+		"total":       len(results),
 		"in_sync":     inSync,
 		"drifted":     drifted,
 		"unreachable": unreachable,
-		"items":       items,
+		"items":       results,
 	})
 }
 

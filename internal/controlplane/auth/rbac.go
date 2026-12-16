@@ -33,6 +33,7 @@ type RBAC struct {
 	mu       sync.RWMutex
 	enforcer *casbin.Enforcer
 	store    *db.DB
+	userOrgs map[string]map[string]bool
 }
 
 // NewRBAC creates a Casbin domain-scoped RBAC enforcer backed by DB role_bindings.
@@ -53,7 +54,7 @@ func NewRBAC(store *db.DB) (*RBAC, error) {
 		}
 	}
 
-	r := &RBAC{enforcer: e, store: store}
+	r := &RBAC{enforcer: e, store: store, userOrgs: map[string]map[string]bool{}}
 	if err := r.Reload(context.Background()); err != nil {
 		return nil, err
 	}
@@ -95,24 +96,19 @@ func builtinPolicies() [][]string {
 // ValidRoles lists the built-in assignable roles.
 var ValidRoles = map[string]bool{"superadmin": true, "org_admin": true, "developer": true, "viewer": true}
 
-// HasAnyOrgRole reports whether claims has any binding inside orgID (at any project/env scope).
-func (r *RBAC) HasAnyOrgRole(ctx context.Context, claims *Claims, orgID string) bool {
+// HasAnyOrgRole reports whether claims has any binding inside orgID (O(1) cached lookup).
+func (r *RBAC) HasAnyOrgRole(_ context.Context, claims *Claims, orgID string) bool {
 	if claims == nil {
 		return false
 	}
 	if claims.IsSuperAdmin {
 		return true
 	}
-	bindings, err := r.store.ListRoleBindings(ctx, claims.UserID)
-	if err != nil {
-		return false
-	}
-	for _, b := range bindings {
-		if b.OrgID == orgID {
-			return true
-		}
-	}
-	return false
+	r.mu.RLock()
+	orgs := r.userOrgs[claims.UserID]
+	ok := orgs[orgID] || orgs["*"]
+	r.mu.RUnlock()
+	return ok
 }
 
 // Domain builds a normalized org:project:env domain string.
@@ -143,13 +139,19 @@ func (r *RBAC) Reload(ctx context.Context) error {
 	for _, p := range builtinPolicies() {
 		_, _ = r.enforcer.AddPolicy(p[0], p[1], p[2], p[3])
 	}
+	nextOrgs := make(map[string]map[string]bool)
 	for _, b := range bindings {
 		roleName := b.Role
 		if !strings.HasPrefix(roleName, "role:") {
 			roleName = "role:" + roleName
 		}
 		_, _ = r.enforcer.AddGroupingPolicy(b.UserID, roleName, Domain(b.OrgID, b.ProjectID, b.EnvID))
+		if nextOrgs[b.UserID] == nil {
+			nextOrgs[b.UserID] = map[string]bool{}
+		}
+		nextOrgs[b.UserID][b.OrgID] = true
 	}
+	r.userOrgs = nextOrgs
 	return nil
 }
 
@@ -179,8 +181,14 @@ func (r *RBAC) Enforce(claims *Claims, orgID, projectID, envID, object, action s
 	return false
 }
 
+// CanAdministerStacks reports whether claims holds an administrator role (superadmin or org_admin) in the scope.
+// Only those roles are granted the wildcard action on stack/*.
+func (r *RBAC) CanAdministerStacks(claims *Claims, orgID, projectID, envID string) bool {
+	return r.Enforce(claims, orgID, projectID, envID, "stack/*", "admin")
+}
+
 // AuthorizeStack prevents CWE-639 IDOR by resolving the stack's true (org, project, env) from DB
-// before checking RBAC permissions.
+// before checking RBAC permissions. Stacks in access_mode "administrators" are hidden from every other role.
 func (r *RBAC) AuthorizeStack(ctx context.Context, claims *Claims, stackID, action string) (bool, string, error) {
 	st, err := r.store.GetStack(ctx, stackID)
 	if err != nil {
@@ -191,5 +199,14 @@ func (r *RBAC) AuthorizeStack(ctx context.Context, claims *Claims, stackID, acti
 		return false, "", err
 	}
 	allowed := r.Enforce(claims, orgID, projectID, st.EnvID, "stack/"+stackID, action)
+	if allowed && !claims.IsSuperAdmin {
+		adminOnly, aerr := r.store.IsStackAdminOnly(ctx, stackID)
+		if aerr != nil {
+			return false, orgID, aerr
+		}
+		if adminOnly {
+			allowed = r.CanAdministerStacks(claims, orgID, projectID, st.EnvID)
+		}
+	}
 	return allowed, orgID, nil
 }

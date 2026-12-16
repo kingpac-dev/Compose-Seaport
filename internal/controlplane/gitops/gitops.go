@@ -5,13 +5,17 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/vault"
 )
 
 // GitSource represents a linked Git repository & webhook trigger for a stack.
@@ -303,4 +307,189 @@ func ShouldTrigger(gs *GitSource, ev *WebhookEvent) (trigger bool, previewAction
 		return false, ""
 	}
 	return true, "deploy"
+}
+
+// StackBuildConfig persists build-method and Git repository settings for a stack without leaking secrets.
+type StackBuildConfig struct {
+	StackID         string   `json:"stack_id"`
+	BuildMethod     string   `json:"build_method"` // web_editor, upload, git_repository, custom_template
+	RepoURL         string   `json:"repo_url,omitempty"`
+	Reference       string   `json:"reference,omitempty"`
+	ComposePath     string   `json:"compose_path,omitempty"`
+	AdditionalPaths []string `json:"additional_paths,omitempty"`
+	AuthEnabled     bool     `json:"auth_enabled"`
+	AuthUsername    string   `json:"auth_username,omitempty"`
+	HasAuthPassword bool     `json:"has_auth_password"`
+	SkipTLSVerify   bool     `json:"skip_tls_verify"`
+	GitOpsUpdates   bool     `json:"gitops_updates"`
+	LastCommitSHA   string   `json:"last_commit_sha,omitempty"`
+	AccessMode      string   `json:"access_mode"` // administrators, restricted
+	UpdatedAt       int64    `json:"updated_at"`
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// UpsertStackBuildConfig saves a stack's build method configuration, sealing any Git auth password with Envelope Vault.
+func (s *Service) UpsertStackBuildConfig(ctx context.Context, cfg *StackBuildConfig, authPasswordPlain string, v *vault.Vault) error {
+	if cfg.StackID == "" {
+		return fmt.Errorf("stack_id is required")
+	}
+	if cfg.BuildMethod == "" {
+		cfg.BuildMethod = "web_editor"
+	}
+	if cfg.AccessMode == "" {
+		cfg.AccessMode = "restricted"
+	}
+	if len(cfg.AdditionalPaths) == 0 {
+		cfg.AdditionalPaths = []string{}
+	}
+	addJSON, _ := json.Marshal(cfg.AdditionalPaths)
+	now := db.NowMillis()
+	cfg.UpdatedAt = now
+
+	var sealedPass string
+	if cfg.AuthEnabled {
+		if authPasswordPlain != "" {
+			if v == nil {
+				return fmt.Errorf("vault is required to seal git auth password")
+			}
+			enc, err := v.SealString(authPasswordPlain)
+			if err != nil {
+				return fmt.Errorf("seal git auth password: %w", err)
+			}
+			v.Redactor().Add(authPasswordPlain)
+			sealedPass = enc
+			cfg.HasAuthPassword = true
+		} else {
+			var existingPass string
+			_ = s.store.QueryRow(ctx, `SELECT auth_password_enc FROM git_stack_configs WHERE stack_id = ?`, cfg.StackID).Scan(&existingPass)
+			sealedPass = existingPass
+			cfg.HasAuthPassword = existingPass != ""
+		}
+	} else {
+		cfg.AuthUsername = ""
+		cfg.HasAuthPassword = false
+	}
+
+	_, err := s.store.Exec(ctx,
+		`INSERT INTO git_stack_configs (
+			stack_id, build_method, repo_url, reference, compose_path, additional_paths_json,
+			auth_enabled, auth_username, auth_password_enc, skip_tls_verify,
+			gitops_updates, last_commit_sha, access_mode, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(stack_id) DO UPDATE SET
+			build_method = excluded.build_method,
+			repo_url = excluded.repo_url,
+			reference = excluded.reference,
+			compose_path = excluded.compose_path,
+			additional_paths_json = excluded.additional_paths_json,
+			auth_enabled = excluded.auth_enabled,
+			auth_username = excluded.auth_username,
+			auth_password_enc = CASE WHEN excluded.auth_enabled = 1 AND excluded.auth_password_enc != '' THEN excluded.auth_password_enc WHEN excluded.auth_enabled = 0 THEN '' ELSE git_stack_configs.auth_password_enc END,
+			skip_tls_verify = excluded.skip_tls_verify,
+			gitops_updates = excluded.gitops_updates,
+			last_commit_sha = CASE WHEN excluded.last_commit_sha != '' THEN excluded.last_commit_sha ELSE git_stack_configs.last_commit_sha END,
+			access_mode = excluded.access_mode,
+			updated_at = excluded.updated_at`,
+		cfg.StackID, cfg.BuildMethod, cfg.RepoURL, cfg.Reference, cfg.ComposePath, string(addJSON),
+		boolToInt(cfg.AuthEnabled), cfg.AuthUsername, sealedPass, boolToInt(cfg.SkipTLSVerify),
+		boolToInt(cfg.GitOpsUpdates), cfg.LastCommitSHA, cfg.AccessMode, now,
+	)
+	return err
+}
+
+// GetStackBuildConfig loads a stack's build config and its sealed password ciphertext (for internal worker use).
+func (s *Service) GetStackBuildConfig(ctx context.Context, stackID string) (*StackBuildConfig, string, error) {
+	var cfg StackBuildConfig
+	var addJSON, encPass string
+	var authEn, skipTLS, gitopsUp int
+	err := s.store.QueryRow(ctx,
+		`SELECT stack_id, build_method, repo_url, reference, compose_path, additional_paths_json,
+		        auth_enabled, auth_username, auth_password_enc, skip_tls_verify,
+		        gitops_updates, last_commit_sha, access_mode, updated_at
+		 FROM git_stack_configs WHERE stack_id = ?`, stackID,
+	).Scan(
+		&cfg.StackID, &cfg.BuildMethod, &cfg.RepoURL, &cfg.Reference, &cfg.ComposePath, &addJSON,
+		&authEn, &cfg.AuthUsername, &encPass, &skipTLS,
+		&gitopsUp, &cfg.LastCommitSHA, &cfg.AccessMode, &cfg.UpdatedAt,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	cfg.AuthEnabled = authEn == 1
+	cfg.HasAuthPassword = encPass != ""
+	cfg.SkipTLSVerify = skipTLS == 1
+	cfg.GitOpsUpdates = gitopsUp == 1
+	cfg.AdditionalPaths = []string{}
+	_ = json.Unmarshal([]byte(addJSON), &cfg.AdditionalPaths)
+	return &cfg, encPass, nil
+}
+
+// UpdateLastCommitSHA records the latest synced Git commit hash for a stack.
+func (s *Service) UpdateLastCommitSHA(ctx context.Context, stackID, sha string) error {
+	_, err := s.store.Exec(ctx,
+		`UPDATE git_stack_configs SET last_commit_sha = ?, updated_at = ? WHERE stack_id = ?`,
+		sha, db.NowMillis(), stackID,
+	)
+	return err
+}
+
+// SyncBuildConfigFromSource aligns a Git-built stack with an edited git_sources row and turns webhook updates on.
+// Stored credentials are dropped when the repository moves to another origin so they can never be sent there.
+func (s *Service) SyncBuildConfigFromSource(ctx context.Context, gs *GitSource, v *vault.Vault) error {
+	cfg, _, err := s.GetStackBuildConfig(ctx, gs.StackID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && cfg.RepoURL == "") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !sameOrigin(cfg.RepoURL, gs.RepoURL) {
+		cfg.AuthEnabled = false
+		cfg.SkipTLSVerify = false
+	}
+	cfg.RepoURL = gs.RepoURL
+	if cur, rerr := ValidateRepoReference(cfg.Reference); rerr != nil || cur != gs.Branch {
+		cfg.Reference = gs.Branch
+	}
+	cfg.GitOpsUpdates = true
+	return s.UpsertStackBuildConfig(ctx, cfg, "", v)
+}
+
+func sameOrigin(a, b string) bool {
+	ua, err1 := url.Parse(strings.TrimSpace(a))
+	ub, err2 := url.Parse(strings.TrimSpace(b))
+	return err1 == nil && err2 == nil && strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
+
+// SaveRepoEnvBaseline stores the repository .env of the last sync (sealed) for the next three-way merge.
+func (s *Service) SaveRepoEnvBaseline(ctx context.Context, stackID, repoEnv string, v *vault.Vault) error {
+	sealed, err := v.SealString(repoEnv)
+	if err != nil {
+		return fmt.Errorf("seal repository env baseline: %w", err)
+	}
+	_, err = s.store.Exec(ctx,
+		`INSERT INTO git_stack_env_baselines (stack_id, repo_env_enc, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(stack_id) DO UPDATE SET repo_env_enc = excluded.repo_env_enc, updated_at = excluded.updated_at`,
+		stackID, sealed, db.NowMillis(),
+	)
+	return err
+}
+
+// LoadRepoEnvBaseline returns the repository .env recorded by the last sync, or "" when none exists.
+func (s *Service) LoadRepoEnvBaseline(ctx context.Context, stackID string, v *vault.Vault) (string, error) {
+	var sealed string
+	err := s.store.QueryRow(ctx, `SELECT repo_env_enc FROM git_stack_env_baselines WHERE stack_id = ?`, stackID).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return v.OpenString(sealed)
 }

@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { CheckCircle2, Edit3, PackageCheck, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
+import { CheckCircle2, Edit3, PackageCheck, Plus, Search, ShieldCheck, Trash2, X } from 'lucide-react';
 import { apiFetch, type RegistryItem } from '../api/client';
+import { useConfirm } from '../components/ConfirmDialog';
+import { TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -19,8 +22,9 @@ const PROVIDER_DEFAULTS: Record<string, string> = {
 
 export function RegistriesPage({ orgId }: Props) {
   const { t } = useI18n();
-  const [statusMsg, setStatusMsg] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [searchQuery, setSearchQuery] = useState('');
 
   const [name, setName] = useState('');
   const [provider, setProvider] = useState('dockerhub');
@@ -43,6 +47,21 @@ export function RegistriesPage({ orgId }: Props) {
     enabled: !!orgId,
   });
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEditing(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const visibleRegistries = useMemo(() => {
+    const raw = regQ.data || [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return raw;
+    return raw.filter((r) => `${r.name} ${r.provider} ${r.url} ${r.username || ''}`.toLowerCase().includes(q));
+  }, [regQ.data, searchQuery]);
+
   function selectProvider(p: string) {
     setProvider(p);
     if (!url || Object.values(PROVIDER_DEFAULTS).includes(url)) {
@@ -52,8 +71,6 @@ export function RegistriesPage({ orgId }: Props) {
 
   async function createRegistry(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch<RegistryItem>('/api/v1/registries', {
         method: 'POST',
@@ -71,10 +88,10 @@ export function RegistriesPage({ orgId }: Props) {
       setUsername('');
       setPassword('');
       setTlsSkip(false);
-      setStatusMsg('Registry saved with AES-256-GCM Vault protection.');
+      toast.success('Registry saved with AES-256-GCM Vault protection.');
       void regQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create registry');
+      toast.error(err instanceof Error ? err.message : 'Failed to create registry');
     }
   }
 
@@ -90,8 +107,6 @@ export function RegistriesPage({ orgId }: Props) {
   async function saveEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editing) return;
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch<RegistryItem>(`/api/v1/registries/${encodeURIComponent(editing.id)}`, {
         method: 'PUT',
@@ -104,42 +119,44 @@ export function RegistriesPage({ orgId }: Props) {
         }),
       });
       setEditing(null);
-      setStatusMsg(`Updated registry "${editName.trim()}".`);
+      toast.success(`Updated registry "${editName.trim()}".`);
       void regQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update registry');
+      toast.error(err instanceof Error ? err.message : 'Failed to update registry');
     }
   }
 
   async function deleteRegistry(r: RegistryItem) {
-    if (!window.confirm(`Delete registry "${r.name}"?`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Delete registry "${r.name}"?`,
+      description: 'Sealed pull credentials for this private OCI registry will be permanently removed.',
+      confirmLabel: 'Delete Registry',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/registries/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
-      setStatusMsg(`Deleted registry "${r.name}".`);
+      toast.success(`Deleted registry "${r.name}".`);
       void regQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete registry');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete registry');
     }
   }
 
   async function testRegistry(r: RegistryItem) {
     setTestingId(r.id);
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const res = await apiFetch<{ reachable: boolean; auth_ok: boolean; status_code: number; message: string }>(
         `/api/v1/registries/${encodeURIComponent(r.id)}/test`,
         { method: 'POST' }
       );
       if (res.reachable && res.auth_ok) {
-        setStatusMsg(`${r.name}: ${res.message}`);
+        toast.success(`${r.name}: ${res.message}`);
       } else {
-        setErrorMsg(`${r.name}: ${res.message} (HTTP ${res.status_code})`);
+        toast.error(`${r.name}: ${res.message} (HTTP ${res.status_code})`);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Connection test failed');
+      toast.error(err instanceof Error ? err.message : 'Connection test failed');
     } finally {
       setTestingId('');
     }
@@ -147,13 +164,33 @@ export function RegistriesPage({ orgId }: Props) {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-xl font-bold">{t.registries.title}</h2>
-        <p className="text-xs text-slate-400">{t.registries.subtitle}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold">{t.registries.title}</h2>
+          <p className="text-xs text-slate-400">{t.registries.subtitle}</p>
+        </div>
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+          <input
+            data-seaport-search
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter registries..."
+            className="seaport-input w-56 py-1 pl-8 pr-7 text-xs"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+              aria-label="Clear search"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
-
-      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
-      {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
 
       <form onSubmit={createRegistry} className="seaport-card space-y-3 p-5 text-xs">
         <div className="flex items-center gap-2 text-sm font-semibold">
@@ -208,68 +245,74 @@ export function RegistriesPage({ orgId }: Props) {
       </form>
 
       <div className="seaport-card overflow-x-auto p-4 text-xs">
-        <table className="w-full text-left">
-          <thead className="border-b border-slate-800 text-slate-400">
-            <tr>
-              <th className="py-2">Name</th>
-              <th>Provider</th>
-              <th>Registry URL</th>
-              <th>Username</th>
-              <th>Credentials</th>
-              <th className="text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(regQ.data || []).map((r) => (
-              <tr key={r.id} className="border-b border-slate-900">
-                <td className="py-2.5 font-semibold text-slate-100">{r.name}</td>
-                <td>
-                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] uppercase text-cyan-300">{r.provider}</span>
-                </td>
-                <td className="font-mono text-slate-300">{r.url}</td>
-                <td className="text-slate-300">{r.username || '-'}</td>
-                <td>
-                  {r.has_secret ? (
-                    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
-                      <ShieldCheck className="h-3 w-3" /> Sealed in Vault
-                    </span>
-                  ) : (
-                    <span className="text-slate-500">Anonymous</span>
-                  )}
-                </td>
-                <td className="flex justify-end gap-2 py-2">
-                  <button
-                    type="button"
-                    disabled={testingId === r.id}
-                    onClick={() => testRegistry(r)}
-                    className="seaport-btn-secondary px-2.5 py-1 text-[11px]"
-                  >
-                    <PackageCheck className="h-3.5 w-3.5 text-cyan-400" />
-                    {testingId === r.id ? 'Testing...' : 'Test Auth'}
-                  </button>
-                  <button type="button" onClick={() => openEdit(r)} className="seaport-btn-secondary px-2 py-1" title="Edit">
-                    <Edit3 className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteRegistry(r)}
-                    className="seaport-btn-secondary px-2 py-1 text-rose-300"
-                    title="Delete"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {(regQ.data || []).length === 0 && (
+        {regQ.isLoading ? (
+          <TableRowsSkeleton rows={4} cols={6} />
+        ) : (
+          <table className="w-full text-left">
+            <thead className="border-b border-slate-800 text-slate-400">
               <tr>
-                <td colSpan={6} className="py-6 text-center text-slate-500">
-                  No private registries configured yet. Docker Hub, GHCR, Harbor, and GitLab images will authenticate automatically once added here.
-                </td>
+                <th className="py-2">Name</th>
+                <th>Provider</th>
+                <th>Registry URL</th>
+                <th>Username</th>
+                <th>Credentials</th>
+                <th className="text-right">Actions</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {visibleRegistries.map((r) => (
+                <tr key={r.id} className="border-b border-slate-900">
+                  <td className="py-2.5 font-semibold text-slate-100">{r.name}</td>
+                  <td>
+                    <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] uppercase text-cyan-300">{r.provider}</span>
+                  </td>
+                  <td className="font-mono text-slate-300">{r.url}</td>
+                  <td className="text-slate-300">{r.username || '-'}</td>
+                  <td>
+                    {r.has_secret ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
+                        <ShieldCheck className="h-3 w-3" /> Sealed in Vault
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">Anonymous</span>
+                    )}
+                  </td>
+                  <td className="flex justify-end gap-2 py-2">
+                    <button
+                      type="button"
+                      disabled={testingId === r.id}
+                      onClick={() => void testRegistry(r)}
+                      className="seaport-btn-secondary px-2.5 py-1 text-[11px]"
+                    >
+                      <PackageCheck className="h-3.5 w-3.5 text-cyan-400" />
+                      {testingId === r.id ? 'Testing...' : 'Test Auth'}
+                    </button>
+                    <button type="button" onClick={() => openEdit(r)} className="seaport-btn-secondary px-2 py-1" title="Edit">
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void deleteRegistry(r)}
+                      className="seaport-btn-danger px-2 py-1"
+                      title="Delete"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {visibleRegistries.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-6 text-center text-slate-400">
+                    {(regQ.data || []).length === 0
+                      ? 'No private registries configured yet. Docker Hub, GHCR, Harbor, and GitLab images will authenticate automatically once added here.'
+                      : 'No registries match your filter.'}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        )}
       </div>
 
       {editing && (

@@ -200,6 +200,40 @@ func (s *Server) handlePingEndpoint(w http.ResponseWriter, r *http.Request, clai
 	writeJSON(w, http.StatusOK, refreshed)
 }
 
+func (s *Server) handlePingAllEndpoints(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
+	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
+	if orgID == "" || (!claims.IsSuperAdmin && !s.Auth.RBAC.HasAnyOrgRole(r.Context(), claims, orgID)) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	items, err := s.Endpoints.ListEndpoints(r.Context(), endpoints.ListFilter{OrgID: orgID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	visible := make([]types.Endpoint, 0, len(items))
+	for _, ep := range items {
+		if _, ok, _ := s.Endpoints.AuthorizeEndpoint(r.Context(), claims, s.Auth.RBAC, ep.ID, "read"); ok {
+			visible = append(visible, ep)
+		}
+	}
+	updated := s.Endpoints.PingAll(r.Context(), visible)
+	online, offline := 0, 0
+	for _, ep := range updated {
+		if ep.Status == "online" {
+			online++
+		} else {
+			offline++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":   len(updated),
+		"online":  online,
+		"offline": offline,
+		"items":   updated,
+	})
+}
+
 func (s *Server) handleSyncPortainerEndpoints(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
 		OrgID  string `json:"org_id"`

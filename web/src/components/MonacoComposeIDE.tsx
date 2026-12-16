@@ -17,7 +17,16 @@ function ensureMonacoSetup() {
       return new EditorWorker();
     },
   };
-  configureMonacoYaml(monaco, {
+  // monaco-yaml still calls the old editor.createWebWorker({ label, createData }) signature, while Monaco 0.58
+  // expects a ready worker that has been sent a wake-up message followed by createData.
+  const createWebWorker = ({ createData }: { createData?: unknown }) => {
+    const worker = new YamlWorker();
+    worker.postMessage('ignore');
+    worker.postMessage(createData);
+    return monaco.editor.createWebWorker({ worker });
+  };
+  const yamlMonaco = { ...monaco, editor: { ...monaco.editor, createWebWorker } } as unknown as typeof monaco;
+  configureMonacoYaml(yamlMonaco, {
     enableSchemaRequest: false,
     validate: true,
     hover: true,
@@ -75,6 +84,7 @@ interface MonacoComposeIDEProps {
   readOnly?: boolean;
   height?: string;
   onChange?: (next: string) => void;
+  onSave?: () => void;
 }
 
 export function MonacoComposeIDE({
@@ -85,11 +95,14 @@ export function MonacoComposeIDE({
   readOnly = false,
   height = '420px',
   onChange,
+  onSave,
 }: MonacoComposeIDEProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
 
   useEffect(() => {
     ensureMonacoSetup();
@@ -119,6 +132,9 @@ export function MonacoComposeIDE({
     const sub = editor.onDidChangeModelContent(() => {
       onChangeRef.current?.(editor.getValue());
     });
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+      onSaveRef.current?.();
+    });
 
     return () => {
       sub.dispose();
@@ -128,7 +144,11 @@ export function MonacoComposeIDE({
       }
       editorRef.current = null;
     };
-  }, [stackId, filename, language, readOnly]);
+  }, [stackId, filename, language]);
+
+  useEffect(() => {
+    editorRef.current?.updateOptions({ readOnly });
+  }, [readOnly]);
 
   useEffect(() => {
     const ed = editorRef.current;
