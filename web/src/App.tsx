@@ -1,26 +1,66 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { Anchor, ArrowRightLeft, Box, ChevronRight, Cpu, FolderKanban, Globe, KeyRound, LayoutDashboard, Layers, LogOut, Menu, RefreshCw, Rocket, Search, Server, Settings, X } from 'lucide-react';
+import { Anchor, ArrowRightLeft, Box, ChevronRight, Cpu, FolderKanban, Globe, HelpCircle, KeyRound, LayoutDashboard, Layers, LogOut, Menu, RefreshCw, Rocket, Search, Server, Settings, X } from 'lucide-react';
 import { apiFetch, type EndpointItem, type Environment, type Organization, type Project, type SetupStatus, type StackItem } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
+import { ConfirmProvider } from './components/ConfirmDialog';
+import { ShortcutHelpModal } from './components/ShortcutHelpModal';
+import { BootSplash, PageSkeleton } from './components/Skeleton';
+import { ToastProvider } from './components/ToastProvider';
 import { I18nProvider, useI18n } from './i18n';
-import { ArchitecturePage } from './pages/ArchitecturePage';
-import { DashboardPage } from './pages/DashboardPage';
-import { EndpointsPage } from './pages/EndpointsPage';
-import { LoginPage } from './pages/LoginPage';
-import { NodesPage } from './pages/NodesPage';
-import { PortainerBridgePage } from './pages/PortainerBridgePage';
-import { ProjectsPage } from './pages/ProjectsPage';
-import { RegistriesPage } from './pages/RegistriesPage';
-import { ResourcesPage } from './pages/ResourcesPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { SetupWizardPage } from './pages/SetupWizardPage';
-import { StacksPage } from './pages/StacksPage';
-import { TemplatesPage } from './pages/TemplatesPage';
+
+const loadArchitecturePage = () => import('./pages/ArchitecturePage');
+const loadDashboardPage = () => import('./pages/DashboardPage');
+const loadEndpointsPage = () => import('./pages/EndpointsPage');
+const loadLoginPage = () => import('./pages/LoginPage');
+const loadNodesPage = () => import('./pages/NodesPage');
+const loadPortainerBridgePage = () => import('./pages/PortainerBridgePage');
+const loadProjectsPage = () => import('./pages/ProjectsPage');
+const loadRegistriesPage = () => import('./pages/RegistriesPage');
+const loadResourcesPage = () => import('./pages/ResourcesPage');
+const loadSettingsPage = () => import('./pages/SettingsPage');
+const loadSetupWizardPage = () => import('./pages/SetupWizardPage');
+const loadStacksPage = () => import('./pages/StacksPage');
+const loadTemplatesPage = () => import('./pages/TemplatesPage');
+
+const ArchitecturePage = lazy(() => loadArchitecturePage().then((m) => ({ default: m.ArchitecturePage })));
+const DashboardPage = lazy(() => loadDashboardPage().then((m) => ({ default: m.DashboardPage })));
+const EndpointsPage = lazy(() => loadEndpointsPage().then((m) => ({ default: m.EndpointsPage })));
+const LoginPage = lazy(() => loadLoginPage().then((m) => ({ default: m.LoginPage })));
+const NodesPage = lazy(() => loadNodesPage().then((m) => ({ default: m.NodesPage })));
+const PortainerBridgePage = lazy(() => loadPortainerBridgePage().then((m) => ({ default: m.PortainerBridgePage })));
+const ProjectsPage = lazy(() => loadProjectsPage().then((m) => ({ default: m.ProjectsPage })));
+const RegistriesPage = lazy(() => loadRegistriesPage().then((m) => ({ default: m.RegistriesPage })));
+const ResourcesPage = lazy(() => loadResourcesPage().then((m) => ({ default: m.ResourcesPage })));
+const SettingsPage = lazy(() => loadSettingsPage().then((m) => ({ default: m.SettingsPage })));
+const SetupWizardPage = lazy(() => loadSetupWizardPage().then((m) => ({ default: m.SetupWizardPage })));
+const StacksPage = lazy(() => loadStacksPage().then((m) => ({ default: m.StacksPage })));
+const TemplatesPage = lazy(() => loadTemplatesPage().then((m) => ({ default: m.TemplatesPage })));
+
+const PAGE_LOADERS: Record<PageKey, () => Promise<unknown>> = {
+  dashboard: loadDashboardPage,
+  architecture: loadArchitecturePage,
+  stacks: loadStacksPage,
+  resources: loadResourcesPage,
+  endpoints: loadEndpointsPage,
+  templates: loadTemplatesPage,
+  projects: loadProjectsPage,
+  nodes: loadNodesPage,
+  registries: loadRegistriesPage,
+  portainer: loadPortainerBridgePage,
+  settings: loadSettingsPage,
+};
+
+function prefetchPage(key: PageKey) {
+  void PAGE_LOADERS[key]?.();
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
+      staleTime: 15_000,
+      gcTime: 300_000,
+      refetchOnWindowFocus: false,
       retry: (failureCount, err) => {
         const msg = String(err || '').toLowerCase();
         if (
@@ -128,7 +168,10 @@ function Shell() {
   const [envId, setEnvId] = useState('');
   const [activeEndpointId, setActiveEndpointId] = useState('');
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [gChordActive, setGChordActive] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const gChordTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const onPopState = () => setPage(pageFromLocation());
@@ -137,18 +180,95 @@ function Shell() {
   }, []);
 
   useEffect(() => {
+    const CHORD_MAP: Record<string, PageKey> = {
+      d: 'dashboard',
+      a: 'architecture',
+      s: 'stacks',
+      r: 'resources',
+      e: 'endpoints',
+      p: 'projects',
+      n: 'nodes',
+      g: 'registries',
+      b: 'portainer',
+      t: 'templates',
+      ',': 'settings',
+    };
+
+    const isEditableTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+        return true;
+      }
+      return Boolean(target.closest('.monaco-editor, .xterm'));
+    };
+
+    const clearChord = () => {
+      if (gChordTimerRef.current) {
+        window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = null;
+      }
+      setGChordActive(false);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        clearChord();
+        setHelpOpen(false);
         setCmdOpen((prev) => !prev);
-      } else if (e.key === 'Escape') {
+        return;
+      }
+      if (e.key === 'Escape') {
+        clearChord();
         setCmdOpen(false);
+        setHelpOpen(false);
         setMobileNavOpen(false);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(e.target)) {
+        return;
+      }
+
+      if (gChordActive) {
+        const dest = CHORD_MAP[e.key.toLowerCase()];
+        clearChord();
+        if (dest) {
+          e.preventDefault();
+          navigateTo(dest);
+        }
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setCmdOpen(false);
+        setHelpOpen((prev) => !prev);
+      } else if (e.key === '/') {
+        const searchEl = document.querySelector<HTMLInputElement>('[data-seaport-search]');
+        if (searchEl) {
+          e.preventDefault();
+          searchEl.focus();
+          searchEl.select();
+        }
+      } else if (e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        setGChordActive(true);
+        if (gChordTimerRef.current) window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = window.setTimeout(() => {
+          setGChordActive(false);
+          gChordTimerRef.current = null;
+        }, 1000);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [gChordActive]);
+
+  useEffect(() => {
+    const label = t.nav[page] || page;
+    document.title = `${label} — Compose Seaport`;
+  }, [page, t.nav]);
 
   const setupQ = useQuery({ queryKey: ['setup_status'], queryFn: () => apiFetch<SetupStatus>('/api/v1/setup/status') });
   const meQ = useQuery({
@@ -238,7 +358,7 @@ function Shell() {
   }
 
   if (setupQ.isLoading) {
-    return <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">Loading Compose Seaport...</div>;
+    return <BootSplash label={locale === 'th' ? 'กำลังเชื่อมต่อ Control Plane...' : 'Connecting to Compose Seaport Control Plane...'} />;
   }
 
   if (setupQ.isError || !setupQ.data) {
@@ -254,28 +374,32 @@ function Shell() {
 
   if (!setupQ.data.initialized) {
     return (
-      <SetupWizardPage
-        status={setupQ.data}
-        onComplete={() => {
-          void setupQ.refetch();
-          void meQ.refetch();
-        }}
-      />
+      <Suspense fallback={<BootSplash label="Loading Setup Wizard..." />}>
+        <SetupWizardPage
+          status={setupQ.data}
+          onComplete={() => {
+            void setupQ.refetch();
+            void meQ.refetch();
+          }}
+        />
+      </Suspense>
     );
   }
 
   if (meQ.isLoading) {
-    return <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">Checking session...</div>;
+    return <BootSplash label={locale === 'th' ? 'กำลังตรวจสอบเซสชัน...' : 'Verifying session...'} />;
   }
 
   if (meQ.isError || !meQ.data) {
     return (
-      <LoginPage
-        status={setupQ.data}
-        onSuccess={() => {
-          void meQ.refetch();
-        }}
-      />
+      <Suspense fallback={<BootSplash label="Loading Login..." />}>
+        <LoginPage
+          status={setupQ.data}
+          onSuccess={() => {
+            void meQ.refetch();
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -393,6 +517,8 @@ function Shell() {
                   key={it.key}
                   type="button"
                   aria-current={active ? 'page' : undefined}
+                  onMouseEnter={() => prefetchPage(it.key)}
+                  onFocus={() => prefetchPage(it.key)}
                   onClick={() => navigateTo(it.key)}
                   className={`relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 ${
                     active
@@ -515,7 +641,7 @@ function Shell() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 font-mono text-[11px] text-slate-400">
+          <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
@@ -526,6 +652,15 @@ function Shell() {
               <span className="font-sans">{locale === 'th' ? 'ค้นหาด่วน' : 'Quick Jump'}</span>
               <kbd className="seaport-kbd">Ctrl+K</kbd>
             </button>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              className="rounded-xl border border-slate-800 bg-slate-900/90 p-1.5 text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+              title={t.shortcuts.title}
+              aria-label={t.shortcuts.title}
+            >
+              <HelpCircle className="h-4 w-4" />
+            </button>
             <span className="hidden rounded-xl border border-slate-800/80 bg-slate-900/60 px-2.5 py-1 text-[10px] text-slate-400 xl:inline-flex">
               DB: {setupQ.data.db_driver} | Root: {setupQ.data.default_stacks_dir}
             </span>
@@ -534,6 +669,7 @@ function Shell() {
 
         <main className="flex-1 p-4 sm:p-6">
           <div className="mx-auto w-full max-w-[1600px]">
+          <Suspense fallback={<PageSkeleton />}>
           {page === 'dashboard' && (
             <DashboardPage
               orgId={orgId}
@@ -603,15 +739,25 @@ function Shell() {
             />
           )}
           {page === 'settings' && <SettingsPage orgId={orgId} />}
+          </Suspense>
           </div>
         </main>
       </div>
+      {gChordActive && (
+        <div className="fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-xl border border-cyan-500/40 bg-slate-900/95 px-3 py-2 text-xs text-cyan-200 shadow-2xl backdrop-blur-md">
+          <kbd className="seaport-kbd">G</kbd>
+          <span>{t.shortcuts.chordPrefix}</span>
+          <span className="font-mono text-[10px] text-slate-400">D · A · S · R · E · P · N · G · B · T · ,</span>
+        </div>
+      )}
+      <ShortcutHelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       <CommandPalette
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
         pages={navItems.map((n) => ({ key: n.key, label: n.label }))}
         endpoints={endpointsList}
         stacks={paletteStacksQ.data || []}
+        stacksLoading={paletteStacksQ.isFetching}
         onNavigatePage={(k) => navigateTo(k as PageKey)}
         onSelectEndpoint={(id) => {
           setActiveEndpointId(id);
@@ -620,6 +766,11 @@ function Shell() {
         onSelectStack={(sid) => {
           setSelectedStackId(sid);
           navigateTo('stacks');
+        }}
+        onToggleLocale={() => setLocale(locale === 'en' ? 'th' : 'en')}
+        onOpenShortcuts={() => setHelpOpen(true)}
+        onRefreshAll={() => {
+          void queryClient.invalidateQueries();
         }}
       />
     </div>
@@ -631,7 +782,11 @@ export function App() {
     <AppErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <I18nProvider>
-          <Shell />
+          <ToastProvider>
+            <ConfirmProvider>
+              <Shell />
+            </ConfirmProvider>
+          </ToastProvider>
         </I18nProvider>
       </QueryClientProvider>
     </AppErrorBoundary>

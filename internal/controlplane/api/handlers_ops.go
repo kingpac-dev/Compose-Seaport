@@ -812,12 +812,62 @@ func (s *Server) handleSaveGitSource(w http.ResponseWriter, r *http.Request, cla
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	if gs.WebhookSecret, err = s.sealWebhookSecret(gs.WebhookSecret); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if err := s.GitOps.UpsertGitSource(r.Context(), &gs); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.GitOps.SyncBuildConfigFromSource(r.Context(), &gs, s.Vault); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	gs.WebhookSecret = ""
 	writeJSON(w, http.StatusCreated, gs)
+}
+
+func (s *Server) sealWebhookSecret(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	s.Vault.Redactor().Add(plain)
+	sealed, err := s.Vault.SealString(plain)
+	if err != nil {
+		return "", fmt.Errorf("seal webhook secret: %w", err)
+	}
+	return sealed, nil
+}
+
+// openWebhookSecret also accepts plaintext secrets stored before v2.2.
+func (s *Server) openWebhookSecret(stored string) string {
+	if plain, err := s.Vault.OpenString(stored); err == nil {
+		return plain
+	}
+	if strings.HasPrefix(stored, "gcm:") {
+		return ""
+	}
+	return stored
+}
+
+// saveGitSourceForNewStack registers the webhook source and .env baseline of a stack created from a repository.
+func (s *Server) saveGitSourceForNewStack(ctx context.Context, stackID, repoURL, branch string, watchPaths []string, webhookSecret, repoEnv string) error {
+	sealed, err := s.sealWebhookSecret(webhookSecret)
+	if err != nil {
+		return err
+	}
+	if err := s.GitOps.UpsertGitSource(ctx, &gitops.GitSource{
+		StackID:       stackID,
+		Provider:      gitops.DetectProvider(repoURL),
+		RepoURL:       repoURL,
+		Branch:        branch,
+		WatchPaths:    watchPaths,
+		WebhookSecret: sealed,
+	}); err != nil {
+		return err
+	}
+	return s.GitOps.SaveRepoEnvBaseline(ctx, stackID, repoEnv, s.Vault)
 }
 
 func (s *Server) handleSyncGitSource(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -869,6 +919,10 @@ func (s *Server) handleDeleteGitSource(w http.ResponseWriter, r *http.Request, c
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if _, err := s.Store.Exec(r.Context(), `UPDATE git_stack_configs SET gitops_updates = 0, updated_at = ? WHERE stack_id = ?`, db.NowMillis(), stackID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -884,6 +938,7 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "read body failed")
 		return
 	}
+	gs.WebhookSecret = s.openWebhookSecret(gs.WebhookSecret)
 	if gs.WebhookSecret == "" {
 		writeError(w, http.StatusUnauthorized, "webhook secret is not configured on this git source")
 		return
@@ -926,6 +981,10 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 	trigger, action := gitops.ShouldTrigger(gs, ev)
 	if !trigger {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": "branch or watch_paths did not match"})
+		return
+	}
+	if cfg, _, cerr := s.GitOps.GetStackBuildConfig(r.Context(), stackID); cerr == nil && cfg.RepoURL != "" && !cfg.GitOpsUpdates {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": "gitops updates are disabled for this stack"})
 		return
 	}
 	st, err := s.Store.GetStack(r.Context(), stackID)
@@ -1627,13 +1686,9 @@ func (s *Server) handlePortainerTakeover(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	if existingStacks, lerr := s.Store.ListStacks(r.Context(), ""); lerr == nil {
-		for _, ex := range existingStacks {
-			if ex.NodeID == req.TargetNodeID && strings.EqualFold(ex.Name, req.StackSlug) && ex.EnvID != req.TargetEnvID {
-				writeError(w, http.StatusConflict, fmt.Sprintf("stack %q already exists on node %s in another environment", req.StackSlug, req.TargetNodeID))
-				return
-			}
-		}
+	if status, err := s.checkStackOverwrite(r.Context(), claims, req.TargetNodeID, req.StackSlug, req.TargetEnvID, false); err != nil {
+		writeError(w, status, err.Error())
+		return
 	}
 	if yamlContent, yErr := s.Bridge.GetStackFile(r.Context(), req.OrgID, req.ConnectionID, req.PortainerStackID); yErr == nil {
 		if verr := security.ValidateComposeSecurity(yamlContent, claims.IsSuperAdmin); verr != nil {
@@ -1677,13 +1732,17 @@ func (s *Server) handleParsePortainerCatalog(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
-		TemplateID  string              `json:"template_id"`
-		EnvID       string              `json:"env_id"`
-		NodeID      string              `json:"node_id"`
-		ProjectSlug string              `json:"project_slug"`
-		StackName   string              `json:"stack_name"`
-		Values      map[string]string   `json:"values"`
-		Template    *types.TemplateItem `json:"template,omitempty"`
+		TemplateID     string              `json:"template_id"`
+		EnvID          string              `json:"env_id"`
+		NodeID         string              `json:"node_id"`
+		ProjectSlug    string              `json:"project_slug"`
+		StackName      string              `json:"stack_name"`
+		Values         map[string]string   `json:"values"`
+		Template       *types.TemplateItem `json:"template,omitempty"`
+		DotEnvOverride string              `json:"dot_env_override,omitempty"`
+		DeployNow      bool                `json:"deploy_now,omitempty"`
+		AccessMode     string              `json:"access_mode,omitempty"`
+		CreateOnly     bool                `json:"create_only,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -1717,13 +1776,20 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	if existingStacks, lerr := s.Store.ListStacks(r.Context(), ""); lerr == nil {
-		for _, ex := range existingStacks {
-			if ex.NodeID == req.NodeID && strings.EqualFold(ex.Name, req.StackName) && ex.EnvID != req.EnvID {
-				writeError(w, http.StatusConflict, fmt.Sprintf("stack %q already exists on node %s in another environment", req.StackName, req.NodeID))
-				return
-			}
+	accessMode, status, err := s.parseStackAccessMode(req.AccessMode, claims, orgID, projID, req.EnvID)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	if req.DeployNow {
+		if n, nerr := s.Store.GetNode(r.Context(), req.NodeID); nerr == nil && n != nil && n.Status == "maintenance" {
+			writeError(w, http.StatusConflict, "target node is in maintenance mode; resume node before deploying")
+			return
 		}
+	}
+	if status, err := s.checkStackOverwrite(r.Context(), claims, req.NodeID, req.StackName, req.EnvID, req.CreateOnly); err != nil {
+		writeError(w, status, err.Error())
+		return
 	}
 	tpl := req.Template
 	if tpl == nil {
@@ -1752,21 +1818,24 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		return
 	}
 	composeYAML, dotEnv := templates.RenderTemplate(*tpl, req.Values)
+	dotEnv = gitops.MergeDotEnv(dotEnv, req.DotEnvOverride)
 	if err := security.ValidateComposeSecurity(composeYAML, claims.IsSuperAdmin); err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	diskPath, err := s.WriteStackFiles(r.Context(), req.NodeID, req.ProjectSlug, req.StackName, types.StackFiles{
+	files := types.StackFiles{
 		ComposeFilename: "compose.yaml",
 		ComposeYAML:     composeYAML,
 		DotEnv:          dotEnv,
-	})
+	}
+	diskPath, err := s.WriteStackFiles(r.Context(), req.NodeID, req.ProjectSlug, req.StackName, files)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	newID := db.NewID()
 	st := &types.Stack{
-		ID:          db.NewID(),
+		ID:          newID,
 		EnvID:       req.EnvID,
 		NodeID:      req.NodeID,
 		Name:        req.StackName,
@@ -1778,11 +1847,44 @@ func (s *Server) handleDeployTemplate(w http.ResponseWriter, r *http.Request, cl
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.recordStackRevision(r.Context(), st.ID, claims.Email, "Deployed from template "+tpl.Name, files)
+	var buildCfg *gitops.StackBuildConfig
+	if s.GitOps != nil {
+		cfg := &gitops.StackBuildConfig{
+			StackID:     st.ID,
+			BuildMethod: "custom_template",
+			AccessMode:  accessMode,
+		}
+		if cfgErr := s.GitOps.UpsertStackBuildConfig(r.Context(), cfg, "", s.Vault); cfgErr != nil {
+			if st.ID == newID {
+				_ = s.Store.DeleteStackRecord(r.Context(), st.ID)
+			}
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save stack build config: %v", cfgErr))
+			return
+		}
+		buildCfg = cfg
+	}
+	var jobID, deployErr string
+	if req.DeployNow {
+		jobID, deployErr = s.enqueueInitialDeploy(r.Context(), st)
+	}
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "template.deploy", ResourceType: "stack", ResourceID: st.ID,
 	})
-	writeJSON(w, http.StatusCreated, st)
+	writeJSON(w, http.StatusCreated, struct {
+		*types.Stack
+		BuildMethod string                   `json:"build_method,omitempty"`
+		JobID       string                   `json:"job_id,omitempty"`
+		DeployError string                   `json:"deploy_error,omitempty"`
+		BuildConfig *gitops.StackBuildConfig `json:"build_config,omitempty"`
+	}{
+		Stack:       st,
+		BuildMethod: "custom_template",
+		JobID:       jobID,
+		DeployError: deployErr,
+		BuildConfig: buildCfg,
+	})
 }
 
 func (s *Server) handleLintCompose(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -1836,6 +1938,31 @@ func csvSafeCell(v string) string {
 	return v
 }
 
+// hideAdminOnlyStackLogs removes audit entries (which embed compose diffs) of stacks the caller may not read.
+func (s *Server) hideAdminOnlyStackLogs(ctx context.Context, claims *auth.Claims, logs []types.AuditLog) []types.AuditLog {
+	visible := make([]types.AuditLog, 0, len(logs))
+	hidden := map[string]bool{}
+	for _, l := range logs {
+		if !claims.IsSuperAdmin && l.ResourceType == "stack" {
+			hide, seen := hidden[l.ResourceID]
+			if !seen {
+				adminOnly, err := s.Store.IsStackAdminOnly(ctx, l.ResourceID)
+				hide = err != nil
+				if adminOnly {
+					ok, _, aerr := s.Auth.RBAC.AuthorizeStack(ctx, claims, l.ResourceID, "read")
+					hide = aerr != nil || !ok
+				}
+				hidden[l.ResourceID] = hide
+			}
+			if hide {
+				continue
+			}
+		}
+		visible = append(visible, l)
+	}
+	return visible
+}
+
 func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	orgID := r.URL.Query().Get("org_id")
 	if !s.Auth.RBAC.Enforce(claims, orgID, "*", "*", "audit/*", "read") {
@@ -1853,9 +1980,7 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request, cla
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if logs == nil {
-		logs = []types.AuditLog{}
-	}
+	logs = s.hideAdminOnlyStackLogs(r.Context(), claims, logs)
 	if format == "csv" {
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="seaport-audit.csv"`)

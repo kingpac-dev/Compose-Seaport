@@ -1,9 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, Check, Copy, HardDrive, Plus, Server, Trash2 } from 'lucide-react';
+import { Activity, Check, Copy, HardDrive, Plus, Search, Server, Trash2, X } from 'lucide-react';
 import { apiFetch, type BackupRunItem, type FinOpsNodeReport, type FinOpsSummary, type NodeItem, type StackItem, type TelemetryHistoryPoint } from '../api/client';
 import { copyToClipboard } from '../api/clipboard';
+import { useConfirm } from '../components/ConfirmDialog';
+import { StatCardsSkeleton, TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { useI18n } from '../i18n';
+
+function formatRelativeSeen(ts?: number): string {
+  if (!ts) return 'never';
+  const ms = ts < 1e12 ? ts * 1000 : ts;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
 
 interface Props {
   orgId: string;
@@ -11,6 +26,11 @@ interface Props {
 
 export function NodesPage({ orgId }: Props) {
   const { t } = useI18n();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [nodeSearch, setNodeSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'all' | 'runtime' | 'build' | 'control'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'maintenance' | 'offline'>('all');
   const [nodeName, setNodeName] = useState('');
   const [nodeRole, setNodeRole] = useState<'runtime' | 'build' | 'hybrid'>('runtime');
   const [joinOutput, setJoinOutput] = useState<{ install_script: string; token: string } | null>(null);
@@ -44,8 +64,6 @@ export function NodesPage({ orgId }: Props) {
     note: string;
   } | null>(null);
   const [copiedRestoreCmd, setCopiedRestoreCmd] = useState(false);
-  const [statusMsg, setStatusMsg] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
 
   const orgQS = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
 
@@ -55,8 +73,6 @@ export function NodesPage({ orgId }: Props) {
     setBStackId('');
     setSelectedHistoryNodeId('');
     setRestorePlan(null);
-    setStatusMsg('');
-    setErrorMsg('');
   }, [orgId]);
 
   const nodesQ = useQuery({ queryKey: ['nodes', orgId], queryFn: () => apiFetch<NodeItem[]>(`/api/v1/nodes${orgQS}`) });
@@ -86,8 +102,6 @@ export function NodesPage({ orgId }: Props) {
 
   async function mintToken(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const res = await apiFetch<typeof joinOutput>('/api/v1/nodes/tokens', {
         method: 'POST',
@@ -96,9 +110,10 @@ export function NodesPage({ orgId }: Props) {
       setJoinOutput(res);
       setCopiedScript(false);
       setNodeName('');
+      toast.success('Generated mTLS node join script.');
       void nodesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate node installer token');
+      toast.error(err instanceof Error ? err.message : 'Failed to generate node installer token');
     }
   }
 
@@ -109,12 +124,11 @@ export function NodesPage({ orgId }: Props) {
       setCopiedScript(true);
       setTimeout(() => setCopiedScript(false), 2000);
     } else {
-      setErrorMsg('Clipboard copy failed — copy the script manually.');
+      toast.error('Clipboard copy failed — copy the script manually.');
     }
   }
 
   async function loadTelemetry(nodeId: string) {
-    setErrorMsg('');
     setSelectedHistoryNodeId(nodeId);
     try {
       const res = await apiFetch<typeof telemetry>(`/api/v1/nodes/${encodeURIComponent(nodeId)}/telemetry`);
@@ -122,7 +136,7 @@ export function NodesPage({ orgId }: Props) {
       void historyQ.refetch();
       void finopsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load node telemetry');
+      toast.error(err instanceof Error ? err.message : 'Failed to load node telemetry');
     }
   }
 
@@ -132,47 +146,48 @@ export function NodesPage({ orgId }: Props) {
       setCopiedSnippetId(nodeId);
       setTimeout(() => setCopiedSnippetId(''), 2000);
     } else {
-      setErrorMsg('Clipboard copy failed — copy the Compose snippet manually.');
+      toast.error('Clipboard copy failed — copy the Compose snippet manually.');
     }
   }
 
   async function loadRestorePlan(runId: string) {
-    setErrorMsg('');
     try {
       const plan = await apiFetch<NonNullable<typeof restorePlan>>(`/api/v1/backups/runs/${encodeURIComponent(runId)}/restore-plan`);
       setRestorePlan(plan);
       setCopiedRestoreCmd(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate backup restore plan');
+      toast.error(err instanceof Error ? err.message : 'Failed to generate backup restore plan');
     }
   }
 
   async function toggleMaintenance(n: NodeItem) {
     const enter = n.status !== 'maintenance';
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const res = await apiFetch<{ node_id: string; status: string }>(
         `/api/v1/nodes/${encodeURIComponent(n.id)}/maintenance`,
         { method: 'PUT', body: JSON.stringify({ maintenance: enter }) }
       );
-      setStatusMsg(`Node "${n.name}" status updated to ${res.status}.`);
+      toast.success(`Node "${n.name}" status updated to ${res.status}.`);
       void nodesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update node maintenance state');
+      toast.error(err instanceof Error ? err.message : 'Failed to update node maintenance state');
     }
   }
 
   async function deleteNode(n: NodeItem) {
-    if (!window.confirm(`Decommission and delete node "${n.name}"?`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Decommission and delete node "${n.name}"?`,
+      description: 'The remote agent tunnel and node registration will be revoked permanently.',
+      confirmLabel: 'Delete Node',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/nodes/${encodeURIComponent(n.id)}`, { method: 'DELETE' });
-      setStatusMsg(`Node "${n.name}" deleted.`);
+      toast.success(`Node "${n.name}" deleted.`);
       void nodesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete node');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete node');
     }
   }
 
@@ -180,11 +195,9 @@ export function NodesPage({ orgId }: Props) {
     e.preventDefault();
     const sid = bStackId || stacksQ.data?.[0]?.id;
     if (!sid) {
-      setErrorMsg('Create or adopt a stack before adding a backup policy.');
+      toast.error('Create or adopt a stack before adding a backup policy.');
       return;
     }
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/backups/configs', {
         method: 'POST',
@@ -198,48 +211,115 @@ export function NodesPage({ orgId }: Props) {
           db_service: bDBSvc.trim(),
         }),
       });
-      setStatusMsg('Backup policy saved.');
+      toast.success('Backup policy saved.');
       void backupsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create backup policy');
+      toast.error(err instanceof Error ? err.message : 'Failed to create backup policy');
     }
   }
 
   async function runBackupNow(id: string) {
-    setErrorMsg('');
-    setStatusMsg('');
     setRunningBackupId(id);
     try {
       await apiFetch(`/api/v1/backups/${encodeURIComponent(id)}/run`, { method: 'POST' });
-      setStatusMsg('Snapshot job enqueued.');
+      toast.success('Snapshot job enqueued.');
       void backupRunsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to trigger backup snapshot');
+      toast.error(err instanceof Error ? err.message : 'Failed to trigger backup snapshot');
     } finally {
       setRunningBackupId('');
     }
   }
 
   async function deleteBackupConfig(id: string, bucket: string) {
-    if (!window.confirm(`Delete backup policy targeting "s3://${bucket}"?`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Delete backup policy targeting "s3://${bucket}"?`,
+      description: 'Scheduled Restic/DB snapshots for this policy will stop; existing S3 snapshots remain.',
+      confirmLabel: 'Delete Policy',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/backups/configs/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      setStatusMsg('Backup policy deleted.');
+      toast.success('Backup policy deleted.');
       void backupsQ.refetch();
       void backupRunsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete backup policy');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete backup policy');
     }
   }
 
+  const visibleNodes = useMemo(() => {
+    const raw = nodesQ.data || [];
+    const q = nodeSearch.trim().toLowerCase();
+    return raw.filter((n) => {
+      const r = (n.role || '').toLowerCase();
+      const s = (n.status || '').toLowerCase();
+      if (roleFilter !== 'all' && !r.includes(roleFilter)) return false;
+      if (statusFilter === 'online' && s !== 'online') return false;
+      if (statusFilter === 'maintenance' && s !== 'maintenance') return false;
+      if (statusFilter === 'offline' && (s === 'online' || s === 'maintenance')) return false;
+      if (!q) return true;
+      return `${n.name} ${r} ${s} ${n.id}`.toLowerCase().includes(q);
+    });
+  }, [nodesQ.data, nodeSearch, roleFilter, statusFilter]);
+
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold">{t.nodes.title}</h2>
-
-      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
-      {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-xl font-bold">{t.nodes.title}</h2>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+            <input
+              data-seaport-search
+              type="text"
+              value={nodeSearch}
+              onChange={(e) => setNodeSearch(e.target.value)}
+              placeholder="Filter nodes..."
+              className="seaport-input w-48 py-1 pl-8 pr-7 text-xs"
+            />
+            {nodeSearch && (
+              <button
+                type="button"
+                onClick={() => setNodeSearch('')}
+                className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                aria-label="Clear search"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <div className="flex rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+            {(['all', 'runtime', 'build', 'control'] as const).map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => setRoleFilter(r)}
+                className={`rounded-md px-2 py-1 capitalize transition ${
+                  roleFilter === r ? 'bg-cyan-500/20 text-cyan-200 font-semibold' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+          <div className="flex rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+            {(['all', 'online', 'maintenance', 'offline'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setStatusFilter(s)}
+                className={`rounded-md px-2 py-1 capitalize transition ${
+                  statusFilter === s ? 'bg-emerald-500/20 text-emerald-200 font-semibold' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
 
       <div className="seaport-card space-y-4 p-5">
         <div className="flex items-center gap-2 font-semibold"><Plus className="h-4 w-4 text-cyan-400" /> {t.nodes.addNode}</div>
@@ -266,58 +346,76 @@ export function NodesPage({ orgId }: Props) {
         )}
       </div>
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {(nodesQ.data || []).map((n) => (
-          <div key={n.id} className="seaport-card flex flex-wrap items-center justify-between gap-2 p-4">
-            <div className="flex items-center gap-3">
-              <Server className="h-5 w-5 text-cyan-400" />
-              <div>
-                <div className="font-semibold text-slate-100">{n.name} <span className="ml-1 rounded bg-slate-800 px-2 py-0.5 text-[10px]">{n.role}</span></div>
-                <div className="text-xs text-slate-400">
-                  status:{' '}
-                  <span className={n.status === 'online' ? 'text-emerald-400' : n.status === 'maintenance' ? 'text-amber-300' : 'text-rose-300'}>
-                    {n.status}
-                  </span>
+      {nodesQ.isLoading ? (
+        <StatCardsSkeleton count={2} />
+      ) : (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {visibleNodes.map((n) => (
+            <div key={n.id} className="seaport-card flex flex-wrap items-center justify-between gap-2 p-4">
+              <div className="flex items-center gap-3">
+                <Server className="h-5 w-5 text-cyan-400" />
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                    <span>{n.name}</span>
+                    <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px]">{n.role}</span>
+                    {n.status === 'maintenance' && (
+                      <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                        Cordoned • HTTP 409
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                    <span className="inline-flex items-center gap-1.5">
+                      {n.status === 'online' && <span className="seaport-pulse-dot" />}
+                      <span className={n.status === 'online' ? 'text-emerald-400 font-medium' : n.status === 'maintenance' ? 'text-amber-300 font-medium' : 'text-rose-300 font-medium'}>
+                        {n.status}
+                      </span>
+                    </span>
+                    <span className="text-slate-500">•</span>
+                    <span className="tabular-nums text-[11px] text-slate-400">
+                      seen {formatRelativeSeen(n.last_seen_at)}
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" onClick={() => void toggleMaintenance(n)} className="seaport-btn-secondary px-2.5 py-1 text-xs text-amber-300">
-                {n.status === 'maintenance' ? 'Resume' : 'Cordon'}
-              </button>
-              <button type="button" onClick={() => loadTelemetry(n.id)} className="seaport-btn-secondary text-xs">
-                <Activity className="h-3.5 w-3.5" /> {t.nodes.telemetry}
-              </button>
-              {n.id !== 'local-node' && (
-                <button
-                  type="button"
-                  onClick={() => void deleteNode(n)}
-                  className="seaport-btn-secondary px-2 py-1 text-rose-300"
-                  title="Delete node"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={() => void toggleMaintenance(n)} className="seaport-btn-secondary px-2.5 py-1 text-xs text-amber-300">
+                  {n.status === 'maintenance' ? 'Resume' : 'Cordon'}
                 </button>
-              )}
+                <button type="button" onClick={() => void loadTelemetry(n.id)} className="seaport-btn-secondary text-xs">
+                  <Activity className="h-3.5 w-3.5" /> {t.nodes.telemetry}
+                </button>
+                {n.id !== 'local-node' && (
+                  <button
+                    type="button"
+                    onClick={() => void deleteNode(n)}
+                    className="seaport-btn-danger px-2 py-1"
+                    title="Delete node"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
 
       {telemetry && (
         <div className="seaport-card grid grid-cols-1 gap-4 p-4 text-xs sm:grid-cols-3">
           <div>
             <div className="text-slate-400">Actual Working Memory</div>
-            <div className="text-lg font-bold">{(Number(telemetry.memory_actual ?? 0) / (1024 * 1024)).toFixed(1)} MB</div>
+            <div className="text-lg font-bold tabular-nums">{(Number(telemetry.memory_actual ?? 0) / (1024 * 1024)).toFixed(1)} MB</div>
           </div>
           <div>
             <div className="text-slate-400">Shmem Ratio (&gt;25% Alert)</div>
-            <div className={`text-lg font-bold ${telemetry.high_shmem_alert ? 'text-rose-400' : 'text-emerald-400'}`}>
+            <div className={`text-lg font-bold tabular-nums ${telemetry.high_shmem_alert ? 'text-rose-400' : 'text-emerald-400'}`}>
               {Number(telemetry.shmem_ratio_pct ?? 0).toFixed(1)}% {telemetry.high_shmem_alert ? '⚠ High Shmem Usage' : ''}
             </div>
           </div>
           <div>
             <div className="text-slate-400">CFS CPU Throttling (&gt;5% Alert)</div>
-            <div className={`text-lg font-bold ${telemetry.cfs_throttle_alert ? 'text-amber-400' : 'text-emerald-400'}`}>
+            <div className={`text-lg font-bold tabular-nums ${telemetry.cfs_throttle_alert ? 'text-amber-400' : 'text-emerald-400'}`}>
               {Number(telemetry.cfs_throttle_pct ?? 0).toFixed(1)}%
             </div>
           </div>
@@ -339,27 +437,39 @@ export function NodesPage({ orgId }: Props) {
         {(historyQ.data?.items || []).length > 0 && (() => {
           const pts = historyQ.data?.items || [];
           const vals = pts.map((p) => (p.memory_actual || p.memory_current || 0) / (1024 * 1024));
-          const maxV = Math.max(...vals, 1);
+          const p95MiB = (historyQ.data?.report?.mem_p95_bytes || 0) / (1024 * 1024);
+          const maxV = Math.max(...vals, p95MiB, 1);
           const minV = Math.min(...vals, 0);
           const span = Math.max(maxV - minV, 1);
           const w = 320;
-          const h = 48;
-          const coords = vals
-            .map((v, i) => {
-              const x = vals.length === 1 ? w / 2 : (i / (vals.length - 1)) * w;
-              const y = h - 4 - ((v - minV) / span) * (h - 8);
-              return `${x.toFixed(1)},${y.toFixed(1)}`;
-            })
-            .join(' ');
+          const h = 56;
+          const pointCoords = vals.map((v, i) => {
+            const x = vals.length === 1 ? w / 2 : (i / (vals.length - 1)) * w;
+            const y = h - 6 - ((v - minV) / span) * (h - 12);
+            return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
+          });
+          const coords = pointCoords.map((p) => `${p.x},${p.y}`).join(' ');
+          const areaCoords = pointCoords.length > 1 ? `0,${h} ${coords} ${w},${h}` : '';
+          const p95Y = Number((h - 6 - ((p95MiB - minV) / span) * (h - 12)).toFixed(1));
           return (
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
               <div className="mb-1.5 flex items-center justify-between text-slate-400">
                 <span>Memory Trend ({pts.length} samples • node {historyQ.data?.report?.node_name || historyNodeId})</span>
-                <span className="font-mono text-cyan-300">
-                  P50 {((historyQ.data?.report?.mem_p50_bytes || 0) / (1024 * 1024)).toFixed(0)} MiB | P95 {((historyQ.data?.report?.mem_p95_bytes || 0) / (1024 * 1024)).toFixed(0)} MiB
+                <span className="font-mono tabular-nums text-cyan-300">
+                  P50 {((historyQ.data?.report?.mem_p50_bytes || 0) / (1024 * 1024)).toFixed(0)} MiB | P95 {p95MiB.toFixed(0)} MiB
                 </span>
               </div>
-              <svg viewBox={`0 0 ${w} ${h}`} className="h-12 w-full overflow-visible">
+              <svg viewBox={`0 0 ${w} ${h}`} className="h-14 w-full overflow-visible">
+                <defs>
+                  <linearGradient id="nodesSparkGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.32" />
+                    <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.02" />
+                  </linearGradient>
+                </defs>
+                {p95MiB > 0 && (
+                  <line x1={0} y1={p95Y} x2={w} y2={p95Y} stroke="#f59e0b" strokeDasharray="4 4" strokeOpacity="0.6" strokeWidth="1" />
+                )}
+                {areaCoords && <polygon fill="url(#nodesSparkGrad)" points={areaCoords} />}
                 <polyline fill="none" stroke="#22d3ee" strokeWidth="2" points={coords} />
               </svg>
             </div>
@@ -390,7 +500,7 @@ export function NodesPage({ orgId }: Props) {
                     {String(rep.status || '').replace('_', ' ')}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-slate-400">
                   <span>P50 {(Number(rep.mem_p50_bytes ?? 0) / (1024 * 1024)).toFixed(0)} MiB</span>
                   <span>P95 {(Number(rep.mem_p95_bytes ?? 0) / (1024 * 1024)).toFixed(0)} MiB</span>
                   <span>Max {(Number(rep.mem_max_bytes ?? 0) / (1024 * 1024)).toFixed(0)} MiB</span>
@@ -424,29 +534,51 @@ export function NodesPage({ orgId }: Props) {
 
       <div className="seaport-card space-y-4 p-5">
         <div className="flex items-center gap-2 font-semibold"><HardDrive className="h-4 w-4 text-emerald-400" /> {t.nodes.backups}</div>
-        <form onSubmit={createBackup} className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-4 lg:grid-cols-8">
-          <select className="seaport-input" value={bStackId} onChange={(e) => setBStackId(e.target.value)}>
-            {(stacksQ.data || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-          <input className="seaport-input" placeholder="S3 Endpoint" value={bEndpoint} onChange={(e) => setBEndpoint(e.target.value)} />
-          <input className="seaport-input" placeholder="S3 Bucket" value={bBucket} onChange={(e) => setBBucket(e.target.value)} />
-          <select className="seaport-input" value={bDBType} onChange={(e) => setBDBType(e.target.value)}>
-            <option value="postgres">PostgreSQL (pg_dump)</option>
-            <option value="mariadb">MariaDB (--single-transaction)</option>
-            <option value="mongodb">MongoDB (mongodump)</option>
-            <option value="none">Files Only (Restic)</option>
-          </select>
-          <input className="seaport-input" placeholder="DB Service" value={bDBSvc} onChange={(e) => setBDBSvc(e.target.value)} />
-          <input className="seaport-input font-mono" placeholder="0 2 * * *" value={bCron} onChange={(e) => setBCron(e.target.value)} />
-          <input
-            type="number"
-            min={1}
-            className="seaport-input"
-            placeholder="Retention (days)"
-            value={bRetention}
-            onChange={(e) => setBRetention(Number(e.target.value))}
-          />
-          <button type="submit" className="seaport-btn-primary">Add Policy</button>
+        <form onSubmit={createBackup} className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">Target Stack</span>
+            <select className="seaport-input w-full" value={bStackId} onChange={(e) => setBStackId(e.target.value)}>
+              {(stacksQ.data || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">S3 Endpoint</span>
+            <input className="seaport-input w-full" placeholder="https://s3.example.com" value={bEndpoint} onChange={(e) => setBEndpoint(e.target.value)} />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">S3 Bucket</span>
+            <input className="seaport-input w-full" placeholder="seaport-backups" value={bBucket} onChange={(e) => setBBucket(e.target.value)} />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">Database Hook</span>
+            <select className="seaport-input w-full" value={bDBType} onChange={(e) => setBDBType(e.target.value)}>
+              <option value="postgres">PostgreSQL (pg_dump)</option>
+              <option value="mariadb">MariaDB (--single-transaction)</option>
+              <option value="mongodb">MongoDB (mongodump)</option>
+              <option value="none">Files Only (Restic)</option>
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">DB Service Name</span>
+            <input className="seaport-input w-full" placeholder="app-postgres-1" value={bDBSvc} onChange={(e) => setBDBSvc(e.target.value)} />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">Cron Schedule</span>
+            <input className="seaport-input w-full font-mono" placeholder="0 2 * * *" value={bCron} onChange={(e) => setBCron(e.target.value)} />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">Retention (days)</span>
+            <input
+              type="number"
+              min={1}
+              className="seaport-input w-full tabular-nums"
+              value={bRetention}
+              onChange={(e) => setBRetention(Number(e.target.value))}
+            />
+          </label>
+          <div className="flex items-end">
+            <button type="submit" className="seaport-btn-primary w-full justify-center">Add Policy</button>
+          </div>
         </form>
         <div className="space-y-2 text-xs">
           {(backupsQ.data || []).map((b) => (
@@ -467,8 +599,8 @@ export function NodesPage({ orgId }: Props) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => deleteBackupConfig(b.id, b.s3_bucket)}
-                  className="seaport-btn-secondary px-2 py-1 text-rose-300"
+                  onClick={() => void deleteBackupConfig(b.id, b.s3_bucket)}
+                  className="seaport-btn-danger px-2 py-1"
                   title="Delete backup policy"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -480,8 +612,10 @@ export function NodesPage({ orgId }: Props) {
 
         <div className="border-t border-slate-800 pt-3">
           <div className="mb-2 text-xs font-semibold uppercase text-slate-400">Backup Runs History</div>
-          {(backupRunsQ.data || []).length === 0 ? (
-            <div className="text-xs text-slate-500">No backup runs recorded yet.</div>
+          {backupRunsQ.isLoading ? (
+            <TableRowsSkeleton rows={3} cols={6} />
+          ) : (backupRunsQ.data || []).length === 0 ? (
+            <div className="text-xs text-slate-400">No backup runs recorded yet.</div>
           ) : (
             <div className="max-h-56 overflow-auto text-xs">
               <table className="w-full text-left">
@@ -512,11 +646,11 @@ export function NodesPage({ orgId }: Props) {
                         </span>
                       </td>
                       <td className="font-mono text-slate-300">{run.kind}</td>
-                      <td className="font-mono text-slate-400">{run.snapshot_id || '-'}</td>
-                      <td className="text-slate-400">{(Number(run.size_bytes ?? 0) / 1024).toFixed(1)} KB</td>
-                      <td className="text-slate-400">{run.duration_ms} ms</td>
+                      <td className="font-mono text-slate-400 tabular-nums">{run.snapshot_id || '-'}</td>
+                      <td className="text-slate-400 tabular-nums">{(Number(run.size_bytes ?? 0) / 1024).toFixed(1)} KB</td>
+                      <td className="text-slate-400 tabular-nums">{run.duration_ms} ms</td>
                       <td className="max-w-xs truncate text-slate-400">{run.message || '-'}</td>
-                      <td className="text-slate-500">{run.created_at ? new Date(run.created_at).toLocaleString() : '-'}</td>
+                      <td className="text-slate-400 tabular-nums">{run.created_at ? new Date(run.created_at).toLocaleString() : '-'}</td>
                       <td className="py-1 text-right">
                         <button
                           type="button"

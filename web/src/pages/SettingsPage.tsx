@@ -1,9 +1,40 @@
 import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Bell, Check, Copy, KeyRound, Shield, Sparkles, Trash2, UploadCloud, Users } from 'lucide-react';
+import { Bell, Check, Copy, KeyRound, Search, Shield, Sparkles, Trash2, UploadCloud, Users, X } from 'lucide-react';
 import { apiFetch, type AIDiagnosticsConfig, type APITokenItem, type OIDCConfig } from '../api/client';
 import { copyToClipboard } from '../api/clipboard';
+import { useConfirm } from '../components/ConfirmDialog';
+import { StatCardsSkeleton, TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useI18n } from '../i18n';
+
+function maskWebhookURL(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '-';
+  try {
+    const u = new URL(s);
+    const parts = u.pathname.split('/').filter(Boolean);
+    const head = parts.length > 0 ? `/${parts[0]}` : '';
+    const hasSecretTail = parts.length > 1 || Boolean(u.search);
+    return `${u.origin}${head}${hasSecretTail ? '/••••' : ''}`;
+  } catch {
+    if (s.length <= 16) return '••••';
+    return `${s.slice(0, 12)}••••${s.slice(-4)}`;
+  }
+}
+
+function formatUptime(sec?: number): string {
+  const s = Math.max(0, Math.floor(Number(sec ?? 0)));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
 
 interface Props {
   orgId: string;
@@ -20,8 +51,9 @@ interface RoleBindingRow {
 
 export function SettingsPage({ orgId }: Props) {
   const { t } = useI18n();
-  const [statusMsg, setStatusMsg] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [section, setSection] = useState<'posture' | 'users' | 'security' | 'alerts' | 'audit'>('posture');
 
   const [newEmail, setNewEmail] = useState('');
   const [newPass, setNewPass] = useState('');
@@ -63,6 +95,7 @@ export function SettingsPage({ orgId }: Props) {
   const [mintedToken, setMintedToken] = useState('');
   const [copiedMintToken, setCopiedMintToken] = useState(false);
   const [auditActionFilter, setAuditActionFilter] = useState('');
+  const debouncedAuditFilter = useDebouncedValue(auditActionFilter, 250);
   const [testingChannelId, setTestingChannelId] = useState('');
 
   const usersQ = useQuery({
@@ -85,11 +118,11 @@ export function SettingsPage({ orgId }: Props) {
     retry: false,
   });
   const auditQ = useQuery({
-    queryKey: ['audit', orgId, auditActionFilter],
+    queryKey: ['audit', orgId, debouncedAuditFilter],
     queryFn: () => {
       const qs = new URLSearchParams();
       if (orgId) qs.set('org_id', orgId);
-      if (auditActionFilter.trim()) qs.set('action', auditActionFilter.trim());
+      if (debouncedAuditFilter.trim()) qs.set('action', debouncedAuditFilter.trim());
       return apiFetch<Array<{ id: string; actor_email: string; actor_ip?: string; action: string; resource_type: string; resource_id?: string; diff_text: string; created_at: number }>>(
         `/api/v1/audit?${qs.toString()}`
       );
@@ -181,8 +214,6 @@ export function SettingsPage({ orgId }: Props) {
 
   async function addUser(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/users', {
         method: 'POST',
@@ -190,10 +221,10 @@ export function SettingsPage({ orgId }: Props) {
       });
       setNewEmail('');
       setNewPass('');
-      setStatusMsg('User created and role binding applied.');
+      toast.success('User created and role binding applied.');
       void usersQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create user');
+      toast.error(err instanceof Error ? err.message : 'Failed to create user');
     }
   }
 
@@ -201,8 +232,6 @@ export function SettingsPage({ orgId }: Props) {
     e.preventDefault();
     const uid = bindUserId || usersQ.data?.users?.[0]?.id;
     if (!uid) return;
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/rbac/bindings', {
         method: 'POST',
@@ -214,45 +243,45 @@ export function SettingsPage({ orgId }: Props) {
           role: bindRole,
         }),
       });
-      setStatusMsg('RBAC role binding updated.');
+      toast.success('RBAC role binding updated.');
       void usersQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update RBAC binding');
+      toast.error(err instanceof Error ? err.message : 'Failed to update RBAC binding');
     }
   }
 
   async function revokeRoleBinding(bindingId: string, role: string) {
-    if (!window.confirm(`Revoke RBAC binding (${role})?`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Revoke RBAC binding (${role})?`,
+      description: 'The user will immediately lose permissions granted by this role binding.',
+      confirmLabel: 'Revoke Binding',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/rbac/bindings/${encodeURIComponent(bindingId)}`, { method: 'DELETE' });
-      setStatusMsg(`Revoked RBAC role binding (${role}).`);
+      toast.success(`Revoked RBAC role binding (${role}).`);
       void usersQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke RBAC binding');
+      toast.error(err instanceof Error ? err.message : 'Failed to revoke RBAC binding');
     }
   }
 
   async function toggleNotif(id: string, nextEnabled: boolean) {
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         body: JSON.stringify({ enabled: nextEnabled }),
       });
-      setStatusMsg(`Notification channel ${nextEnabled ? 'enabled' : 'paused'}.`);
+      toast.success(`Notification channel ${nextEnabled ? 'enabled' : 'paused'}.`);
       void notifQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to toggle notification channel');
+      toast.error(err instanceof Error ? err.message : 'Failed to toggle notification channel');
     }
   }
 
   async function saveOIDC(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/settings/oidc', {
         method: 'POST',
@@ -266,17 +295,15 @@ export function SettingsPage({ orgId }: Props) {
         }),
       });
       setOidcClientSecret('');
-      setStatusMsg('OIDC configuration saved and persisted.');
+      toast.success('OIDC configuration saved and persisted.');
       void oidcQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to configure OIDC');
+      toast.error(err instanceof Error ? err.message : 'Failed to configure OIDC');
     }
   }
 
   async function saveAI(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/settings/ai', {
         method: 'POST',
@@ -289,17 +316,15 @@ export function SettingsPage({ orgId }: Props) {
         }),
       });
       setAiApiKey('');
-      setStatusMsg('AI Diagnostics configuration saved (API key encrypted in Envelope Vault).');
+      toast.success('AI Diagnostics configuration saved (API key encrypted in Envelope Vault).');
       void aiQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save AI Diagnostics configuration');
+      toast.error(err instanceof Error ? err.message : 'Failed to save AI Diagnostics configuration');
     }
   }
 
   async function addNotif(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/notifications', {
         method: 'POST',
@@ -307,26 +332,31 @@ export function SettingsPage({ orgId }: Props) {
       });
       setChName('');
       setChURL('');
-      setStatusMsg('Alert channel saved.');
+      toast.success('Alert channel saved.');
       void notifQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save notification channel');
+      toast.error(err instanceof Error ? err.message : 'Failed to save notification channel');
     }
   }
 
   async function deleteNotif(id: string, label: string) {
-    if (!window.confirm(`Delete notification channel "${label}"?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Delete notification channel "${label}"?`,
+      description: 'Alert dispatches to this webhook will stop immediately.',
+      confirmLabel: 'Delete Channel',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+      toast.success(`Deleted notification channel "${label}".`);
       void notifQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete notification channel');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete notification channel');
     }
   }
 
   async function checkUpgrade() {
-    setErrorMsg('');
     try {
       const res = await apiFetch<{ command: string; note: string }>('/api/v1/upgrade/check', {
         method: 'POST',
@@ -335,7 +365,7 @@ export function SettingsPage({ orgId }: Props) {
       setUpgradeCmd(`${res.command}\n# ${res.note}`);
       setCopiedUpgrade(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate upgrade command');
+      toast.error(err instanceof Error ? err.message : 'Failed to generate upgrade command');
     }
   }
 
@@ -346,14 +376,12 @@ export function SettingsPage({ orgId }: Props) {
       setCopiedUpgrade(true);
       setTimeout(() => setCopiedUpgrade(false), 2000);
     } else {
-      setErrorMsg('Clipboard copy failed — copy the command manually.');
+      toast.error('Clipboard copy failed — copy the command manually.');
     }
   }
 
   async function changePassword(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/auth/change-password', {
         method: 'POST',
@@ -361,30 +389,32 @@ export function SettingsPage({ orgId }: Props) {
       });
       setCurPass('');
       setNextPass('');
-      setStatusMsg('Your account password has been updated.');
+      toast.success('Your account password has been updated.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to change password');
+      toast.error(err instanceof Error ? err.message : 'Failed to change password');
     }
   }
 
   async function deleteUser(id: string, email: string) {
-    if (!window.confirm(`Delete user "${email}"? Their tokens and role bindings will be revoked.`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Delete user "${email}"?`,
+      description: 'All API tokens and RBAC role bindings for this user will be revoked permanently.',
+      confirmLabel: 'Delete User',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (bindUserId === id) setBindUserId('');
-      setStatusMsg(`Deleted user "${email}".`);
+      toast.success(`Deleted user "${email}".`);
       void usersQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete user');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete user');
     }
   }
 
   async function mintToken(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const res = await apiFetch<{ token: string }>('/api/v1/tokens', {
         method: 'POST',
@@ -393,45 +423,48 @@ export function SettingsPage({ orgId }: Props) {
       setMintedToken(res.token);
       setCopiedMintToken(false);
       setTokName('');
-      setStatusMsg('Personal Access Token created. Copy it now — it will not be shown again.');
+      toast.success('Personal Access Token created. Copy it now — it will not be shown again.');
       void tokensQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create API token');
+      toast.error(err instanceof Error ? err.message : 'Failed to create API token');
     }
   }
 
   async function revokeToken(id: string, name: string) {
-    if (!window.confirm(`Revoke API token "${name}"? Integrations using it will immediately receive HTTP 401.`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Revoke API token "${name}"?`,
+      description: 'Integrations and CI pipelines using this token will immediately receive HTTP 401.',
+      confirmLabel: 'Revoke Token',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast.success(`Revoked token "${name}".`);
       void tokensQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke API token');
+      toast.error(err instanceof Error ? err.message : 'Failed to revoke API token');
     }
   }
 
   async function testNotif(id: string, name: string) {
-    setErrorMsg('');
-    setStatusMsg('');
     setTestingChannelId(id);
     try {
       await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}/test?org_id=${encodeURIComponent(orgId)}`, { method: 'POST' });
-      setStatusMsg(`Test ping delivered to "${name}".`);
+      toast.success(`Test ping delivered to "${name}".`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : `Test ping failed for "${name}"`);
+      toast.error(err instanceof Error ? err.message : `Test ping failed for "${name}"`);
     } finally {
       setTestingChannelId('');
     }
   }
 
   async function exportAuditCSV() {
-    setErrorMsg('');
     try {
       const token = localStorage.getItem('seaport_token');
       const qs = new URLSearchParams({ format: 'csv' });
       if (orgId) qs.set('org_id', orgId);
-      if (auditActionFilter.trim()) qs.set('action', auditActionFilter.trim());
+      if (debouncedAuditFilter.trim()) qs.set('action', debouncedAuditFilter.trim());
       const resp = await fetch(`/api/v1/audit?${qs.toString()}`, {
         credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -448,12 +481,11 @@ export function SettingsPage({ orgId }: Props) {
       a.remove();
       URL.revokeObjectURL(url);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to export audit CSV');
+      toast.error(err instanceof Error ? err.message : 'Failed to export audit CSV');
     }
   }
 
   async function fetchIaCHCL(): Promise<string> {
-    setErrorMsg('');
     setIacLoading(true);
     try {
       const token = localStorage.getItem('seaport_token');
@@ -469,7 +501,7 @@ export function SettingsPage({ orgId }: Props) {
       setIacHCL(text);
       return text;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to export OpenTofu/Terraform HCL');
+      toast.error(err instanceof Error ? err.message : 'Failed to export OpenTofu/Terraform HCL');
       return '';
     } finally {
       setIacLoading(false);
@@ -492,8 +524,6 @@ export function SettingsPage({ orgId }: Props) {
 
   async function downloadOrgSnapshot() {
     if (!orgId) return;
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const snap = await apiFetch<{ organization?: { slug?: string } }>(
         `/api/v1/orgs/${encodeURIComponent(orgId)}/snapshot`
@@ -508,9 +538,9 @@ export function SettingsPage({ orgId }: Props) {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setStatusMsg(`Exported sanitized control-plane snapshot seaport-org-${slug}-snapshot.json.`);
+      toast.success(`Exported sanitized control-plane snapshot seaport-org-${slug}-snapshot.json.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to export organization snapshot');
+      toast.error(err instanceof Error ? err.message : 'Failed to export organization snapshot');
     }
   }
 
@@ -530,12 +560,32 @@ export function SettingsPage({ orgId }: Props) {
 
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold">{t.settings.title}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-xl font-bold">{t.settings.title}</h2>
+      </div>
 
-      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
-      {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
+      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
+        {([
+          { id: 'posture', label: 'Posture & Runtime' },
+          { id: 'users', label: 'Users & RBAC' },
+          { id: 'security', label: 'Security, SSO & Tokens' },
+          { id: 'alerts', label: 'Alerts & AI' },
+          { id: 'audit', label: 'Audit, IaC & Upgrade' },
+        ] as const).map((tb) => (
+          <button
+            key={tb.id}
+            type="button"
+            onClick={() => setSection(tb.id)}
+            className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+              section === tb.id ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            {tb.label}
+          </button>
+        ))}
+      </div>
 
-      {orgId && (
+      {section === 'posture' && orgId && (
         <div className="seaport-card space-y-4 p-5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold">
@@ -589,7 +639,7 @@ export function SettingsPage({ orgId }: Props) {
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {section === 'users' && (
         <div className="seaport-card space-y-4 p-5 text-xs">
           <div className="flex items-center gap-2 text-sm font-semibold"><Users className="h-4 w-4 text-cyan-400" /> {t.settings.users}</div>
           {usersQ.isError ? (
@@ -600,6 +650,8 @@ export function SettingsPage({ orgId }: Props) {
                 ? usersQ.error.message
                 : 'Unable to load users.'}
             </div>
+          ) : usersQ.isLoading ? (
+            <TableRowsSkeleton rows={4} cols={3} />
           ) : (
             <>
               <form onSubmit={addUser} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
@@ -663,7 +715,10 @@ export function SettingsPage({ orgId }: Props) {
             </>
           )}
         </div>
+      )}
 
+      {section === 'alerts' && (
+        <div className="space-y-6">
         <div className="seaport-card space-y-4 p-5 text-xs">
           <div className="flex items-center gap-2 text-sm font-semibold"><Bell className="h-4 w-4 text-amber-400" /> {t.settings.notifications}</div>
           <form onSubmit={addNotif} className="grid grid-cols-1 gap-2 sm:grid-cols-4">
@@ -679,10 +734,12 @@ export function SettingsPage({ orgId }: Props) {
           </form>
           <div className="space-y-1.5">
             {(notifQ.data || []).map((c) => (
-              <div key={c.id} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
+              <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
                 <span>[{c.kind}] {c.name}</span>
                 <div className="flex items-center gap-2">
-                  <span className="max-w-[200px] truncate text-slate-500">{c.target_url}</span>
+                  <span className="max-w-[220px] truncate text-slate-400" title="Webhook endpoint secret segments masked">
+                    {maskWebhookURL(c.target_url)}
+                  </span>
                   <button
                     type="button"
                     onClick={() => void toggleNotif(c.id, !c.enabled)}
@@ -715,8 +772,59 @@ export function SettingsPage({ orgId }: Props) {
             ))}
           </div>
         </div>
-      </div>
+        <div className="seaport-card space-y-4 p-5 text-xs">
+          <div className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="h-4 w-4 text-cyan-400" /> AI-Assisted Failure Diagnostics (Ollama / OpenAI)</div>
+          <div className="rounded border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-slate-300">
+            Privacy Guard: All Vault secrets, passwords, and bearer tokens are automatically redacted before deterministic signatures or external LLM requests leave the Control Plane.
+          </div>
+          {aiQ.isError ? (
+            <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
+              Superadmin permission required to inspect or modify AI diagnostics settings.
+            </div>
+          ) : (
+            <form onSubmit={saveAI} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <label className="flex items-center gap-2 sm:col-span-4 text-slate-300">
+                <input type="checkbox" checked={aiEnabled} onChange={(e) => setAiEnabled(e.target.checked)} />
+                Enable optional LLM root-cause enhancement (deterministic analyzer always runs)
+              </label>
+              <select
+                className="seaport-input"
+                value={aiProvider}
+                onChange={(e) => setAiProvider(e.target.value as 'ollama' | 'openai_compatible')}
+              >
+                <option value="ollama">Ollama (Local / Private LAN)</option>
+                <option value="openai_compatible">OpenAI-Compatible API</option>
+              </select>
+              <input
+                className="seaport-input sm:col-span-2"
+                placeholder="Base URL (e.g. http://127.0.0.1:11434 or https://api.openai.com/v1)"
+                value={aiBaseURL}
+                onChange={(e) => setAiBaseURL(e.target.value)}
+              />
+              <input
+                className="seaport-input"
+                placeholder="Model (e.g. llama3.2, gpt-4o-mini)"
+                value={aiModel}
+                onChange={(e) => setAiModel(e.target.value)}
+              />
+              <input
+                className="seaport-input sm:col-span-3"
+                type="password"
+                placeholder={aiHasKey ? 'API Key configured in Vault (leave blank to keep existing)' : 'Optional API Key (encrypted in Envelope Vault)'}
+                value={aiApiKey}
+                onChange={(e) => setAiApiKey(e.target.value)}
+              />
+              <div>
+                <button type="submit" className="seaport-btn-primary w-full">Save AI Settings</button>
+              </div>
+            </form>
+          )}
+        </div>
+        </div>
+      )}
 
+      {section === 'security' && (
+      <div className="space-y-6">
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-4 p-5 text-xs">
           <div className="flex items-center gap-2 text-sm font-semibold"><KeyRound className="h-4 w-4 text-emerald-400" /> API Access Tokens (CI/CD, Prometheus &amp; OpenTofu)</div>
@@ -806,87 +914,60 @@ export function SettingsPage({ orgId }: Props) {
           </form>
         )}
       </div>
-
-      <div className="seaport-card space-y-4 p-5 text-xs">
-        <div className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="h-4 w-4 text-cyan-400" /> AI-Assisted Failure Diagnostics (Ollama / OpenAI)</div>
-        <div className="rounded border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-slate-300">
-          Privacy Guard: All Vault secrets, passwords, and bearer tokens are automatically redacted before deterministic signatures or external LLM requests leave the Control Plane.
-        </div>
-        {aiQ.isError ? (
-          <div className="rounded border border-amber-500/30 bg-amber-500/10 p-3 text-amber-200">
-            Superadmin permission required to inspect or modify AI diagnostics settings.
-          </div>
-        ) : (
-          <form onSubmit={saveAI} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-            <label className="flex items-center gap-2 sm:col-span-4 text-slate-300">
-              <input type="checkbox" checked={aiEnabled} onChange={(e) => setAiEnabled(e.target.checked)} />
-              Enable optional LLM root-cause enhancement (deterministic analyzer always runs)
-            </label>
-            <select
-              className="seaport-input"
-              value={aiProvider}
-              onChange={(e) => setAiProvider(e.target.value as 'ollama' | 'openai_compatible')}
-            >
-              <option value="ollama">Ollama (Local / Private LAN)</option>
-              <option value="openai_compatible">OpenAI-Compatible API</option>
-            </select>
-            <input
-              className="seaport-input sm:col-span-2"
-              placeholder="Base URL (e.g. http://127.0.0.1:11434 or https://api.openai.com/v1)"
-              value={aiBaseURL}
-              onChange={(e) => setAiBaseURL(e.target.value)}
-            />
-            <input
-              className="seaport-input"
-              placeholder="Model (e.g. llama3.2, gpt-4o-mini)"
-              value={aiModel}
-              onChange={(e) => setAiModel(e.target.value)}
-            />
-            <input
-              className="seaport-input sm:col-span-3"
-              type="password"
-              placeholder={aiHasKey ? 'API Key configured in Vault (leave blank to keep existing)' : 'Optional API Key (encrypted in Envelope Vault)'}
-              value={aiApiKey}
-              onChange={(e) => setAiApiKey(e.target.value)}
-            />
-            <div>
-              <button type="submit" className="seaport-btn-primary w-full">Save AI Settings</button>
-            </div>
-          </form>
-        )}
       </div>
+      )}
 
+      {section === 'audit' && (
+      <div className="space-y-6">
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-3 p-5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold"><Shield className="h-4 w-4 text-emerald-400" /> {t.settings.audit}</div>
             <div className="flex items-center gap-2">
-              <input
-                className="seaport-input w-36 py-1 text-[11px]"
-                placeholder="Filter action..."
-                value={auditActionFilter}
-                onChange={(e) => setAuditActionFilter(e.target.value)}
-              />
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2 top-1.5 h-3 w-3 text-slate-400" />
+                <input
+                  data-seaport-search
+                  className="seaport-input w-40 py-1 pl-6 pr-6 text-[11px]"
+                  placeholder="Filter action..."
+                  value={auditActionFilter}
+                  onChange={(e) => setAuditActionFilter(e.target.value)}
+                />
+                {auditActionFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setAuditActionFilter('')}
+                    className="absolute right-1.5 top-1 text-slate-400 hover:text-slate-200"
+                    aria-label="Clear filter"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
               <button type="button" onClick={() => void exportAuditCSV()} className="seaport-btn-secondary py-1 text-[11px]">
                 Export CSV
               </button>
             </div>
           </div>
-          <div className="max-h-64 space-y-2 overflow-auto">
-            {(auditQ.data || []).map((a) => (
-              <div key={a.id} className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
-                <div className="flex flex-wrap justify-between gap-2 font-semibold">
-                  <span className="text-cyan-300">
-                    {a.action} <span className="font-normal text-slate-400">[{a.resource_type}]</span>
-                  </span>
-                  <span className="text-slate-400">
-                    {a.actor_email}{a.actor_ip ? ` @ ${a.actor_ip}` : ''} • {a.created_at ? new Date(a.created_at).toLocaleString() : '-'}
-                  </span>
+          {auditQ.isLoading ? (
+            <TableRowsSkeleton rows={4} cols={2} />
+          ) : (
+            <div className="max-h-64 space-y-2 overflow-auto">
+              {(auditQ.data || []).map((a) => (
+                <div key={a.id} className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="flex flex-wrap justify-between gap-2 font-semibold">
+                    <span className="text-cyan-300">
+                      {a.action} <span className="font-normal text-slate-400">[{a.resource_type}]</span>
+                    </span>
+                    <span className="tabular-nums text-slate-400">
+                      {a.actor_email}{a.actor_ip ? ` @ ${a.actor_ip}` : ''} • {a.created_at ? new Date(a.created_at).toLocaleString() : '-'}
+                    </span>
+                  </div>
+                  {a.diff_text && <pre className="mt-1.5 overflow-auto font-mono text-[11px] text-slate-300">{a.diff_text}</pre>}
                 </div>
-                {a.diff_text && <pre className="mt-1.5 overflow-auto font-mono text-[11px] text-slate-300">{a.diff_text}</pre>}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="seaport-card space-y-4 p-5 text-xs">
@@ -973,6 +1054,10 @@ export function SettingsPage({ orgId }: Props) {
         </div>
       </div>
 
+      </div>
+      )}
+
+      {section === 'posture' && (
       <div className="seaport-card space-y-4 p-5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold">
@@ -998,26 +1083,27 @@ export function SettingsPage({ orgId }: Props) {
                 ['Connected Agents', String(sysStatusQ.data.connected_agents)],
               ].map(([label, val]) => (
                 <div key={label} className="rounded border border-slate-800 bg-slate-950/70 p-2.5">
-                  <div className="text-[10px] uppercase text-slate-500">{label}</div>
-                  <div className="mt-1 truncate font-mono font-semibold text-slate-200">{val}</div>
+                  <div className="text-[10px] uppercase text-slate-400">{label}</div>
+                  <div className="mt-1 truncate font-mono font-semibold tabular-nums text-slate-200">{val}</div>
                 </div>
               ))}
             </div>
             <div className="flex flex-wrap gap-2">
               {Object.entries(sysStatusQ.data.counts || {}).map(([k, v]) => (
-                <span key={k} className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                <span key={k} className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] tabular-nums text-slate-300">
                   {k}: <strong className="text-cyan-300">{v}</strong>
                 </span>
               ))}
-              <span className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] text-slate-400">
-                uptime: {sysStatusQ.data.uptime_sec}s | kek: {sysStatusQ.data.kek_configured ? 'configured' : 'ephemeral'}
+              <span className="rounded border border-slate-800 bg-slate-950/70 px-2.5 py-1 font-mono text-[11px] tabular-nums text-slate-300">
+                uptime: <strong className="text-emerald-300">{formatUptime(sysStatusQ.data.uptime_sec)}</strong> | kek: {sysStatusQ.data.kek_configured ? 'configured' : 'ephemeral'}
               </span>
             </div>
           </div>
         ) : (
-          <div className="text-slate-500">Loading runtime telemetry...</div>
+          <StatCardsSkeleton count={4} />
         )}
       </div>
+      )}
     </div>
   );
 }

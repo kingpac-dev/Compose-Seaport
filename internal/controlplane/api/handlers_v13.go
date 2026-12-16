@@ -349,8 +349,9 @@ func (s *Server) handleExportIaCHCL(w http.ResponseWriter, r *http.Request, clai
 	}
 
 	var routes []iac.ProxyRouteSnapshot
+	var routeStackIDs []string
 	rtRows, rtErr := s.Store.Query(r.Context(), `
-		SELECT r.id, st.name, r.driver, r.domains_json, r.upstream_addrs_json, r.enable_tls, r.challenge_type, r.dns_provider,
+		SELECT r.id, st.id, st.name, r.driver, r.domains_json, r.upstream_addrs_json, r.enable_tls, r.challenge_type, r.dns_provider,
 		       COALESCE(p.geo_region, 'global'), COALESCE(p.lb_policy, 'first'), COALESCE(p.health_path, ''),
 		       COALESCE(p.health_interval_sec, 15), COALESCE(p.failover_addrs_json, '[]')
 		FROM proxy_routes r
@@ -362,10 +363,10 @@ func (s *Server) handleExportIaCHCL(w http.ResponseWriter, r *http.Request, clai
 	if rtErr == nil {
 		for rtRows.Next() {
 			var rt iac.ProxyRouteSnapshot
-			var domJ, upJ, failJ string
+			var stackID, domJ, upJ, failJ string
 			var tlsInt int
 			if scanErr := rtRows.Scan(
-				&rt.ID, &rt.StackName, &rt.Driver, &domJ, &upJ, &tlsInt, &rt.ChallengeType, &rt.DNSProvider,
+				&rt.ID, &stackID, &rt.StackName, &rt.Driver, &domJ, &upJ, &tlsInt, &rt.ChallengeType, &rt.DNSProvider,
 				&rt.GeoRegion, &rt.LBPolicy, &rt.HealthCheckPath, &rt.HealthIntervalSec, &failJ,
 			); scanErr == nil {
 				rt.EnableTLS = tlsInt == 1
@@ -373,9 +374,19 @@ func (s *Server) handleExportIaCHCL(w http.ResponseWriter, r *http.Request, clai
 				_ = json.Unmarshal([]byte(upJ), &rt.UpstreamAddrs)
 				_ = json.Unmarshal([]byte(failJ), &rt.FailoverAddrs)
 				routes = append(routes, rt)
+				routeStackIDs = append(routeStackIDs, stackID)
 			}
 		}
 		_ = rtRows.Close()
+	}
+	visibleRoutes := make([]iac.ProxyRouteSnapshot, 0, len(routes))
+	for i, rt := range routes {
+		if adminOnly, aerr := s.Store.IsStackAdminOnly(r.Context(), routeStackIDs[i]); aerr == nil && adminOnly {
+			if ok, _, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, routeStackIDs[i], "read"); !ok {
+				continue
+			}
+		}
+		visibleRoutes = append(visibleRoutes, rt)
 	}
 
 	hclText := iac.GenerateHCL(iac.OrgSnapshot{
@@ -384,7 +395,7 @@ func (s *Server) handleExportIaCHCL(w http.ResponseWriter, r *http.Request, clai
 		Environments: envsByProj,
 		Endpoints:    eps,
 		Registries:   regs,
-		ProxyRoutes:  routes,
+		ProxyRoutes:  visibleRoutes,
 	})
 
 	slug := targetOrg.Slug

@@ -1,6 +1,6 @@
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { AlertTriangle, Copy, Download, FileDown, FileUp, GitCompareArrows, Hammer, History, Play, Plus, RefreshCw, Rocket, RotateCw, Save, Shield, Square, Trash2 } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Copy, Download, FileDown, FileUp, GitCompareArrows, Hammer, History, Play, Plus, RefreshCw, Rocket, RotateCw, Save, Search, Shield, Sparkles, Square, Trash2, X } from 'lucide-react';
 import {
   apiFetch,
   type DeploymentItem,
@@ -13,6 +13,10 @@ import {
   type StackItem,
   type StackRevisionItem,
 } from '../api/client';
+import { useConfirm } from '../components/ConfirmDialog';
+import CreateStackPanel, { type StackBuildConfig } from '../components/CreateStackPanel';
+import { EditorSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { VirtualizedLogViewer } from '../components/VirtualizedLogViewer';
 import { useI18n } from '../i18n';
 
@@ -28,24 +32,6 @@ interface Props {
 }
 
 const EMPTY_TOPOLOGY = { nodes: [], edges: [] };
-
-const DEFAULT_COMPOSE = `services:
-  web:
-    image: nginx:\${NGINX_TAG:-1.27-alpine}
-    restart: unless-stopped
-    environment:
-      APP_ENV: production
-    networks:
-      - app_internal
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost/"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-networks:
-  app_internal:
-    internal: true
-`;
 
 interface DiffLine {
   kind: 'same' | 'add' | 'del';
@@ -117,7 +103,10 @@ function computeRevisionDiff(revYAML: string, currentYAML: string): { lines: Dif
 }
 
 export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = null, initialStackId }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isTH = locale === 'th';
+  const toast = useToast();
+  const confirm = useConfirm();
   const epId = activeEndpoint?.id || '';
   const discoverQS = new URLSearchParams();
   if (orgId) discoverQS.set('org_id', orgId);
@@ -142,12 +131,18 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
   const [composeYAML, setComposeYAML] = useState('');
   const [dotEnv, setDotEnv] = useState('');
   const [composeFilename, setComposeFilename] = useState('compose.yaml');
+  const [savedSnapshot, setSavedSnapshot] = useState({ composeYAML: '', dotEnv: '' });
   const [resolved, setResolved] = useState<ResolvedComposeResult | null>(null);
   const [lintFindings, setLintFindings] = useState<Array<{ severity: string; service: string; rule: string; message: string }>>([]);
-  const [statusMsg, setStatusMsg] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
   const [readError, setReadError] = useState('');
+  const [buildConfig, setBuildConfig] = useState<StackBuildConfig | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const [editorLayout, setEditorLayout] = useState<'split' | 'yaml' | 'env'>('split');
+  const [stackSearch, setStackSearch] = useState('');
+  const [stackStatusFilter, setStackStatusFilter] = useState<'all' | 'running' | 'stopped'>('all');
+  const [stackSort, setStackSort] = useState<'name' | 'updated' | 'status'>('name');
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement | null>(null);
 
   // Zone 3 Build trigger form
   const [buildTool, setBuildTool] = useState<'dockerfile' | 'railpack' | 'compose'>('dockerfile');
@@ -158,12 +153,44 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
 
   // Create modal
   const [creating, setCreating] = useState(false);
-  const [newName, setNewName] = useState('');
   const [newNodeId, setNewNodeId] = useState('local-node');
 
   const stacks = stacksQ.data || [];
   const externalStacks = (discoverQ.data?.discovered_stacks || []).filter((d) => !d.managed);
   const activeStack = stacks.find((s) => s.id === selectedId) || stacks[0];
+  const isDirty =
+    !!activeStack &&
+    !loadingFiles &&
+    !readError &&
+    (composeYAML !== savedSnapshot.composeYAML || dotEnv !== savedSnapshot.dotEnv);
+
+  const filteredStacks = useMemo(() => {
+    const q = stackSearch.trim().toLowerCase();
+    const list = stacks.filter((st) => {
+      const normalized = (st.status || '').toLowerCase();
+      if (stackStatusFilter === 'running' && normalized !== 'running') return false;
+      if (stackStatusFilter === 'stopped' && normalized === 'running') return false;
+      if (!q) return true;
+      return (
+        st.name.toLowerCase().includes(q) ||
+        st.project_slug.toLowerCase().includes(q) ||
+        (st.disk_path || '').toLowerCase().includes(q) ||
+        normalized.includes(q)
+      );
+    });
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      if (stackSort === 'status') {
+        const cmp = (a.status || '').localeCompare(b.status || '');
+        return cmp !== 0 ? cmp : a.name.localeCompare(b.name);
+      }
+      if (stackSort === 'updated') {
+        return (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return sorted;
+  }, [stacks, stackSearch, stackStatusFilter, stackSort]);
 
   const [diagReport, setDiagReport] = useState<import('../api/client').DiagnosticsReport | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
@@ -236,11 +263,34 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
     enabled: !!activeStack?.id && tab === 'revisions',
   });
 
+  async function handleSelectStack(nextId: string) {
+    if (nextId === activeStack?.id) return;
+    if (isDirty) {
+      const ok = await confirm({
+        title: isTH ? 'มีไฟล์ที่ยังไม่บันทึก' : 'Discard unsaved edits?',
+        description: isTH
+          ? `คุณแก้ไขไฟล์ของ "${activeStack?.name}" ค้างไว้ ต้องการเปลี่ยนไป Stack อื่นโดยไม่บันทึกหรือไม่?`
+          : `You have unsaved changes in "${activeStack?.name}". Switch stack and discard unsaved edits?`,
+        confirmLabel: isTH ? 'ทิ้งการแก้ไข' : 'Discard & Switch',
+        cancelLabel: isTH ? 'แก้ไขต่อ' : 'Keep Editing',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
+    setSelectedId(nextId);
+  }
+
   async function handleRestoreRevision(rev: StackRevisionItem) {
     if (!activeStack) return;
-    if (!window.confirm(`Restore stack "${activeStack.name}" to revision #${rev.revision_num}? This overwrites compose files on disk cleanly via os.OpenRoot.`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: isTH ? `กู้คืน Revision #${rev.revision_num}` : `Restore Revision #${rev.revision_num}`,
+      description: isTH
+        ? `ต้องการกู้คืน Stack "${activeStack.name}" กลับไปที่ Revision #${rev.revision_num}? ระบบจะเขียนไฟล์ compose ลงดิสก์ผ่าน os.OpenRoot`
+        : `Restore stack "${activeStack.name}" to revision #${rev.revision_num}? This overwrites compose files on disk cleanly via os.OpenRoot.`,
+      confirmLabel: isTH ? 'กู้คืนไฟล์' : 'Restore Revision',
+      tone: 'warning',
+    });
+    if (!ok) return;
     try {
       const res = await apiFetch<{ status: string; restored_num: number; revision_num: number }>(
         `/api/v1/stacks/${encodeURIComponent(activeStack.id)}/revisions/${encodeURIComponent(rev.id)}/restore`,
@@ -249,14 +299,17 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       const data = await apiFetch<{ stack: StackItem; files: StackFiles; read_error?: string }>(
         `/api/v1/stacks/${encodeURIComponent(activeStack.id)}`
       );
+      const nextYaml = data.files?.compose_yaml || '';
+      const nextEnv = data.files?.dot_env || '';
       setComposeFilename(data.files?.compose_filename || 'compose.yaml');
-      setComposeYAML(data.files?.compose_yaml || '');
-      setDotEnv(data.files?.dot_env || '');
+      setComposeYAML(nextYaml);
+      setDotEnv(nextEnv);
+      setSavedSnapshot({ composeYAML: nextYaml, dotEnv: nextEnv });
       setReadError(data.read_error || '');
-      setStatusMsg(`Restored revision #${res.restored_num} (recorded as revision #${res.revision_num}).`);
+      toast.success(`Restored revision #${res.restored_num} (recorded as revision #${res.revision_num}).`);
       void revisionsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to restore revision');
+      toast.error(err instanceof Error ? err.message : 'Failed to restore revision');
     }
   }
 
@@ -275,8 +328,6 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
     e.preventDefault();
     if (!activeStack) return;
     setCloning(true);
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const cloned = await apiFetch<StackItem>(`/api/v1/stacks/${activeStack.id}/clone`, {
         method: 'POST',
@@ -292,9 +343,9 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       if (cloned.env_id === envId) {
         setSelectedId(cloned.id);
       }
-      setStatusMsg(`Stack "${activeStack.name}" promoted/cloned as "${cloned.name}" (${cloned.disk_path}).`);
+      toast.success(`Stack "${activeStack.name}" promoted/cloned as "${cloned.name}" (${cloned.disk_path}).`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to clone stack');
+      toast.error(err instanceof Error ? err.message : 'Failed to clone stack');
     } finally {
       setCloning(false);
     }
@@ -302,7 +353,6 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
 
   async function handleExportBundle(includeEnv = false) {
     if (!activeStack) return;
-    setErrorMsg('');
     try {
       const bundle = await apiFetch<Record<string, unknown>>(
         `/api/v1/stacks/${activeStack.id}/export?include_env=${includeEnv ? 'true' : 'false'}`,
@@ -316,9 +366,9 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setStatusMsg(`Exported portable bundle stack-${activeStack.name}.json${includeEnv ? ' (with .env)' : ' (.env stripped)'}.`);
+      toast.success(`Exported portable bundle stack-${activeStack.name}.json${includeEnv ? ' (with .env)' : ' (.env stripped)'}.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to export stack bundle');
+      toast.error(err instanceof Error ? err.message : 'Failed to export stack bundle');
     }
   }
 
@@ -336,13 +386,11 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
 
   async function handleImportBundle(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(importJSON) as Record<string, unknown>;
     } catch {
-      setErrorMsg('Invalid bundle JSON.');
+      toast.error('Invalid bundle JSON.');
       return;
     }
     setImporting(true);
@@ -369,9 +417,9 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       setImportEnvSecrets(false);
       await stacksQ.refetch();
       setSelectedId(created.id);
-      setStatusMsg(`Imported portable bundle as "${created.name}" (${created.disk_path}).`);
+      toast.success(`Imported portable bundle as "${created.name}" (${created.disk_path}).`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to import stack bundle');
+      toast.error(err instanceof Error ? err.message : 'Failed to import stack bundle');
     } finally {
       setImporting(false);
     }
@@ -380,7 +428,6 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
   async function handleCheckDrift() {
     if (!activeStack) return;
     setDriftLoading(true);
-    setErrorMsg('');
     try {
       const res = await apiFetch<{
         reachable: boolean;
@@ -396,7 +443,7 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       }>(`/api/v1/stacks/${encodeURIComponent(activeStack.id)}/drift`);
       setDriftReport(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to check disk drift');
+      toast.error(err instanceof Error ? err.message : 'Failed to check disk drift');
     } finally {
       setDriftLoading(false);
     }
@@ -405,8 +452,6 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
   async function handleSyncDisk() {
     if (!activeStack) return;
     setSyncingDisk(true);
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const res = await apiFetch<{ synced: boolean; revision_num: number; compose_filename: string }>(
         `/api/v1/stacks/${encodeURIComponent(activeStack.id)}/sync-disk`,
@@ -415,15 +460,18 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       const data = await apiFetch<{ stack: StackItem; files: StackFiles; read_error?: string }>(
         `/api/v1/stacks/${encodeURIComponent(activeStack.id)}`,
       );
+      const nextYaml = data.files?.compose_yaml || '';
+      const nextEnv = data.files?.dot_env || '';
       setComposeFilename(data.files?.compose_filename || 'compose.yaml');
-      setComposeYAML(data.files?.compose_yaml || '');
-      setDotEnv(data.files?.dot_env || '');
+      setComposeYAML(nextYaml);
+      setDotEnv(nextEnv);
+      setSavedSnapshot({ composeYAML: nextYaml, dotEnv: nextEnv });
       setReadError(data.read_error || '');
-      setStatusMsg(`Synced external disk edits into revision #${res.revision_num}.`);
+      toast.success(`Synced external disk edits into revision #${res.revision_num}.`);
       setDriftReport({ reachable: true, drifted: false, latest_revision_num: res.revision_num });
       void revisionsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to sync disk edits');
+      toast.error(err instanceof Error ? err.message : 'Failed to sync disk edits');
     } finally {
       setSyncingDisk(false);
     }
@@ -443,9 +491,18 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
 
   async function handleBulkAction(action: 'up' | 'down' | 'pull' | 'restart' | 'rollout') {
     if (selectedBulkIds.length === 0) return;
+    if (action === 'down') {
+      const ok = await confirm({
+        title: isTH ? `หยุด ${selectedBulkIds.length} Stack แบบกลุ่ม (Down)` : `Bring Down ${selectedBulkIds.length} Stack(s)?`,
+        description: isTH
+          ? `การสั่ง Down จะหยุดและลบ Container ของ ${selectedBulkIds.length} Stack ที่เลือกไว้`
+          : `Running "down" will stop and remove containers for the ${selectedBulkIds.length} selected stack(s).`,
+        confirmLabel: 'Run Bulk Down',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     setBulkRunning(true);
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const res = await apiFetch<{
         action: string;
@@ -456,10 +513,10 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
         body: JSON.stringify({ stack_ids: selectedBulkIds, action }),
       });
       const skipNote = res.skipped.length > 0 ? ` (${res.skipped.length} skipped)` : '';
-      setStatusMsg(`Bulk "${action}": queued ${res.enqueued.length} job(s)${skipNote}.`);
+      toast.success(`Bulk "${action}": queued ${res.enqueued.length} job(s)${skipNote}.`);
       setSelectedBulkIds([]);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : `Bulk ${action} failed`);
+      toast.error(err instanceof Error ? err.message : `Bulk ${action} failed`);
     } finally {
       setBulkRunning(false);
     }
@@ -475,31 +532,35 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
     if (!activeStack) {
       setComposeYAML('');
       setDotEnv('');
+      setSavedSnapshot({ composeYAML: '', dotEnv: '' });
       setReadError('');
       return;
     }
     const ac = new AbortController();
     setLoadingFiles(true);
     setReadError('');
-    setErrorMsg('');
     setResolved(null);
     setLintFindings([]);
     setDiagReport(null);
     setDriftReport(null);
     void (async () => {
       try {
-        const data = await apiFetch<{ stack: StackItem; files: StackFiles; read_error?: string }>(
+        const data = await apiFetch<{ stack: StackItem; files: StackFiles; read_error?: string; build_config?: StackBuildConfig }>(
           `/api/v1/stacks/${encodeURIComponent(activeStack.id)}`,
           { signal: ac.signal }
         );
         if (ac.signal.aborted) return;
+        setBuildConfig(data.build_config || null);
+        const nextYaml = data.files?.compose_yaml || '';
+        const nextEnv = data.files?.dot_env || '';
         setComposeFilename(data.files?.compose_filename || 'compose.yaml');
-        setComposeYAML(data.files?.compose_yaml || '');
-        setDotEnv(data.files?.dot_env || '');
+        setComposeYAML(nextYaml);
+        setDotEnv(nextEnv);
+        setSavedSnapshot({ composeYAML: nextYaml, dotEnv: nextEnv });
         setReadError(data.read_error || '');
       } catch (err) {
         if (ac.signal.aborted) return;
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to load stack files');
+        toast.error(err instanceof Error ? err.message : 'Failed to load stack files');
       } finally {
         if (!ac.signal.aborted) setLoadingFiles(false);
       }
@@ -509,40 +570,23 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
     };
   }, [activeStack?.id]);
 
-  async function handleCreate(e: React.FormEvent) {
-    e.preventDefault();
-    setStatusMsg('');
-    setErrorMsg('');
-    try {
-      const created = await apiFetch<StackItem>('/api/v1/stacks', {
-        method: 'POST',
-        body: JSON.stringify({
-          env_id: envId,
-          node_id: newNodeId,
-          project_slug: projectSlug || 'default',
-          name: newName,
-          proxy_driver: 'caddy',
-          rollout_strategy: 'zero_downtime',
-          files: {
-            compose_filename: 'compose.yaml',
-            compose_yaml: DEFAULT_COMPOSE,
-            dot_env: 'NGINX_TAG=1.27-alpine\n',
-          },
-        }),
-      });
-      setCreating(false);
-      setNewName('');
-      await stacksQ.refetch();
-      setSelectedId(created.id);
-      setStatusMsg(`Created stack "${created.name}".`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create stack');
+  async function handleCreated(created: StackItem, jobId?: string, deployError?: string) {
+    setCreating(false);
+    await stacksQ.refetch();
+    setSelectedId(created.id);
+    if (deployError) {
+      toast.error(`Created stack "${created.name}", but the deploy was not queued: ${deployError}`);
+      return;
     }
+    toast.success(
+      jobId
+        ? `Created stack "${created.name}" and queued deploy job ${jobId.slice(0, 8)}.`
+        : `Created stack "${created.name}".`
+    );
   }
 
   async function handleSave(): Promise<boolean> {
     if (!activeStack || readError || loadingFiles) return false;
-    setErrorMsg('');
     try {
       await apiFetch(`/api/v1/stacks/${encodeURIComponent(activeStack.id)}`, {
         method: 'PUT',
@@ -554,17 +598,47 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
           },
         }),
       });
-      setStatusMsg('Saved to File-First disk root (/opt/stacks) safely via os.OpenRoot.');
+      setSavedSnapshot({ composeYAML, dotEnv });
+      toast.success('Saved to File-First disk root (/opt/stacks) safely via os.OpenRoot.');
       return true;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save stack files');
+      toast.error(err instanceof Error ? err.message : 'Failed to save stack files');
       return false;
     }
   }
 
+  const saveRef = useRef<() => Promise<boolean>>(handleSave);
+  saveRef.current = handleSave;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (activeStack?.id && tab === 'editor') {
+          e.preventDefault();
+          void saveRef.current();
+        }
+      } else if (e.key === 'Escape') {
+        setToolsOpen(false);
+        setCreating(false);
+        setShowImport(false);
+        setShowClone(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (toolsRef.current && e.target instanceof Node && !toolsRef.current.contains(e.target)) {
+        setToolsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [activeStack?.id, tab]);
+
   async function handleResolve() {
     if (!activeStack || readError || loadingFiles) return;
-    setErrorMsg('');
     try {
       const saved = await handleSave();
       if (!saved) return;
@@ -572,12 +646,11 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       setResolved(res);
       setTab('resolved');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to resolve compose configuration');
+      toast.error(err instanceof Error ? err.message : 'Failed to resolve compose configuration');
     }
   }
 
   async function handleLint() {
-    setErrorMsg('');
     try {
       const res = await apiFetch<{ findings: typeof lintFindings }>('/api/v1/security/lint', {
         method: 'POST',
@@ -585,14 +658,13 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       });
       setLintFindings(res.findings || []);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Security lint failed');
+      toast.error(err instanceof Error ? err.message : 'Security lint failed');
     }
   }
 
   async function handleSmartDiagnose() {
     if (!activeStack) return;
     setDiagLoading(true);
-    setErrorMsg('');
     try {
       const report = await apiFetch<import('../api/client').DiagnosticsReport>('/api/v1/diagnostics/analyze', {
         method: 'POST',
@@ -603,7 +675,7 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       });
       setDiagReport(report);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Smart diagnostics failed');
+      toast.error(err instanceof Error ? err.message : 'Smart diagnostics failed');
     } finally {
       setDiagLoading(false);
     }
@@ -611,21 +683,30 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
 
   async function handleAction(action: 'up' | 'down' | 'pull' | 'restart' | 'rollout') {
     if (!activeStack) return;
-    setErrorMsg('');
+    if (action === 'down') {
+      const ok = await confirm({
+        title: isTH ? `หยุด Stack "${activeStack.name}"?` : `Bring down "${activeStack.name}"?`,
+        description: isTH
+          ? 'การสั่ง compose down จะหยุดและลบ Container ของ Stack นี้ (Volume ถาวรยังคงอยู่)'
+          : 'Running compose down stops and removes containers for this stack (named volumes are preserved).',
+        confirmLabel: 'Down Stack',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     try {
       const job = await apiFetch<{ id: string }>(`/api/v1/stacks/${encodeURIComponent(activeStack.id)}/action`, {
         method: 'POST',
         body: JSON.stringify({ action }),
       });
-      setStatusMsg(`Enqueued ${action} job (${job.id}).`);
+      toast.success(`Enqueued ${action} job (${job.id}).`);
       setTab('logs');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : `Failed to run ${action}`);
+      toast.error(err instanceof Error ? err.message : `Failed to run ${action}`);
     }
   }
 
   async function handleAdoptOne(ds: DiscoveredStack) {
-    setErrorMsg('');
     try {
       const adopted = await apiFetch<StackItem>('/api/v1/stacks/adopt-cli', {
         method: 'POST',
@@ -641,17 +722,16 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
           portainer_stack_id: ds.portainer_stack_id || 0,
         }),
       });
-      setStatusMsg(`Adopted "${ds.name}" into /opt/stacks without stopping containers.`);
+      toast.success(`Adopted "${ds.name}" into /opt/stacks without stopping containers.`);
       await stacksQ.refetch();
       await discoverQ.refetch();
       setSelectedId(adopted.id);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : `Failed to adopt "${ds.name}"`);
+      toast.error(err instanceof Error ? err.message : `Failed to adopt "${ds.name}"`);
     }
   }
 
   async function handleAdoptAll() {
-    setErrorMsg('');
     try {
       const res = await apiFetch<{ adopted: number }>('/api/v1/stacks/adopt-all', {
         method: 'POST',
@@ -662,19 +742,17 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
           project_slug: projectSlug || 'default',
         }),
       });
-      setStatusMsg(`Adopted ${res.adopted} external stack(s) into File-First (/opt/stacks).`);
+      toast.success(`Adopted ${res.adopted} external stack(s) into File-First (/opt/stacks).`);
       await stacksQ.refetch();
       await discoverQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to adopt all stacks');
+      toast.error(err instanceof Error ? err.message : 'Failed to adopt all stacks');
     }
   }
 
   async function handleBuildSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!activeStack) return;
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const job = await apiFetch<{ id: string }>(`/api/v1/stacks/${encodeURIComponent(activeStack.id)}/build`, {
         method: 'POST',
@@ -686,27 +764,32 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
           build_node_id: buildNodeId,
         }),
       });
-      setStatusMsg(`Enqueued ${buildTool} build job (${job.id}).`);
+      toast.success(`Enqueued ${buildTool} build job (${job.id}).`);
       void deploymentsQ.refetch();
       setTab('logs');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to trigger build');
+      toast.error(err instanceof Error ? err.message : 'Failed to trigger build');
     }
   }
 
   async function handleDelete() {
     if (!activeStack) return;
-    if (!window.confirm(`Delete stack "${activeStack.project_slug}/${activeStack.name}"? This removes the managed stack files on disk.`)) {
-      return;
-    }
-    setErrorMsg('');
+    const ok = await confirm({
+      title: isTH ? `ลบ Stack "${activeStack.name}"?` : `Delete "${activeStack.project_slug}/${activeStack.name}"?`,
+      description: isTH
+        ? 'การลบ Stack จะลบไฟล์ Compose ของ Stack ที่จัดการอยู่ออกจากดิสก์ถาวร'
+        : 'This removes the managed stack files on disk permanently.',
+      confirmLabel: t.stacks.delete || 'Delete Stack',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/stacks/${encodeURIComponent(activeStack.id)}`, { method: 'DELETE' });
       setSelectedId('');
-      setStatusMsg(`Deleted stack "${activeStack.name}".`);
+      toast.success(`Deleted stack "${activeStack.name}".`);
       await stacksQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete stack');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete stack');
     }
   }
 
@@ -725,23 +808,15 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
       </div>
 
       {creating && (
-        <form onSubmit={handleCreate} className="seaport-card grid grid-cols-1 gap-3 p-4 sm:grid-cols-4">
-          <input
-            className="seaport-input"
-            placeholder="stack-name (lowercase a-z0-9_-)"
-            pattern="^[a-z0-9][a-z0-9_-]{0,62}$"
-            required
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-          />
-          <select className="seaport-input" value={newNodeId} onChange={(e) => setNewNodeId(e.target.value)}>
-            {(nodesQ.data || []).map((n) => (
-              <option key={n.id} value={n.id}>{n.name} ({n.status})</option>
-            ))}
-          </select>
-          <button type="submit" className="seaport-btn-primary">Create Stack</button>
-          <button type="button" onClick={() => setCreating(false)} className="seaport-btn-secondary">Cancel</button>
-        </form>
+        <CreateStackPanel
+          envId={envId}
+          projectSlug={projectSlug}
+          orgId={orgId}
+          nodes={nodesQ.data || []}
+          defaultNodeId={newNodeId}
+          onCancel={() => setCreating(false)}
+          onCreated={(st, jobId, deployError) => void handleCreated(st, jobId, deployError)}
+        />
       )}
 
       {showImport && (
@@ -796,10 +871,59 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-semibold uppercase text-slate-400">Managed File-First ({stacks.length})</span>
               {stacks.length > 0 && (
-                <button type="button" onClick={selectAllBulk} className="text-[11px] text-cyan-300 hover:text-cyan-200">
+                <button type="button" onClick={selectAllBulk} className="text-[11px] text-cyan-300 hover:text-cyan-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60">
                   {selectedBulkIds.length === stacks.length ? 'Clear' : 'Select All'}
                 </button>
               )}
+            </div>
+            <div className="mb-2 space-y-1.5">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  data-seaport-search
+                  type="text"
+                  value={stackSearch}
+                  onChange={(e) => setStackSearch(e.target.value)}
+                  placeholder={isTH ? 'ค้นหา Stack...' : 'Filter stacks...'}
+                  className="seaport-input w-full pl-8 pr-7 py-1 text-xs"
+                />
+                {stackSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setStackSearch('')}
+                    className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                    aria-label="Clear search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                <div className="flex rounded border border-slate-800 bg-slate-950/70 p-0.5">
+                  {(['all', 'running', 'stopped'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setStackStatusFilter(f)}
+                      className={`rounded px-1.5 py-0.5 capitalize transition ${
+                        stackStatusFilter === f ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  aria-label="Sort stacks"
+                  value={stackSort}
+                  onChange={(e) => setStackSort(e.target.value as 'name' | 'updated' | 'status')}
+                  className="rounded border border-slate-800 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-300"
+                >
+                  <option value="name">Sort: Name</option>
+                  <option value="status">Sort: Status</option>
+                  <option value="updated">Sort: Updated</option>
+                </select>
+              </div>
             </div>
             {selectedBulkIds.length > 0 && (
               <div className="mb-2 space-y-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-2 text-[11px]">
@@ -811,7 +935,11 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
                       type="button"
                       disabled={bulkRunning}
                       onClick={() => void handleBulkAction(act)}
-                      className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-medium capitalize text-slate-200 hover:border-cyan-500/60 disabled:opacity-50"
+                      className={`rounded border px-2 py-0.5 font-medium capitalize disabled:opacity-50 ${
+                        act === 'down'
+                          ? 'border-rose-500/40 bg-rose-950/40 text-rose-200 hover:border-rose-400'
+                          : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/60'
+                      }`}
                     >
                       {act}
                     </button>
@@ -820,37 +948,49 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
               </div>
             )}
             <div className="space-y-1.5">
-              {stacks.map((st) => (
-                <div
-                  key={st.id}
-                  className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
-                    activeStack?.id === st.id
-                      ? 'border-cyan-500/60 bg-cyan-500/10 text-cyan-200'
-                      : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:bg-slate-800/60'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedBulkIds.includes(st.id)}
-                    onChange={() => toggleBulkSelect(st.id)}
-                    onClick={(e) => e.stopPropagation()}
-                    className="mt-1 rounded border-slate-700"
-                    aria-label={`Select ${st.name}`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(st.id)}
-                    className="min-w-0 flex-1 text-left"
+              {filteredStacks.map((st) => {
+                const isRunning = (st.status || '').toLowerCase() === 'running';
+                const statusBadgeCls = isRunning
+                  ? 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                  : (st.status || '').toLowerCase() === 'error'
+                  ? 'border border-rose-500/30 bg-rose-500/15 text-rose-300'
+                  : 'border border-slate-700 bg-slate-800 text-slate-300';
+                return (
+                  <div
+                    key={st.id}
+                    className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
+                      activeStack?.id === st.id
+                        ? 'border-cyan-500/60 bg-cyan-500/10 text-cyan-200'
+                        : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:bg-slate-800/60'
+                    }`}
                   >
-                    <div className="flex items-center justify-between font-semibold">
-                      <span className="truncate">{st.name}</span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">{st.status}</span>
-                    </div>
-                    <div className="mt-1 truncate font-mono text-[10px] text-slate-500">{st.disk_path}</div>
-                  </button>
+                    <input
+                      type="checkbox"
+                      checked={selectedBulkIds.includes(st.id)}
+                      onChange={() => toggleBulkSelect(st.id)}
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-1 rounded border-slate-700"
+                      aria-label={`Select ${st.name}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectStack(st.id)}
+                      className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+                    >
+                      <div className="flex items-center justify-between gap-1 font-semibold">
+                        <span className="truncate">{st.name}</span>
+                        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${statusBadgeCls}`}>{st.status}</span>
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[10px] text-slate-400">{st.disk_path}</div>
+                    </button>
+                  </div>
+                );
+              })}
+              {filteredStacks.length === 0 && (
+                <div className="p-2 text-xs text-slate-400">
+                  {stacks.length === 0 ? 'No managed stacks yet — adopt from below or create one.' : 'No stacks match current filter.'}
                 </div>
-              ))}
-              {stacks.length === 0 && <div className="p-2 text-xs text-slate-500">No managed stacks yet — adopt from below or create one.</div>}
+              )}
             </div>
           </div>
 
@@ -894,47 +1034,142 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
             <div className="py-12 text-center text-sm text-slate-500">Select or create a stack to open the Web IDE.</div>
           ) : (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
                 <div>
-                  <div className="text-lg font-bold">{activeStack.project_slug}/{activeStack.name}</div>
-                  <div className="font-mono text-xs text-slate-500">{activeStack.disk_path}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-lg font-bold">{activeStack.project_slug}/{activeStack.name}</span>
+                    {buildConfig?.build_method === 'git_repository' && buildConfig.repo_url && (
+                      <span
+                        title={`${buildConfig.repo_url} (${buildConfig.reference || 'default'}) — ${buildConfig.compose_path || ''}`}
+                        className="inline-flex max-w-xs items-center gap-1 truncate rounded-full border border-orange-500/40 bg-orange-500/10 px-2 py-0.5 font-mono text-[10px] text-orange-200"
+                      >
+                        Git: {buildConfig.repo_url.replace(/^https?:\/\//, '').replace(/\.git$/, '')}
+                        {buildConfig.last_commit_sha ? `@${buildConfig.last_commit_sha.slice(0, 7)}` : ''}
+                        {buildConfig.gitops_updates ? ' · GitOps' : ''}
+                      </span>
+                    )}
+                    {buildConfig && buildConfig.build_method !== 'git_repository' && (
+                      <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2 py-0.5 text-[10px] text-slate-300">
+                        {buildConfig.build_method.replace('_', ' ')}
+                      </span>
+                    )}
+                    {isDirty && (
+                      <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                        {isTH ? 'ยังไม่บันทึก' : 'Unsaved'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="font-mono text-xs text-slate-400">{activeStack.disk_path}</div>
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Cluster 1: Authoring */}
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/60 p-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleSave()}
+                      disabled={!!readError || loadingFiles}
+                      className={`seaport-btn-secondary py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50 ${
+                        isDirty ? 'border-amber-500/50 text-amber-200' : ''
+                      }`}
+                    >
+                      <Save className="h-3.5 w-3.5" /> {t.stacks.save}
+                      <kbd className="seaport-kbd hidden text-[9px] sm:inline">Ctrl+S</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleResolve()}
+                      disabled={!!readError || loadingFiles}
+                      className="seaport-btn-secondary py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {t.stacks.resolved}
+                    </button>
+                    <div ref={toolsRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setToolsOpen((v) => !v)}
+                        aria-expanded={toolsOpen}
+                        className="seaport-btn-secondary py-1.5 text-xs"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-cyan-400" /> Tools <ChevronDown className="h-3 w-3" />
+                      </button>
+                      {toolsOpen && (
+                        <div className="absolute right-0 z-30 mt-1.5 w-52 rounded-xl border border-slate-700 bg-slate-900 p-1.5 text-xs shadow-2xl">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setToolsOpen(false);
+                              void handleLint();
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800"
+                          >
+                            <Shield className="h-3.5 w-3.5 text-emerald-400" /> Security Lint
+                          </button>
+                          <button
+                            type="button"
+                            disabled={diagLoading}
+                            onClick={() => {
+                              setToolsOpen(false);
+                              void handleSmartDiagnose();
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-cyan-300 hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" /> {diagLoading ? 'Analyzing...' : 'Smart Diagnose'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setToolsOpen(false);
+                              openClonePanel();
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800"
+                          >
+                            <Copy className="h-3.5 w-3.5 text-sky-400" /> Promote / Clone
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setToolsOpen(false);
+                              void handleExportBundle(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800"
+                          >
+                            <FileDown className="h-3.5 w-3.5 text-indigo-400" /> Export Portable Bundle
+                          </button>
+                          <button
+                            type="button"
+                            disabled={driftLoading}
+                            onClick={() => {
+                              setToolsOpen(false);
+                              void handleCheckDrift();
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            <GitCompareArrows className="h-3.5 w-3.5 text-amber-400" /> {driftLoading ? 'Checking Drift...' : 'Check Disk Drift'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Cluster 2: Lifecycle */}
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/60 p-1">
+                    <button type="button" onClick={() => void handleAction('pull')} className="seaport-btn-secondary py-1.5 text-xs"><Download className="h-3.5 w-3.5" /> {t.stacks.pull}</button>
+                    <button type="button" onClick={() => void handleAction('restart')} className="seaport-btn-secondary py-1.5 text-xs"><RotateCw className="h-3.5 w-3.5" /> Restart</button>
+                    <button type="button" onClick={() => void handleAction('rollout')} className="seaport-btn-secondary py-1.5 text-xs"><Rocket className="h-3.5 w-3.5" /> Rollout</button>
+                    <button type="button" onClick={() => void handleAction('up')} className="seaport-btn-primary py-1.5 text-xs"><Play className="h-3.5 w-3.5" /> {t.stacks.up}</button>
+                    <button type="button" onClick={() => void handleAction('down')} className="seaport-btn-danger py-1.5 text-xs"><Square className="h-3.5 w-3.5" /> {t.stacks.down}</button>
+                  </div>
+
+                  {/* Cluster 3: Destructive */}
                   <button
                     type="button"
-                    onClick={handleSave}
-                    disabled={!!readError || loadingFiles}
-                    className="seaport-btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => void handleDelete()}
+                    title={t.stacks.delete}
+                    aria-label={t.stacks.delete}
+                    className="seaport-btn-danger py-2"
                   >
-                    <Save className="h-3.5 w-3.5" /> {t.stacks.save}
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleResolve}
-                    disabled={!!readError || loadingFiles}
-                    className="seaport-btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {t.stacks.resolved}
-                  </button>
-                  <button type="button" onClick={handleLint} className="seaport-btn-secondary"><Shield className="h-3.5 w-3.5" /> Security Lint</button>
-                  <button type="button" onClick={handleSmartDiagnose} disabled={diagLoading} className="seaport-btn-secondary text-cyan-300 disabled:opacity-50">
-                    {diagLoading ? 'Analyzing...' : 'Smart Diagnose'}
-                  </button>
-                  <button type="button" onClick={openClonePanel} className="seaport-btn-secondary" title="Promote or clone stack to another environment or node">
-                    <Copy className="h-3.5 w-3.5" /> Promote / Clone
-                  </button>
-                  <button type="button" onClick={() => handleExportBundle(false)} className="seaport-btn-secondary" title="Export portable JSON bundle (.env stripped by default)">
-                    <FileDown className="h-3.5 w-3.5" /> Export
-                  </button>
-                  <button type="button" onClick={handleCheckDrift} disabled={driftLoading} className="seaport-btn-secondary" title="Check File-First disk files vs latest stored revision">
-                    <GitCompareArrows className="h-3.5 w-3.5" /> {driftLoading ? 'Checking...' : 'Check Drift'}
-                  </button>
-                  <button type="button" onClick={() => handleAction('pull')} className="seaport-btn-secondary"><Download className="h-3.5 w-3.5" /> {t.stacks.pull}</button>
-                  <button type="button" onClick={() => handleAction('restart')} className="seaport-btn-secondary"><RotateCw className="h-3.5 w-3.5" /> Restart</button>
-                  <button type="button" onClick={() => handleAction('rollout')} className="seaport-btn-secondary"><Rocket className="h-3.5 w-3.5" /> Rollout</button>
-                  <button type="button" onClick={() => handleAction('up')} className="seaport-btn-primary"><Play className="h-3.5 w-3.5" /> {t.stacks.up}</button>
-                  <button type="button" onClick={() => handleAction('down')} className="seaport-btn-secondary"><Square className="h-3.5 w-3.5" /> {t.stacks.down}</button>
-                  <button type="button" onClick={handleDelete} title={t.stacks.delete} className="seaport-btn-secondary text-rose-300"><Trash2 className="h-3.5 w-3.5" /></button>
                 </div>
               </div>
 
@@ -983,14 +1218,12 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
                 </form>
               )}
 
-              {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
               {readError && (
                 <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   <AlertTriangle className="h-4 w-4 shrink-0" />
                   <span>Failed to read stack files on disk ({readError}). Save is disabled to prevent overwriting existing files.</span>
                 </div>
               )}
-              {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
 
               {driftReport && (
                 <div className={`space-y-2 rounded-lg border p-3 text-xs ${
@@ -1118,32 +1351,63 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
               </div>
 
               {tab === 'editor' && (
-                <Suspense fallback={<div className="rounded-lg border border-slate-800 bg-slate-950 p-6 text-xs text-slate-400">Loading Monaco IDE...</div>}>
-                  <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-                    <div className="xl:col-span-2">
-                      <div className="mb-1.5 text-xs font-medium text-slate-400">{composeFilename} (monaco-yaml)</div>
-                      <MonacoComposeIDE
-                        stackId={activeStack.id}
-                        filename={composeFilename}
-                        language="yaml"
-                        value={composeYAML}
-                        readOnly={!!readError || loadingFiles}
-                        onChange={setComposeYAML}
-                      />
-                    </div>
-                    <div>
-                      <div className="mb-1.5 text-xs font-medium text-slate-400">{t.stacks.dotEnvFile}</div>
-                      <MonacoComposeIDE
-                        stackId={activeStack.id}
-                        filename=".env"
-                        language="ini"
-                        value={dotEnv}
-                        readOnly={!!readError || loadingFiles}
-                        onChange={setDotEnv}
-                      />
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-400">
+                      {isTH ? 'โหมดจัดวางตัวแก้ไขโค้ด' : 'Editor Layout'}
+                    </span>
+                    <div className="flex rounded-lg border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
+                      {([
+                        { id: 'split', label: 'Split (.yaml + .env)' },
+                        { id: 'yaml', label: composeFilename },
+                        { id: 'env', label: '.env' },
+                      ] as const).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setEditorLayout(m.id)}
+                          className={`rounded-md px-2.5 py-1 font-medium transition ${
+                            editorLayout === m.id ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
-                </Suspense>
+                  <Suspense fallback={<EditorSkeleton />}>
+                    <div className={editorLayout === 'split' ? 'grid grid-cols-1 gap-4 xl:grid-cols-3' : 'grid grid-cols-1 gap-4'}>
+                      {editorLayout !== 'env' && (
+                        <div className={editorLayout === 'split' ? 'xl:col-span-2' : ''}>
+                          <div className="mb-1.5 text-xs font-medium text-slate-400">{composeFilename} (monaco-yaml)</div>
+                          <MonacoComposeIDE
+                            stackId={activeStack.id}
+                            filename={composeFilename}
+                            language="yaml"
+                            value={composeYAML}
+                            readOnly={!!readError || loadingFiles}
+                            onChange={setComposeYAML}
+                            onSave={() => void handleSave()}
+                          />
+                        </div>
+                      )}
+                      {editorLayout !== 'yaml' && (
+                        <div>
+                          <div className="mb-1.5 text-xs font-medium text-slate-400">{t.stacks.dotEnvFile}</div>
+                          <MonacoComposeIDE
+                            stackId={activeStack.id}
+                            filename=".env"
+                            language="ini"
+                            value={dotEnv}
+                            readOnly={!!readError || loadingFiles}
+                            onChange={setDotEnv}
+                            onSave={() => void handleSave()}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </Suspense>
+                </div>
               )}
 
               {tab === 'resolved' && (
@@ -1188,10 +1452,22 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
               )}
 
               {tab === 'topology' && (
-                <Suspense fallback={<div className="rounded-lg border border-slate-800 bg-slate-950 p-6 text-xs text-slate-400">Loading topology viewer...</div>}>
+                <Suspense fallback={<EditorSkeleton />}>
                   <div>
                     <TopologyGraph graph={resolved?.topology || EMPTY_TOPOLOGY} />
-                    {!resolved && <div className="mt-2 text-xs text-slate-400">Run "{t.stacks.resolved}" first to populate the live ELK topology layout.</div>}
+                    {!resolved && (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300">
+                        <span>{isTH ? 'ยังไม่ได้จำลองกราฟ Topology จาก Compose ปัจจุบัน' : `Run "${t.stacks.resolved}" to populate the live ELK topology layout.`}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleResolve()}
+                          disabled={!!readError || loadingFiles}
+                          className="seaport-btn-primary py-1 text-xs disabled:opacity-50"
+                        >
+                          Resolve &amp; Render Topology
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </Suspense>
               )}

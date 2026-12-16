@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/endpoints"
+	"github.com/kingpac-dev/compose-seaport/internal/controlplane/gitops"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
 	"github.com/kingpac-dev/compose-seaport/pkg/rpc"
 	"github.com/kingpac-dev/compose-seaport/pkg/security"
@@ -477,6 +479,63 @@ func (s *Server) handleListStacks(w http.ResponseWriter, r *http.Request, claims
 	writeJSON(w, http.StatusOK, visible)
 }
 
+// checkStackOverwrite guards every create/adopt path that upserts by (node, name): a stack in another environment
+// always conflicts, and one in the same environment may only be replaced by callers allowed to write it.
+func (s *Server) checkStackOverwrite(ctx context.Context, claims *auth.Claims, nodeID, name, envID string, createOnly bool) (int, error) {
+	existing, err := s.Store.ListStacks(ctx, "")
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	for _, ex := range existing {
+		if ex.NodeID != nodeID || !strings.EqualFold(ex.Name, name) {
+			continue
+		}
+		if ex.EnvID != envID {
+			return http.StatusConflict, fmt.Errorf("stack %q already exists on node %s in another environment", name, nodeID)
+		}
+		if createOnly {
+			return http.StatusConflict, fmt.Errorf("stack %q already exists on node %s", name, nodeID)
+		}
+		ok, _, aerr := s.Auth.RBAC.AuthorizeStack(ctx, claims, ex.ID, "write")
+		if aerr != nil || !ok {
+			return http.StatusForbidden, fmt.Errorf("forbidden")
+		}
+	}
+	return http.StatusOK, nil
+}
+
+// parseStackAccessMode validates the requested access mode; only administrators may create administrators-only stacks.
+func (s *Server) parseStackAccessMode(raw string, claims *auth.Claims, orgID, projID, envID string) (string, int, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(raw)); mode {
+	case "", "restricted":
+		return "restricted", http.StatusOK, nil
+	case "administrators":
+		if !s.Auth.RBAC.CanAdministerStacks(claims, orgID, projID, envID) {
+			return "", http.StatusForbidden, fmt.Errorf("access_mode administrators requires the org_admin or superadmin role")
+		}
+		return mode, http.StatusOK, nil
+	default:
+		return "", http.StatusBadRequest, fmt.Errorf("unsupported access_mode %q", raw)
+	}
+}
+
+// enqueueInitialDeploy queues the first "up" for a newly created stack.
+func (s *Server) enqueueInitialDeploy(ctx context.Context, st *types.Stack) (jobID, deployErr string) {
+	job, err := s.Queue.Enqueue(ctx, queue.EnqueueRequest{
+		ServerPartition: st.NodeID,
+		ServiceFIFOKey:  st.NodeID + ":" + st.ID,
+		JobType:         "stack_up",
+		Payload:         map[string]string{"stack_id": st.ID, "action": "up"},
+	})
+	if err != nil {
+		msg := fmt.Sprintf("queue initial deploy: %v", err)
+		s.getLogBroker("stack:"+st.ID).Publish("stderr", msg)
+		return "", msg
+	}
+	s.getLogBroker("stack:"+st.ID).Publish("system", fmt.Sprintf("Queued initial deploy job %s on node %s", job.ID, st.NodeID))
+	return job.ID, ""
+}
+
 func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	var req struct {
 		EnvID           string           `json:"env_id"`
@@ -485,7 +544,23 @@ func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims 
 		Name            string           `json:"name"`
 		ProxyDriver     string           `json:"proxy_driver"`
 		RolloutStrategy string           `json:"rollout_strategy"`
+		BuildMethod     string           `json:"build_method"`
+		DeployNow       bool             `json:"deploy_now"`
+		AccessMode      string           `json:"access_mode"`
+		CreateOnly      bool             `json:"create_only"`
 		Files           types.StackFiles `json:"files"`
+		Git             *struct {
+			RepoURL         string   `json:"repo_url"`
+			Reference       string   `json:"reference"`
+			ComposePath     string   `json:"compose_path"`
+			AdditionalPaths []string `json:"additional_paths"`
+			AuthEnabled     bool     `json:"auth_enabled"`
+			AuthUsername    string   `json:"auth_username"`
+			AuthPassword    string   `json:"auth_password"`
+			SkipTLSVerify   bool     `json:"skip_tls_verify"`
+			GitOpsUpdates   bool     `json:"gitops_updates"`
+			WebhookSecret   string   `json:"webhook_secret"`
+		} `json:"git,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -499,6 +574,16 @@ func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	buildMethod := strings.ToLower(strings.TrimSpace(req.BuildMethod))
+	if buildMethod == "" {
+		buildMethod = "web_editor"
+	}
+	switch buildMethod {
+	case "web_editor", "upload", "git_repository", "custom_template":
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported build_method %q", req.BuildMethod))
+		return
+	}
 	orgID, projID, err := s.Store.GetEnvironmentScope(r.Context(), req.EnvID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "environment not found")
@@ -506,6 +591,11 @@ func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims 
 	}
 	if !s.Auth.RBAC.Enforce(claims, orgID, projID, req.EnvID, "stack/*", "write") {
 		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	accessMode, status, err := s.parseStackAccessMode(req.AccessMode, claims, orgID, projID, req.EnvID)
+	if err != nil {
+		writeError(w, status, err.Error())
 		return
 	}
 	if err := s.Org.CheckStackQuota(r.Context(), orgID); err != nil {
@@ -519,17 +609,68 @@ func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if req.DeployNow {
+		if n, nerr := s.Store.GetNode(r.Context(), req.NodeID); nerr == nil && n != nil && n.Status == "maintenance" {
+			writeError(w, http.StatusConflict, "target node is in maintenance mode; resume node before deploying")
+			return
+		}
+	}
+	if status, err := s.checkStackOverwrite(r.Context(), claims, req.NodeID, req.Name, req.EnvID, req.CreateOnly); err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+
+	var gitRepoURL, gitBranch, commitSHA, gitComposePath, repoEnv string
+	var watchPaths []string
+	if buildMethod == "git_repository" {
+		if req.Git == nil || strings.TrimSpace(req.Git.RepoURL) == "" {
+			writeError(w, http.StatusBadRequest, "git.repo_url is required when build_method is git_repository")
+			return
+		}
+		if u, uerr := url.Parse(strings.TrimSpace(req.Git.RepoURL)); uerr == nil && u.User != nil {
+			writeError(w, http.StatusBadRequest, "repository url must not contain credentials; use git authentication instead")
+			return
+		}
+		if err := security.ValidateExternalURL(req.Git.RepoURL, s.Cfg.AllowPrivateURLs); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid git repository url: %v", err))
+			return
+		}
+		if req.Git.AuthPassword != "" {
+			s.Vault.Redactor().Add(req.Git.AuthPassword)
+		}
+		if req.Git.WebhookSecret != "" {
+			s.Vault.Redactor().Add(req.Git.WebhookSecret)
+		}
+		fetchCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		fetchRes, ferr := gitops.FetchRepoCompose(fetchCtx, gitops.FetchOptions{
+			RepoURL:         req.Git.RepoURL,
+			Reference:       req.Git.Reference,
+			ComposePath:     req.Git.ComposePath,
+			AdditionalPaths: req.Git.AdditionalPaths,
+			AuthEnabled:     req.Git.AuthEnabled,
+			AuthUsername:    req.Git.AuthUsername,
+			AuthPassword:    req.Git.AuthPassword,
+			SkipTLSVerify:   req.Git.SkipTLSVerify,
+		}, s.Vault.Redactor())
+		if ferr != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("fetch git repository: %v", ferr))
+			return
+		}
+		req.Files.ComposeFilename = fetchRes.ComposeFilename
+		req.Files.ComposeYAML = fetchRes.ComposeYAML
+		repoEnv = fetchRes.DotEnv
+		req.Files.DotEnv = gitops.MergeDotEnv(repoEnv, req.Files.DotEnv)
+		gitRepoURL = strings.TrimSpace(req.Git.RepoURL)
+		gitBranch = fetchRes.Branch
+		commitSHA = fetchRes.CommitSHA
+		gitComposePath = fetchRes.ComposePath
+		watchPaths = fetchRes.WatchPaths
+	}
+
 	if err := security.ValidateComposeSecurity(req.Files.ComposeYAML, claims.IsSuperAdmin); err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
-	}
-	if existingStacks, lerr := s.Store.ListStacks(r.Context(), ""); lerr == nil {
-		for _, ex := range existingStacks {
-			if ex.NodeID == req.NodeID && strings.EqualFold(ex.Name, req.Name) && ex.EnvID != req.EnvID {
-				writeError(w, http.StatusConflict, fmt.Sprintf("stack %q already exists on node %s in another environment", req.Name, req.NodeID))
-				return
-			}
-		}
 	}
 	if req.Files.ComposeFilename == "" {
 		req.Files.ComposeFilename = "compose.yaml"
@@ -539,13 +680,17 @@ func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	newID := db.NewID()
 	st := &types.Stack{
-		ID:              db.NewID(),
+		ID:              newID,
 		EnvID:           req.EnvID,
 		NodeID:          req.NodeID,
 		Name:            req.Name,
 		ProjectSlug:     req.ProjectSlug,
 		DiskPath:        diskPath,
+		GitRepoURL:      gitRepoURL,
+		GitBranch:       gitBranch,
+		WatchPaths:      watchPaths,
 		ProxyDriver:     req.ProxyDriver,
 		RolloutStrategy: req.RolloutStrategy,
 		Status:          "saved",
@@ -554,14 +699,77 @@ func (s *Server) handleSaveStack(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.recordStackRevision(r.Context(), st.ID, claims.Email, "Initial stack creation", req.Files)
+	revMsg := "Initial stack creation (" + buildMethod + ")"
+	if commitSHA != "" && len(commitSHA) >= 7 {
+		revMsg = fmt.Sprintf("Initial stack creation (git @ %s)", commitSHA[:7])
+	}
+	s.recordStackRevision(r.Context(), st.ID, claims.Email, revMsg, req.Files)
+
+	var buildCfg *gitops.StackBuildConfig
+	if s.GitOps != nil {
+		cfg := &gitops.StackBuildConfig{
+			StackID:     st.ID,
+			BuildMethod: buildMethod,
+			AccessMode:  accessMode,
+		}
+		var authPassPlain string
+		if req.Git != nil && buildMethod == "git_repository" {
+			ref := strings.TrimSpace(req.Git.Reference)
+			if ref == "" && gitBranch != "" {
+				ref = "refs/heads/" + gitBranch
+			}
+			cfg.RepoURL = gitRepoURL
+			cfg.Reference = ref
+			cfg.ComposePath = gitComposePath
+			cfg.AdditionalPaths = req.Git.AdditionalPaths
+			cfg.AuthEnabled = req.Git.AuthEnabled
+			cfg.AuthUsername = strings.TrimSpace(req.Git.AuthUsername)
+			cfg.SkipTLSVerify = req.Git.SkipTLSVerify
+			cfg.GitOpsUpdates = req.Git.GitOpsUpdates
+			cfg.LastCommitSHA = commitSHA
+			authPassPlain = req.Git.AuthPassword
+		}
+		// The build config carries the access mode and Git settings, so a stack must never go live without it.
+		cfgErr := s.GitOps.UpsertStackBuildConfig(r.Context(), cfg, authPassPlain, s.Vault)
+		if cfgErr == nil && buildMethod == "git_repository" {
+			cfgErr = s.saveGitSourceForNewStack(r.Context(), st.ID, gitRepoURL, gitBranch, watchPaths, req.Git.WebhookSecret, repoEnv)
+		}
+		if cfgErr != nil {
+			if st.ID == newID {
+				_ = s.Store.DeleteStackRecord(r.Context(), st.ID)
+			}
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save stack build config: %v", cfgErr))
+			return
+		}
+		buildCfg = cfg
+	}
+
+	var jobID, deployErr string
+	if req.DeployNow {
+		jobID, deployErr = s.enqueueInitialDeploy(r.Context(), st)
+	}
+
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "stack.create", ResourceType: "stack", ResourceID: st.ID,
 		DiffText: s.Vault.Redactor().Redact(audit.ComputeLineDiff("", req.Files.ComposeYAML)),
 	})
-	s.getLogBroker("stack:"+st.ID).Publish("system", fmt.Sprintf("File-First stack saved at %s", diskPath))
-	writeJSON(w, http.StatusCreated, st)
+	s.getLogBroker("stack:"+st.ID).Publish("system", fmt.Sprintf("File-First stack saved at %s (method=%s)", diskPath, buildMethod))
+	writeJSON(w, http.StatusCreated, struct {
+		*types.Stack
+		BuildMethod string                   `json:"build_method,omitempty"`
+		CommitSHA   string                   `json:"commit_sha,omitempty"`
+		JobID       string                   `json:"job_id,omitempty"`
+		DeployError string                   `json:"deploy_error,omitempty"`
+		BuildConfig *gitops.StackBuildConfig `json:"build_config,omitempty"`
+	}{
+		Stack:       st,
+		BuildMethod: buildMethod,
+		CommitSHA:   commitSHA,
+		JobID:       jobID,
+		DeployError: deployErr,
+		BuildConfig: buildCfg,
+	})
 }
 
 func (s *Server) handleGetStack(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -592,6 +800,11 @@ func (s *Server) handleGetStack(w http.ResponseWriter, r *http.Request, claims *
 	resp := map[string]any{
 		"stack": st,
 		"files": readOut.Files,
+	}
+	if s.GitOps != nil {
+		if bcfg, _, berr := s.GitOps.GetStackBuildConfig(r.Context(), st.ID); berr == nil && bcfg != nil {
+			resp["build_config"] = bcfg
+		}
 	}
 	if readErr != nil {
 		resp["read_error"] = readErr.Error()
@@ -1018,7 +1231,7 @@ func (s *Server) handleAdoptCLIStack(w http.ResponseWriter, r *http.Request, cla
 		}
 		ep = found
 	}
-	st, err := s.adoptExternalStack(r.Context(), orgID, ep, req, claims.IsSuperAdmin)
+	st, err := s.adoptExternalStack(r.Context(), orgID, ep, req, claims)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1097,7 +1310,7 @@ func (s *Server) handleAdoptAllCLIStacks(w http.ResponseWriter, r *http.Request,
 			ConfigFiles:      ds.ConfigFiles,
 			PortainerConnID:  ds.PortainerConnID,
 			PortainerStackID: ds.PortainerStackID,
-		}, claims.IsSuperAdmin)
+		}, claims)
 		if err == nil {
 			adopted = append(adopted, *st)
 		}
@@ -1108,7 +1321,7 @@ func (s *Server) handleAdoptAllCLIStacks(w http.ResponseWriter, r *http.Request,
 	})
 }
 
-func (s *Server) adoptExternalStack(ctx context.Context, orgID string, ep *types.Endpoint, req adoptCLIRequest, isSuperAdmin bool) (*types.Stack, error) {
+func (s *Server) adoptExternalStack(ctx context.Context, orgID string, ep *types.Endpoint, req adoptCLIRequest, claims *auth.Claims) (*types.Stack, error) {
 	slug := slugifyStackName(req.Name)
 	if err := security.ValidateName("stack", slug); err != nil {
 		return nil, err
@@ -1120,15 +1333,11 @@ func (s *Server) adoptExternalStack(ctx context.Context, orgID string, ep *types
 	if nodeID == "" {
 		nodeID = "local-node"
 	}
-	if err := s.verifyNodeBelongsToOrg(ctx, orgID, nodeID, isSuperAdmin); err != nil {
+	if err := s.verifyNodeBelongsToOrg(ctx, orgID, nodeID, claims.IsSuperAdmin); err != nil {
 		return nil, err
 	}
-	if existingStacks, lerr := s.Store.ListStacks(ctx, ""); lerr == nil {
-		for _, ex := range existingStacks {
-			if ex.NodeID == nodeID && strings.EqualFold(ex.Name, slug) && ex.EnvID != req.EnvID {
-				return nil, fmt.Errorf("stack %q already exists on node %s in another environment", slug, nodeID)
-			}
-		}
+	if _, err := s.checkStackOverwrite(ctx, claims, nodeID, slug, req.EnvID, false); err != nil {
+		return nil, err
 	}
 
 	files := types.StackFiles{ComposeFilename: "compose.yaml"}
@@ -1172,7 +1381,7 @@ func (s *Server) adoptExternalStack(ctx context.Context, orgID string, ep *types
 	if files.ComposeFilename == "" {
 		files.ComposeFilename = "compose.yaml"
 	}
-	if err := security.ValidateComposeSecurity(files.ComposeYAML, isSuperAdmin); err != nil {
+	if err := security.ValidateComposeSecurity(files.ComposeYAML, claims.IsSuperAdmin); err != nil {
 		return nil, err
 	}
 

@@ -1,6 +1,6 @@
 ![Compose Seaport Hero Banner](docs/assets/01-hero-banner.jpg)
 
-# Compose Seaport v2.0
+# Compose Seaport v2.1
 
 <p align="center">
   <img src="docs/assets/logo.png" alt="Compose Seaport Logo" width="88" />
@@ -40,7 +40,9 @@
 
 ## Quick Start (Linux Production)
 
-> **Ubuntu 26.04 LTS Complete Manual (TH):** See [10_ubuntu_26_04_installation_and_user_guide.md](docs/10_ubuntu_26_04_installation_and_user_guide.md) or run `sudo bash scripts/install-ubuntu-26.04.sh --configure-ufw`.
+> **Complete Manuals (TH):** [11 Installation & User Manual v2.1](docs/11_installation_and_user_manual_v2_1.md) • [10 Ubuntu 26.04 LTS Guide](docs/10_ubuntu_26_04_installation_and_user_guide.md) • One-command setup: `sudo bash scripts/install-ubuntu-26.04.sh --configure-ufw`
+
+![Compose Seaport v2.1 Deployment Topologies & Install Matrix](docs/assets/19-deployment-topologies-and-install-matrix.jpg)
 
 ### Option A: Single-Node All-in-One (SQLite WAL + Caddy v2)
 
@@ -86,6 +88,25 @@ Open `http://<server-ip>:8080` to complete the **First-Run Web Setup Wizard** (o
 - **2-Step Quick Setup Wizard:** Connect **Docker Standalone**, **Docker Swarm**, **Podman**, **Kubernetes**, **ACI**, or **Portainer.io Sync** via **Outbound Seaport Agent (`mTLS + yamux`)**, **Portainer Agent (`:9001`)**, **Direct TLS API (`:2376`, certs encrypted in Envelope Vault)**, or **Local Socket** with copy-ready commands for `Linux & Windows WSL` and `Windows WCS`.
 - **Per-Endpoint `Manage access` (CWE-639 Guard):** Assign granular roles (`endpoint_admin`, `operator`, `helpdesk`, `read_only`) per environment.
 - **Active Environment Switcher & Two-Way Portainer Operations:** Switch your active sidebar Environment to manage containers, images, volumes, networks, logs, or Kubernetes namespaces directly across native hosts or Portainer-backed endpoints, and push name/group/tag edits back to Portainer.io (`PUT /api/endpoints/{id}`).
+
+---
+
+## v2.1 Full-Stack Performance & Ergonomic UI Showcase
+
+![Compose Seaport v2.1 Full-Stack Performance Architecture](docs/assets/16-v21-performance-architecture.jpg)
+![Stacks Web IDE v2.1 & Sticky Container Inspector](docs/assets/17-stacks-ide-and-container-inspector.jpg)
+![Keyboard-First UX & 5-Tab Governance Console](docs/assets/18-keyboard-first-ux-and-governance-console.jpg)
+
+- **Backend Performance:** 12 secondary SQLite/PG indexes (`008_v21_performance_indexes.sql`), SQLite WAL memory cache tuning, UUIDv7 deterministic FIFO claiming, HTTP gzip compression (streaming-safe WS/SSE bypass), immutable asset cache headers, O(1) `userOrgs` RBAC cache, and bounded 6-worker `POST /api/v1/endpoints/ping-all` & fleet drift scanning.
+- **Frontend Bundle & Keyboard-First UX:** Route-level `React.lazy` + hover prefetch + split `@xyflow`/`@xterm` CSS (`323.65 kB` initial JS / `99.13 kB` gzip, `71.01 kB` CSS), non-thrashing Monaco IDE with `Ctrl+S`, zero `window.confirm()` (`ConfirmDialog` + `ToastProvider`), shimmer skeletons, `250ms` debounced filtering, and global shortcuts (`Ctrl+K`, `/`, `?`, `G + <key>`, `Esc`).
+
+---
+
+## v2.2 Create Stack: 4 Build Methods
+
+- **Web editor, Upload, Git repository, Custom template** in one form, with environment variables (simple / advanced / load `.env`), access control, and optional immediate deploy.
+- **Git repository:** Vault-sealed credentials and webhook secrets, branch/tag reference, compose path, additional paths merged by Docker Compose rules, and redeploy on webhook push or manual Sync. `.env` values edited in Seaport survive a sync.
+- **Access control:** stacks set to *Administrators* are visible and manageable only by `superadmin` and `org_admin`.
 
 ---
 
@@ -142,3 +163,4 @@ cd cmd\seaport-compose; go test -race ./...
 - [08 AI Agents Team Structure](docs/8_ai_agents.md)
 - [09 Implementation Blueprint (v1.0)](docs/9_implementation_blueprint.md)
 - [10 Ubuntu 26.04 LTS Installation, Configuration & User Guide (TH)](docs/10_ubuntu_26_04_installation_and_user_guide.md)
+- [11 Complete Installation & User Manual v2.1 (TH)](docs/11_installation_and_user_manual_v2_1.md)

@@ -47,6 +47,8 @@ func Open(ctx context.Context, driver, dsn string) (*DB, error) {
 			"PRAGMA synchronous=NORMAL;",
 			"PRAGMA busy_timeout=5000;",
 			"PRAGMA foreign_keys=ON;",
+			"PRAGMA temp_store=MEMORY;",
+			"PRAGMA cache_size=-16000;",
 		}
 		for _, p := range pragmas {
 			if _, err := sqlDB.ExecContext(ctx, p); err != nil {

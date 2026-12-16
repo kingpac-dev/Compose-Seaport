@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, Check, Copy, GitBranch, KeyRound, Plus, RefreshCw, Trash2, XCircle } from 'lucide-react';
+import { Building2, Check, Copy, GitBranch, KeyRound, Plus, RefreshCw, Search, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import { apiFetch, type Environment, type GitSourceItem, type Project, type ProxyRouteItem, type StackItem } from '../api/client';
 import { copyToClipboard } from '../api/clipboard';
+import { useConfirm } from '../components/ConfirmDialog';
+import { TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -17,10 +20,14 @@ function toSlug(v: string): string {
 
 export function ProjectsPage({ orgId, projectId, envId }: Props) {
   const { t } = useI18n();
+  const toast = useToast();
+  const confirm = useConfirm();
   const qc = useQueryClient();
 
-  const [statusMsg, setStatusMsg] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
+  const [section, setSection] = useState<'tenants' | 'vault' | 'proxy' | 'gitops'>('tenants');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [jobStateFilter, setJobStateFilter] = useState<'all' | 'queued' | 'running' | 'failed' | 'completed'>('all');
+  const [autoRefreshJobs, setAutoRefreshJobs] = useState(false);
 
   // Org / Project / Env creation
   const [orgName, setOrgName] = useState('');
@@ -82,10 +89,6 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     queryFn: () => apiFetch<Project[]>(`/api/v1/projects?org_id=${encodeURIComponent(orgId)}`),
     enabled: !!orgId,
   });
-
-  useEffect(() => {
-    setMaxStacksInput(quotasQ.data?.max_stacks != null ? String(quotasQ.data.max_stacks) : '');
-  }, [orgId, quotasQ.data?.max_stacks]);
   const envsQ = useQuery({
     queryKey: ['envs', projectId, 'manage'],
     queryFn: () => apiFetch<Environment[]>(`/api/v1/environments?project_id=${encodeURIComponent(projectId)}`),
@@ -97,10 +100,6 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     queryFn: () => apiFetch<Array<{ id: string; scope_type: string; key_name: string; key_version: number }>>(`/api/v1/secrets?org_id=${encodeURIComponent(orgId)}`),
     enabled: !!orgId,
   });
-
-  useEffect(() => {
-    setMaxStacksInput(quotasQ.data?.max_stacks != null ? String(quotasQ.data.max_stacks) : '');
-  }, [orgId, quotasQ.data?.max_stacks]);
   const stacksQ = useQuery({ queryKey: ['stacks', orgId], queryFn: () => apiFetch<StackItem[]>(`/api/v1/stacks${orgQS}`) });
   const routesQ = useQuery({
     queryKey: ['proxy_routes', orgId],
@@ -113,95 +112,96 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
   const jobsQ = useQuery({
     queryKey: ['jobs', orgId],
     queryFn: () => apiFetch<Array<{ id: string; job_type: string; state: string; server_partition: string; service_fifo_key: string; attempt: number; last_error?: string }>>(`/api/v1/jobs${orgQS}`),
+    refetchInterval: autoRefreshJobs ? 5000 : false,
   });
 
   async function createOrg(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/orgs', {
         method: 'POST',
         body: JSON.stringify({ name: orgName.trim(), slug: toSlug(orgName) }),
       });
       setOrgName('');
-      setStatusMsg('Organization created.');
+      toast.success('Organization created.');
       await qc.invalidateQueries({ queryKey: ['orgs'] });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create organization');
+      toast.error(err instanceof Error ? err.message : 'Failed to create organization');
     }
   }
 
   async function createProject(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/projects', {
         method: 'POST',
         body: JSON.stringify({ org_id: orgId, name: projName.trim(), slug: toSlug(projName) }),
       });
       setProjName('');
-      setStatusMsg('Project created (with default production environment).');
+      toast.success('Project created (with default production environment).');
       await qc.invalidateQueries({ queryKey: ['projects'] });
       await qc.invalidateQueries({ queryKey: ['envs'] });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create project');
+      toast.error(err instanceof Error ? err.message : 'Failed to create project');
     }
   }
 
   async function createEnvironment(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/environments', {
         method: 'POST',
         body: JSON.stringify({ project_id: projectId, name: envName.trim(), slug: toSlug(envName) }),
       });
       setEnvName('');
-      setStatusMsg('Environment created.');
+      toast.success('Environment created.');
       await qc.invalidateQueries({ queryKey: ['envs'] });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create environment');
+      toast.error(err instanceof Error ? err.message : 'Failed to create environment');
     }
   }
 
   async function deleteProject(id: string, name: string) {
-    if (!window.confirm(`Delete project "${name}" and its empty environments? Blocked if active stacks exist.`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Delete project "${name}"?`,
+      description: 'Deletes the project and its empty environments (blocked if active stacks exist).',
+      confirmLabel: 'Delete Project',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      setStatusMsg(`Deleted project "${name}".`);
+      toast.success(`Deleted project "${name}".`);
       await qc.invalidateQueries({ queryKey: ['projects'] });
       await qc.invalidateQueries({ queryKey: ['projects_list'] });
       await qc.invalidateQueries({ queryKey: ['envs'] });
       await qc.invalidateQueries({ queryKey: ['org_quotas'] });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete project');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete project');
     }
   }
 
   async function deleteEnvironment(id: string, name: string) {
-    if (!window.confirm(`Delete environment "${name}"? Blocked if active stacks exist.`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Delete environment "${name}"?`,
+      description: 'Deletes this environment (blocked if active stacks still belong to it).',
+      confirmLabel: 'Delete Environment',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/environments/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      setStatusMsg(`Deleted environment "${name}".`);
+      toast.success(`Deleted environment "${name}".`);
       await qc.invalidateQueries({ queryKey: ['envs'] });
       await qc.invalidateQueries({ queryKey: ['envs_list'] });
       await qc.invalidateQueries({ queryKey: ['org_quotas'] });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete environment');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete environment');
     }
   }
 
   async function saveSecret(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
     const scopeId = secScope === 'org' ? orgId : secScope === 'project' ? projectId : envId;
     try {
       await apiFetch('/api/v1/secrets', {
@@ -210,38 +210,48 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
       });
       setSecKey('');
       setSecVal('');
-      setStatusMsg('Secret encrypted and stored in Envelope Vault.');
+      toast.success('Secret encrypted and stored in Envelope Vault.');
       void secretsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save secret');
+      toast.error(err instanceof Error ? err.message : 'Failed to save secret');
     }
   }
 
   async function rotateOrgDEK() {
     if (!orgId) return;
-    if (!window.confirm('Rotate this organization’s Envelope Tenant DEK? All secrets will be re-encrypted with fresh AES-256-GCM nonces cleanly.')) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: 'Rotate Organization Tenant DEK?',
+      description: 'All sealed secrets in this organization will be re-encrypted with fresh AES-256-GCM nonces.',
+      confirmLabel: 'Rotate DEK',
+      tone: 'warning',
+    });
+    if (!ok) return;
     try {
       const res = await apiFetch<{ key_version: number; rotated_secrets: number }>(
         `/api/v1/secrets/rotate-dek?org_id=${encodeURIComponent(orgId)}`,
         { method: 'POST' }
       );
-      setStatusMsg(`Vault DEK rotated to v${res.key_version} (${res.rotated_secrets} secret(s) re-encrypted).`);
+      toast.success(`Vault DEK rotated to v${res.key_version} (${res.rotated_secrets} secret(s) re-encrypted).`);
       void secretsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to rotate org DEK');
+      toast.error(err instanceof Error ? err.message : 'Failed to rotate org DEK');
     }
   }
 
   async function deleteSecret(id: string, keyName: string) {
-    if (!window.confirm(`Delete secret "${keyName}" from Vault?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Delete secret "${keyName}" from Vault?`,
+      description: 'Stacks referencing this Vault secret on next compose resolution will lose access to it.',
+      confirmLabel: 'Delete Secret',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/secrets/${encodeURIComponent(id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+      toast.success(`Deleted secret "${keyName}".`);
       void secretsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete secret');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete secret');
     }
   }
 
@@ -249,11 +259,9 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     e.preventDefault();
     const sid = gitStackId || stacksQ.data?.[0]?.id;
     if (!sid) {
-      setErrorMsg('Select a stack first.');
+      toast.error('Select a stack first.');
       return;
     }
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/gitops/sources', {
         method: 'POST',
@@ -269,10 +277,10 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
       });
       setGitRepo('');
       setGitSecret('');
-      setStatusMsg('GitOps webhook source saved.');
+      toast.success('GitOps webhook source saved.');
       void gitSourcesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save GitOps source');
+      toast.error(err instanceof Error ? err.message : 'Failed to save GitOps source');
     }
   }
 
@@ -283,32 +291,34 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
       setCopiedWebhookId(id);
       setTimeout(() => setCopiedWebhookId(''), 2000);
     } else {
-      setErrorMsg('Clipboard copy failed — copy the webhook URL manually.');
+      toast.error('Clipboard copy failed — copy the webhook URL manually.');
     }
   }
 
   async function syncGitSource(id: string, repoURL: string) {
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       const job = await apiFetch<{ id: string }>(`/api/v1/gitops/sources/${encodeURIComponent(id)}/sync`, { method: 'POST' });
-      setStatusMsg(`Enqueued GitOps sync for "${repoURL}" (job ${job.id}).`);
+      toast.success(`Enqueued GitOps sync for "${repoURL}" (job ${job.id}).`);
       void jobsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to trigger GitOps sync');
+      toast.error(err instanceof Error ? err.message : 'Failed to trigger GitOps sync');
     }
   }
 
   async function deleteGitSource(id: string, repoURL: string) {
-    if (!window.confirm(`Delete GitOps webhook source "${repoURL}"?`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Delete GitOps webhook source "${repoURL}"?`,
+      description: 'Future Git push webhooks for this source will stop triggering rollouts.',
+      confirmLabel: 'Delete Source',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/gitops/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      setStatusMsg('GitOps webhook source deleted.');
+      toast.success('GitOps webhook source deleted.');
       void gitSourcesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete GitOps source');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete GitOps source');
     }
   }
 
@@ -316,11 +326,9 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     e.preventDefault();
     const sid = pxStackId || stacksQ.data?.[0]?.id;
     if (!sid) {
-      setErrorMsg('Select a stack first.');
+      toast.error('Select a stack first.');
       return;
     }
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch('/api/v1/proxy/routes', {
         method: 'POST',
@@ -337,44 +345,54 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
           failover_addrs: pxFailoverAddrs.split(',').map((s) => s.trim()).filter(Boolean),
         }),
       });
-      setStatusMsg('Proxy route applied.');
+      toast.success('Proxy route applied.');
       void routesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to apply proxy route');
+      toast.error(err instanceof Error ? err.message : 'Failed to apply proxy route');
     }
   }
 
   async function deleteProxyRoute(id: string, domains: string[]) {
-    if (!window.confirm(`Delete proxy route for "${domains.join(', ')}"?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Delete proxy route for "${domains.join(', ')}"?`,
+      description: 'Incoming HTTPS ingress traffic for these domain(s) will stop routing to this stack.',
+      confirmLabel: 'Delete Route',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/proxy/routes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast.success('Proxy route deleted.');
       void routesQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete proxy route');
+      toast.error(err instanceof Error ? err.message : 'Failed to delete proxy route');
     }
   }
 
   async function retryJob(id: string) {
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch(`/api/v1/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' });
-      setStatusMsg(`Job "${id.slice(0, 8)}" re-enqueued.`);
+      toast.success(`Job "${id.slice(0, 8)}" re-enqueued.`);
       void jobsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to retry job');
+      toast.error(err instanceof Error ? err.message : 'Failed to retry job');
     }
   }
 
   async function cancelJob(id: string) {
-    if (!window.confirm(`Cancel job "${id}"?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Cancel job "${id.slice(0, 12)}"?`,
+      description: 'Aborts the queued or active control-plane job.',
+      confirmLabel: 'Cancel Job',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+      toast.success(`Cancelled job "${id.slice(0, 8)}".`);
       void jobsQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to cancel job');
+      toast.error(err instanceof Error ? err.message : 'Failed to cancel job');
     }
   }
 
@@ -383,32 +401,109 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
     if (!orgId) return;
     const val = Number.parseInt(maxStacksInput || String(quotasQ.data?.max_stacks ?? 100), 10);
     if (!Number.isFinite(val) || val < 1 || val > 10000) {
-      setErrorMsg('Max stacks must be between 1 and 10000.');
+      toast.error('Max stacks must be between 1 and 10000.');
       return;
     }
     setSavingQuota(true);
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch(`/api/v1/orgs/${encodeURIComponent(orgId)}/quotas`, {
         method: 'PUT',
         body: JSON.stringify({ max_stacks: val }),
       });
-      setStatusMsg(`Updated organization stack quota limit to ${val}.`);
+      toast.success(`Updated organization stack quota limit to ${val}.`);
       await quotasQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update quota');
+      toast.error(err instanceof Error ? err.message : 'Failed to update quota');
     } finally {
       setSavingQuota(false);
     }
   }
 
+  const normalizedQ = searchQuery.trim().toLowerCase();
+
+  const visibleSecrets = useMemo(() => {
+    const raw = secretsQ.data || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((s) => `${s.key_name} ${s.scope_type}`.toLowerCase().includes(normalizedQ));
+  }, [secretsQ.data, normalizedQ]);
+
+  const visibleRoutes = useMemo(() => {
+    const raw = routesQ.data || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((r) => `${(r.domains || []).join(' ')} ${(r.upstream_addrs || []).join(' ')} ${r.geo_region || ''}`.toLowerCase().includes(normalizedQ));
+  }, [routesQ.data, normalizedQ]);
+
+  const visibleGitSources = useMemo(() => {
+    const raw = gitSourcesQ.data || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((g) => `${g.repo_url} ${g.branch} ${g.provider}`.toLowerCase().includes(normalizedQ));
+  }, [gitSourcesQ.data, normalizedQ]);
+
+  const visibleJobs = useMemo(() => {
+    const raw = jobsQ.data || [];
+    return raw.filter((j) => {
+      const st = (j.state || '').toLowerCase();
+      if (jobStateFilter === 'completed' && st !== 'completed' && st !== 'succeeded' && st !== 'done') return false;
+      if (jobStateFilter === 'failed' && st !== 'failed' && st !== 'error') return false;
+      if (jobStateFilter === 'queued' && st !== 'queued') return false;
+      if (jobStateFilter === 'running' && st !== 'running') return false;
+      if (!normalizedQ) return true;
+      return `${j.job_type} ${j.service_fifo_key} ${j.state} ${j.id}`.toLowerCase().includes(normalizedQ);
+    });
+  }, [jobsQ.data, jobStateFilter, normalizedQ]);
+
   return (
     <div className="space-y-6">
-      <h2 className="text-xl font-bold">{t.projects.title}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-xl font-bold">{t.projects.title}</h2>
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+          <input
+            data-seaport-search
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter secrets, routes, jobs..."
+            className="seaport-input w-56 py-1 pl-8 pr-7 text-xs"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+              aria-label="Clear search"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
 
-      {errorMsg && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{errorMsg}</div>}
-      {statusMsg && <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">{statusMsg}</div>}
+      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
+        {([
+          { id: 'tenants', label: 'Tenants & Quotas', count: (projectsQ.data || []).length },
+          { id: 'vault', label: 'Envelope Vault', count: (secretsQ.data || []).length },
+          { id: 'proxy', label: 'Reverse Proxy', count: (routesQ.data || []).length },
+          { id: 'gitops', label: 'GitOps & Job Queue', count: (jobsQ.data || []).length },
+        ] as const).map((tb) => (
+          <button
+            key={tb.id}
+            type="button"
+            onClick={() => setSection(tb.id)}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 font-semibold transition ${
+              section === tb.id ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            <span>{tb.label}</span>
+            <span className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${section === tb.id ? 'bg-slate-950/20 text-slate-950' : 'bg-slate-900 text-slate-300'}`}>
+              {tb.count}
+            </span>
+          </button>
+        ))}
+      </div>
+
+      {section === 'tenants' && (
+      <div className="space-y-6">
 
       <div className="seaport-card space-y-3 p-5">
         <div className="flex items-center gap-2 font-semibold"><Building2 className="h-4 w-4 text-sky-400" /> Organizations, Projects & Environments</div>
@@ -505,8 +600,10 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
           </div>
         </div>
       )}
+      </div>
+      )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {section === 'vault' && (
         <div className="seaport-card space-y-4 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold"><KeyRound className="h-4 w-4 text-cyan-400" /> {t.projects.vault}</div>
@@ -530,24 +627,31 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
             <input className="seaport-input" type="password" placeholder="Secret Value" required value={secVal} onChange={(e) => setSecVal(e.target.value)} />
             <button type="submit" className="seaport-btn-primary"><Plus className="h-4 w-4" /> Encrypt</button>
           </form>
-          <div className="space-y-1.5 text-xs">
-            {(secretsQ.data || []).map((s) => (
-              <div key={s.id} className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
-                <span className="font-mono font-semibold text-cyan-300">{s.key_name}</span>
-                <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-400">scope: {s.scope_type} (v{s.key_version})</span>
-                <button
-                  type="button"
-                  onClick={() => deleteSecret(s.id, s.key_name)}
-                  className="text-rose-400 hover:text-rose-300"
-                  title="Delete secret"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
+          {secretsQ.isLoading ? (
+            <TableRowsSkeleton rows={3} cols={3} />
+          ) : (
+            <div className="space-y-1.5 text-xs">
+              {visibleSecrets.map((s) => (
+                <div key={s.id} className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
+                  <span className="font-mono font-semibold text-cyan-300">{s.key_name}</span>
+                  <span className="rounded bg-slate-800 px-2 py-0.5 tabular-nums text-slate-300">scope: {s.scope_type} (v{s.key_version})</span>
+                  <button
+                    type="button"
+                    onClick={() => void deleteSecret(s.id, s.key_name)}
+                    className="text-rose-400 hover:text-rose-300"
+                    title="Delete secret"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+              {visibleSecrets.length === 0 && <div className="text-slate-400">No Vault secrets match current filter.</div>}
+            </div>
+          )}
         </div>
+      )}
 
+      {section === 'proxy' && (
         <div className="seaport-card space-y-4 p-5">
           <div className="font-semibold">{t.projects.proxy}</div>
           <form onSubmit={saveProxyRoute} className="space-y-2 text-xs">
@@ -583,36 +687,46 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
             <input className="seaport-input" placeholder="Failover Upstreams (comma-separated, e.g. 10.0.2.5:8080)" value={pxFailoverAddrs} onChange={(e) => setPxFailoverAddrs(e.target.value)} />
             <button type="submit" className="seaport-btn-primary">Apply Route</button>
           </form>
-          <div className="space-y-1.5 text-xs">
-            {(routesQ.data || []).map((r) => (
-              <div key={r.id} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
-                <div className="min-w-0">
-                  <div className="truncate text-emerald-300">{(r.domains || []).join(', ')}</div>
-                  {(r.geo_region || r.health_path || (r.failover_addrs && r.failover_addrs.length > 0)) && (
-                    <div className="truncate text-[10px] text-slate-500">
-                      region:{r.geo_region || 'global'} | lb:{r.lb_policy || 'first'}
-                      {r.health_path ? ` | probe:${r.health_path}` : ''}
-                      {r.failover_addrs && r.failover_addrs.length > 0 ? ` | failover:${r.failover_addrs.join(',')}` : ''}
+          {routesQ.isLoading ? (
+            <TableRowsSkeleton rows={3} cols={3} />
+          ) : (
+            <div className="space-y-1.5 text-xs">
+              {visibleRoutes.map((r) => (
+                <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
+                  <div className="min-w-0 space-y-1">
+                    <div className="truncate text-emerald-300">{(r.domains || []).join(', ')}</div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      {r.enable_tls && (
+                        <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                          <ShieldCheck className="h-3 w-3" /> TLS ({r.challenge_type})
+                        </span>
+                      )}
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-cyan-300">{r.driver}</span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">lb: {r.lb_policy || 'first'}</span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">geo: {r.geo_region || 'global'}</span>
+                      {r.health_path && <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">probe: {r.health_path}</span>}
                     </div>
-                  )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-slate-400">{(r.upstream_addrs || []).join(', ')}</span>
+                    <button
+                      type="button"
+                      onClick={() => void deleteProxyRoute(r.id, r.domains || [])}
+                      className="text-rose-400 hover:text-rose-300"
+                      title="Delete route"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-slate-400">{(r.upstream_addrs || []).join(', ')} [{r.driver}/{r.challenge_type}]</span>
-                  <button
-                    type="button"
-                    onClick={() => deleteProxyRoute(r.id, r.domains || [])}
-                    className="text-rose-400 hover:text-rose-300"
-                    title="Delete route"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+              {visibleRoutes.length === 0 && <div className="text-slate-400">No reverse proxy routes configured.</div>}
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
+      {section === 'gitops' && (
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="seaport-card space-y-3 p-5">
           <div className="flex items-center gap-2 font-semibold"><GitBranch className="h-4 w-4 text-emerald-400" /> {t.projects.gitops}</div>
@@ -635,7 +749,7 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
             <button type="submit" className="seaport-btn-secondary">Save GitOps Webhook</button>
           </form>
           <div className="space-y-1.5 border-t border-slate-800 pt-2 text-xs">
-            {(gitSourcesQ.data || []).map((g) => (
+            {visibleGitSources.map((g) => (
               <div key={g.id} className="space-y-1 rounded border border-slate-800 bg-slate-950/70 p-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono font-semibold text-slate-200">{g.repo_url}</span>
@@ -643,7 +757,7 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">{g.provider}:{g.branch}</span>
                     <button
                       type="button"
-                      onClick={() => syncGitSource(g.id, g.repo_url)}
+                      onClick={() => void syncGitSource(g.id, g.repo_url)}
                       className="seaport-btn-secondary px-2 py-0.5 text-[10px]"
                       title="Sync Now"
                     >
@@ -651,7 +765,7 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => deleteGitSource(g.id, g.repo_url)}
+                      onClick={() => void deleteGitSource(g.id, g.repo_url)}
                       className="text-rose-400 hover:text-rose-300"
                       title="Delete GitOps source"
                     >
@@ -663,7 +777,7 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
                   <span className="truncate">POST {window.location.origin}/api/v1/webhooks/git/{g.stack_id}</span>
                   <button
                     type="button"
-                    onClick={() => copyWebhookURL(g.id, g.stack_id)}
+                    onClick={() => void copyWebhookURL(g.id, g.stack_id)}
                     className="seaport-btn-secondary shrink-0 px-2 py-0.5 text-[10px]"
                   >
                     {copiedWebhookId === g.id ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
@@ -672,54 +786,85 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
                 </div>
               </div>
             ))}
-            {(gitSourcesQ.data || []).length === 0 && <div className="text-slate-500">No GitOps webhook sources configured.</div>}
+            {visibleGitSources.length === 0 && <div className="text-slate-400">No GitOps webhook sources configured.</div>}
           </div>
         </div>
 
         <div className="seaport-card space-y-3 p-5">
-          <div className="font-semibold">{t.projects.jobs}</div>
-          <div className="max-h-72 space-y-1.5 overflow-auto text-xs">
-            {(jobsQ.data || []).map((j) => (
-              <div key={j.id} className="space-y-1 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
-                <div className="flex items-center justify-between gap-2">
-                  <span>{j.job_type}</span>
-                  <span className="text-slate-500">fifo={j.service_fifo_key}</span>
-                  <div className="flex items-center gap-2">
-                    <span className={`rounded px-2 py-0.5 ${
-                      j.state === 'failed' || j.state === 'error'
-                        ? 'bg-rose-500/15 text-rose-300'
-                        : j.state === 'completed' || j.state === 'succeeded'
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-slate-800 text-cyan-300'
-                    }`}>{j.state} (try {j.attempt})</span>
-                    {(j.state === 'queued' || j.state === 'running') && (
-                      <button
-                        type="button"
-                        onClick={() => cancelJob(j.id)}
-                        className="text-rose-400 hover:text-rose-300"
-                        title="Cancel job"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    {(j.state === 'failed' || j.state === 'cancelled') && (
-                      <button
-                        type="button"
-                        onClick={() => retryJob(j.id)}
-                        className="text-cyan-300 hover:text-cyan-200"
-                        title="Retry job"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {j.last_error && <div className="text-[11px] text-rose-300">{j.last_error}</div>}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold">{t.projects.jobs}</div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <div className="flex rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+                {(['all', 'queued', 'running', 'failed', 'completed'] as const).map((jf) => (
+                  <button
+                    key={jf}
+                    type="button"
+                    onClick={() => setJobStateFilter(jf)}
+                    className={`rounded px-2 py-0.5 capitalize ${jobStateFilter === jf ? 'bg-cyan-500/20 text-cyan-200 font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
+                  >
+                    {jf}
+                  </button>
+                ))}
               </div>
-            ))}
+              <button
+                type="button"
+                onClick={() => setAutoRefreshJobs((v) => !v)}
+                className={`rounded-lg border px-2.5 py-1 font-medium ${
+                  autoRefreshJobs ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-slate-700 bg-slate-900 text-slate-300'
+                }`}
+              >
+                Auto-Refresh 5s: {autoRefreshJobs ? 'ON' : 'OFF'}
+              </button>
+            </div>
           </div>
+          {jobsQ.isLoading ? (
+            <TableRowsSkeleton rows={4} cols={3} />
+          ) : (
+            <div className="max-h-72 space-y-1.5 overflow-auto text-xs">
+              {visibleJobs.map((j) => (
+                <div key={j.id} className="space-y-1 rounded border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>{j.job_type}</span>
+                    <span className="text-slate-400">fifo={j.service_fifo_key}</span>
+                    <div className="flex items-center gap-2">
+                      <span className={`rounded px-2 py-0.5 tabular-nums ${
+                        j.state === 'failed' || j.state === 'error'
+                          ? 'bg-rose-500/15 text-rose-300'
+                          : j.state === 'completed' || j.state === 'succeeded' || j.state === 'done'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-slate-800 text-cyan-300'
+                      }`}>{j.state} (try {j.attempt})</span>
+                      {(j.state === 'queued' || j.state === 'running') && (
+                        <button
+                          type="button"
+                          onClick={() => void cancelJob(j.id)}
+                          className="text-rose-400 hover:text-rose-300"
+                          title="Cancel job"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {(j.state === 'failed' || j.state === 'cancelled') && (
+                        <button
+                          type="button"
+                          onClick={() => void retryJob(j.id)}
+                          className="text-cyan-300 hover:text-cyan-200"
+                          title="Retry job"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {j.last_error && <div className="text-[11px] text-rose-300">{j.last_error}</div>}
+                </div>
+              ))}
+              {visibleJobs.length === 0 && <div className="text-slate-400">No queued or historical jobs match filter.</div>}
+            </div>
+          )}
         </div>
       </div>
+      )}
     </div>
   );
 }

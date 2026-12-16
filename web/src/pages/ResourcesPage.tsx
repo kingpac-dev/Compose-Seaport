@@ -1,8 +1,11 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, Check, Copy, Download, FileCode2, FolderOpen, Globe, Network, Play, Plus, RotateCw, ShieldAlert, Sparkles, Square, Terminal, Trash2 } from 'lucide-react';
+import { Activity, ArrowDown, ArrowUp, Check, Copy, Download, FileCode2, FolderOpen, Globe, Network, Play, Plus, RotateCw, Search, ShieldAlert, Sparkles, Square, Terminal, Trash2, X } from 'lucide-react';
 import { apiFetch, type ContainerStatsSummary, type DiagnosticsReport, type EndpointItem, type K8sDeploymentItem, type K8sNamespaceItem, type K8sPodItem, type K8sServiceItem } from '../api/client';
 import { copyToClipboard } from '../api/clipboard';
+import { useConfirm } from '../components/ConfirmDialog';
+import { TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { VirtualizedLogViewer } from '../components/VirtualizedLogViewer';
 import { useI18n } from '../i18n';
 
@@ -42,8 +45,14 @@ interface Props {
 
 export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectEndpoint, onManageEndpoints }: Props) {
   const { t } = useI18n();
+  const toast = useToast();
+  const confirm = useConfirm();
   const [tab, setTab] = useState<'containers' | 'images' | 'volumes' | 'networks' | 'events' | 'audit'>('containers');
   const [k8sTab, setK8sTab] = useState<'namespaces' | 'pods' | 'deployments' | 'services'>('pods');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [containerFilter, setContainerFilter] = useState<'all' | 'running' | 'stopped' | 'unhealthy'>('all');
+  const [sortCol, setSortCol] = useState<'name' | 'image' | 'state'>('name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [scaleInputs, setScaleInputs] = useState<Record<string, string>>({});
   const [scalingDepKey, setScalingDepKey] = useState('');
   const [showK8sApply, setShowK8sApply] = useState(false);
@@ -68,8 +77,6 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
   const [pullTag, setPullTag] = useState('');
   const [volName, setVolName] = useState('');
   const [volDriver, setVolDriver] = useState('local');
-  const [errorMsg, setErrorMsg] = useState('');
-  const [statusMsg, setStatusMsg] = useState('');
 
   const epId = activeEndpoint?.id || '';
   const epQS = epId ? `?endpoint_id=${encodeURIComponent(epId)}` : '';
@@ -91,9 +98,20 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     setScanResult(null);
     setK8sNamespace('');
     setK8sPodLogs(null);
-    setErrorMsg('');
-    setStatusMsg('');
   }, [epId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowK8sApply(false);
+        setInspectMode('');
+        setInspectId('');
+        setK8sPodLogs(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const statsQ = useQuery({
     queryKey: ['container_stats', epId, inspectId],
@@ -174,17 +192,25 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
   });
 
   async function actContainer(id: string, action: string) {
-    if (action === 'remove' && !window.confirm(`Remove container "${id.slice(0, 12)}"?`)) return;
-    setErrorMsg('');
+    if (action === 'remove') {
+      const ok = await confirm({
+        title: `Remove container "${id.slice(0, 12)}"?`,
+        description: 'This stops and removes the container instance permanently.',
+        confirmLabel: 'Remove Container',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     try {
       await apiFetch(`/api/v1/resources/containers/${encodeURIComponent(id)}/${action}${epQS}`, { method: 'POST' });
       if (action === 'remove' && inspectId === id) {
         setInspectId('');
         setInspectMode('');
       }
+      toast.success(`Container ${action} completed.`);
       void ctrQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : `Container ${action} failed`);
+      toast.error(err instanceof Error ? err.message : `Container ${action} failed`);
     }
   }
 
@@ -194,7 +220,6 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     setInspectMode('inspect');
     setInspectJSON('');
     setCtrDiagReport(null);
-    setErrorMsg('');
     try {
       const data = await apiFetch<unknown>(
         `/api/v1/resources/containers/${encodeURIComponent(cid)}/inspect${epQS}`
@@ -203,14 +228,18 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       setInspectJSON(JSON.stringify(data, null, 2));
     } catch (err) {
       if (asyncSeqRef.current !== seq) return;
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to inspect container');
+      toast.error(err instanceof Error ? err.message : 'Failed to inspect container');
     }
   }
 
   async function pruneCurrentTab() {
-    if (!window.confirm(`Prune all unused ${tab}? This will delete unreferenced resources.`)) return;
-    setErrorMsg('');
-    setStatusMsg('');
+    const ok = await confirm({
+      title: `Prune unused ${tab}?`,
+      description: `This will permanently delete unreferenced ${tab} on the active engine.`,
+      confirmLabel: `Prune ${tab}`,
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const res = await apiFetch<{ kind: string; deleted_count?: number; space_reclaimed?: number }>(
         `/api/v1/resources/prune${epQS}`,
@@ -220,13 +249,13 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
         }
       );
       const mb = res.space_reclaimed ? ` (${(res.space_reclaimed / (1024 * 1024)).toFixed(1)} MB reclaimed)` : '';
-      setStatusMsg(`Pruned unused ${res.kind}: ${res.deleted_count ?? 0} removed${mb}.`);
+      toast.success(`Pruned unused ${res.kind}: ${res.deleted_count ?? 0} removed${mb}.`);
       if (tab === 'containers') void ctrQ.refetch();
       else if (tab === 'images') void imgQ.refetch();
       else if (tab === 'volumes') void volQ.refetch();
       else void netQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : `Prune ${tab} failed`);
+      toast.error(err instanceof Error ? err.message : `Prune ${tab} failed`);
     }
   }
 
@@ -235,7 +264,6 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     setInspectId(cid);
     setInspectMode('logs');
     setCtrDiagReport(null);
-    setErrorMsg('');
     if (epId && (activeEndpoint?.portainer_conn_id || activeEndpoint?.connect_mode !== 'socket')) {
       try {
         const res = await apiFetch<{ logs: string }>(`/api/v1/endpoints/${encodeURIComponent(epId)}/docker/containers/${encodeURIComponent(cid)}/logs?tail=200`);
@@ -244,7 +272,7 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       } catch (err) {
         if (asyncSeqRef.current !== seq) return;
         setPortainerLogs('');
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to load remote container logs');
+        toast.error(err instanceof Error ? err.message : 'Failed to load remote container logs');
       }
     } else {
       setPortainerLogs('');
@@ -257,7 +285,6 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
     setInspectId(cid);
     setInspectMode('files');
     setArchivePath(norm);
-    setErrorMsg('');
     try {
       const qs = new URLSearchParams({ path: norm });
       if (epId) qs.set('endpoint_id', epId);
@@ -266,15 +293,13 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       setArchiveRes(res);
     } catch (err) {
       if (asyncSeqRef.current !== seq) return;
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to browse container archive');
+      toast.error(err instanceof Error ? err.message : 'Failed to browse container archive');
     }
   }
 
   async function writeContainerFile(e: React.FormEvent) {
     e.preventDefault();
     if (!inspectId || !uploadName.trim()) return;
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch(`/api/v1/resources/containers/${encodeURIComponent(inspectId)}/files${epQS}`, {
         method: 'POST',
@@ -283,17 +308,16 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       const writtenName = uploadName.trim();
       setUploadName('');
       setUploadContent('');
-      setStatusMsg(`Uploaded "${writtenName}" into ${archivePath}.`);
+      toast.success(`Uploaded "${writtenName}" into ${archivePath}.`);
       void browseFiles(inspectId, archivePath);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to upload file to container archive');
+      toast.error(err instanceof Error ? err.message : 'Failed to upload file to container archive');
     }
   }
 
   async function diagnoseContainerLogs() {
     if (!inspectId) return;
     setCtrDiagLoading(true);
-    setErrorMsg('');
     try {
       const report = await apiFetch<DiagnosticsReport>('/api/v1/diagnostics/analyze', {
         method: 'POST',
@@ -305,14 +329,13 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       });
       setCtrDiagReport(report);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to diagnose container logs');
+      toast.error(err instanceof Error ? err.message : 'Failed to diagnose container logs');
     } finally {
       setCtrDiagLoading(false);
     }
   }
 
   async function scanImg(tag: string) {
-    setErrorMsg('');
     try {
       const res = await apiFetch<typeof scanResult>('/api/v1/security/scan-image', {
         method: 'POST',
@@ -320,99 +343,235 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
       });
       setScanResult(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Image scan failed');
+      toast.error(err instanceof Error ? err.message : 'Image scan failed');
     }
   }
 
   async function pullImage(e: React.FormEvent) {
     e.preventDefault();
     if (!pullTag.trim()) return;
-    setErrorMsg('');
-    setStatusMsg('');
     try {
       await apiFetch(`/api/v1/resources/images/pull${epQS}`, {
         method: 'POST',
         body: JSON.stringify({ image: pullTag.trim() }),
       });
-      setStatusMsg(`Pulled image "${pullTag.trim()}".`);
+      toast.success(`Pulled image "${pullTag.trim()}".`);
       setPullTag('');
       void imgQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to pull image');
+      toast.error(err instanceof Error ? err.message : 'Failed to pull image');
     }
   }
 
   async function removeImage(id: string, label: string) {
-    if (!window.confirm(`Remove image "${label}"?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Remove image "${label}"?`,
+      description: 'Containers not currently using this image will no longer reference it locally.',
+      confirmLabel: 'Remove Image',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/resources/images/${encodeURIComponent(id)}${epQS}`, { method: 'DELETE' });
+      toast.success(`Removed image "${label}".`);
       void imgQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to remove image');
+      toast.error(err instanceof Error ? err.message : 'Failed to remove image');
     }
   }
 
   async function createVolume(e: React.FormEvent) {
     e.preventDefault();
     if (!volName.trim()) return;
-    setErrorMsg('');
     try {
       await apiFetch(`/api/v1/resources/volumes${epQS}`, {
         method: 'POST',
         body: JSON.stringify({ name: volName.trim(), driver: volDriver.trim() || 'local' }),
       });
-      setStatusMsg(`Created volume "${volName.trim()}".`);
+      toast.success(`Created volume "${volName.trim()}".`);
       setVolName('');
       void volQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create volume');
+      toast.error(err instanceof Error ? err.message : 'Failed to create volume');
     }
   }
 
   async function removeVolume(name: string) {
-    if (!window.confirm(`Remove volume "${name}"? Data in this volume may be lost.`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Remove volume "${name}"?`,
+      description: 'Data persisted in this Docker volume will be permanently destroyed.',
+      confirmLabel: 'Remove Volume',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/resources/volumes/${encodeURIComponent(name)}${epQS}`, { method: 'DELETE' });
+      toast.success(`Removed volume "${name}".`);
       void volQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to remove volume');
+      toast.error(err instanceof Error ? err.message : 'Failed to remove volume');
     }
   }
 
   async function createNetwork(e: React.FormEvent) {
     e.preventDefault();
-    setErrorMsg('');
     try {
       await apiFetch(`/api/v1/resources/networks${epQS}`, {
         method: 'POST',
         body: JSON.stringify({ name: netName, driver: 'bridge', internal: netInternal }),
       });
-      setStatusMsg(`Created network "${netName}".`);
+      toast.success(`Created network "${netName}".`);
       setNetName('');
       void netQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create network');
+      toast.error(err instanceof Error ? err.message : 'Failed to create network');
     }
   }
 
   async function removeNetwork(id: string, name: string) {
-    if (!window.confirm(`Remove network "${name}"?`)) return;
-    setErrorMsg('');
+    const ok = await confirm({
+      title: `Remove network "${name}"?`,
+      description: 'Remove this Docker network from the endpoint.',
+      confirmLabel: 'Remove Network',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await apiFetch(`/api/v1/resources/networks/${encodeURIComponent(id)}${epQS}`, { method: 'DELETE' });
+      toast.success(`Removed network "${name}".`);
       void netQ.refetch();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to remove network');
+      toast.error(err instanceof Error ? err.message : 'Failed to remove network');
     }
   }
+
+  function toggleSort(col: 'name' | 'image' | 'state') {
+    if (sortCol === col) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    else {
+      setSortCol(col);
+      setSortDir('asc');
+    }
+  }
+
+  const normalizedQ = searchQuery.trim().toLowerCase();
+
+  const visibleContainers = useMemo(() => {
+    const raw = ctrQ.data?.items || [];
+    const filtered = raw.filter((c) => {
+      const state = (c.state || '').toLowerCase();
+      const status = (c.status || '').toLowerCase();
+      if (containerFilter === 'running' && state !== 'running') return false;
+      if (containerFilter === 'stopped' && state === 'running') return false;
+      if (containerFilter === 'unhealthy' && !status.includes('unhealthy')) return false;
+      if (!normalizedQ) return true;
+      return (
+        (c.names || []).join(' ').toLowerCase().includes(normalizedQ) ||
+        c.image.toLowerCase().includes(normalizedQ) ||
+        state.includes(normalizedQ) ||
+        status.includes(normalizedQ) ||
+        c.id.toLowerCase().includes(normalizedQ)
+      );
+    });
+    return [...filtered].sort((a, b) => {
+      const aVal =
+        sortCol === 'image' ? a.image : sortCol === 'state' ? a.state : (a.names?.[0] || a.id);
+      const bVal =
+        sortCol === 'image' ? b.image : sortCol === 'state' ? b.state : (b.names?.[0] || b.id);
+      const cmp = aVal.localeCompare(bVal);
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+  }, [ctrQ.data?.items, containerFilter, normalizedQ, sortCol, sortDir]);
+
+  const activeInspectContainer = useMemo(
+    () => (ctrQ.data?.items || []).find((c) => c.id === inspectId) || null,
+    [ctrQ.data?.items, inspectId]
+  );
+
+  const visibleImages = useMemo(() => {
+    const raw = imgQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((img) =>
+      (img.repo_tags || []).join(' ').toLowerCase().includes(normalizedQ) ||
+      img.id.toLowerCase().includes(normalizedQ)
+    );
+  }, [imgQ.data?.items, normalizedQ]);
+
+  const visibleVolumes = useMemo(() => {
+    const raw = volQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((v) =>
+      v.name.toLowerCase().includes(normalizedQ) ||
+      v.driver.toLowerCase().includes(normalizedQ) ||
+      v.mountpoint.toLowerCase().includes(normalizedQ)
+    );
+  }, [volQ.data?.items, normalizedQ]);
+
+  const visibleNetworks = useMemo(() => {
+    const raw = netQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((n) =>
+      n.name.toLowerCase().includes(normalizedQ) || n.driver.toLowerCase().includes(normalizedQ)
+    );
+  }, [netQ.data?.items, normalizedQ]);
+
+  const visibleEvents = useMemo(() => {
+    const raw = eventsQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((ev) =>
+      `${ev.type} ${ev.action} ${ev.actor_name} ${ev.actor_id}`.toLowerCase().includes(normalizedQ)
+    );
+  }, [eventsQ.data?.items, normalizedQ]);
+
+  const visiblePods = useMemo(() => {
+    const raw = k8sPodsQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((p) =>
+      `${p.namespace}/${p.name} ${p.phase} ${p.node_name || ''}`.toLowerCase().includes(normalizedQ)
+    );
+  }, [k8sPodsQ.data?.items, normalizedQ]);
+
+  const visibleK8sDeps = useMemo(() => {
+    const raw = k8sDepsQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((d) =>
+      `${d.namespace}/${d.name} ${(d.images || []).join(' ')}`.toLowerCase().includes(normalizedQ)
+    );
+  }, [k8sDepsQ.data?.items, normalizedQ]);
+
+  const visibleK8sSvcs = useMemo(() => {
+    const raw = k8sSvcsQ.data?.items || [];
+    if (!normalizedQ) return raw;
+    return raw.filter((s) =>
+      `${s.namespace}/${s.name} ${s.type || ''} ${s.cluster_ip || ''}`.toLowerCase().includes(normalizedQ)
+    );
+  }, [k8sSvcsQ.data?.items, normalizedQ]);
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-xl font-bold">{t.resources.title}</h2>
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+            <input
+              data-seaport-search
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter containers, images, pods..."
+              className="seaport-input w-56 py-1 pl-8 pr-7 text-xs"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                aria-label="Clear search"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
           <Globe className="h-4 w-4 text-cyan-400" />
           <select
             className="seaport-input w-auto py-1"
@@ -480,8 +639,6 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                setErrorMsg('');
-                setStatusMsg('');
                 setK8sApplying(true);
                 try {
                   const res = await apiFetch<{ results: Array<{ kind: string; namespace?: string; name: string; action: string }> }>(
@@ -489,14 +646,14 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                     { method: 'POST', body: JSON.stringify({ namespace: k8sNamespace || 'default', manifest_yaml: k8sApplyYAML }) }
                   );
                   const summary = (res.results || []).map((r) => `${r.kind}/${r.name} (${r.action})`).join(', ');
-                  setStatusMsg(`Applied Kubernetes manifest(s): ${summary}`);
+                  toast.success(`Applied Kubernetes manifest(s): ${summary}`);
                   setShowK8sApply(false);
                   void k8sNsQ.refetch();
                   void k8sPodsQ.refetch();
                   void k8sDepsQ.refetch();
                   void k8sSvcsQ.refetch();
                 } catch (err) {
-                  setErrorMsg(err instanceof Error ? err.message : 'Failed to apply Kubernetes YAML');
+                  toast.error(err instanceof Error ? err.message : 'Failed to apply Kubernetes YAML');
                 } finally {
                   setK8sApplying(false);
                 }
@@ -519,8 +676,6 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
             </form>
           )}
 
-          {errorMsg && <div className="rounded border border-rose-500/30 bg-rose-500/10 p-2.5 text-rose-200">{errorMsg}</div>}
-          {statusMsg && <div className="rounded border border-cyan-500/30 bg-cyan-500/10 p-2.5 text-cyan-200">{statusMsg}</div>}
           {(k8sNsQ.data?.k8s_error || k8sPodsQ.data?.k8s_error || k8sDepsQ.data?.k8s_error || k8sSvcsQ.data?.k8s_error) && (
             <div className="rounded border border-amber-500/30 bg-amber-500/10 p-2.5 text-amber-200">
               {k8sNsQ.data?.k8s_error || k8sPodsQ.data?.k8s_error || k8sDepsQ.data?.k8s_error || k8sSvcsQ.data?.k8s_error}
@@ -550,79 +705,91 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
 
           {k8sTab === 'pods' && (
             <div className="space-y-3">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left">
-                  <thead className="border-b border-slate-800 text-slate-400">
-                    <tr>
-                      <th className="py-2">Pod</th>
-                      <th>Namespace</th>
-                      <th>Phase</th>
-                      <th>Ready</th>
-                      <th>Restarts</th>
-                      <th>Node / IP</th>
-                      <th className="text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(k8sPodsQ.data?.items || []).map((p) => (
-                      <tr key={`${p.namespace}/${p.name}`} className="border-b border-slate-900">
-                        <td className="py-2 font-mono font-semibold text-slate-200">{p.name}</td>
-                        <td className="text-cyan-300">{p.namespace}</td>
-                        <td>
-                          <span className={`rounded px-2 py-0.5 text-[10px] ${
-                            p.phase === 'Running' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'
-                          }`}>{p.phase}</span>
-                        </td>
-                        <td>{p.ready_containers}/{p.total_containers}</td>
-                        <td>{p.restarts}</td>
-                        <td className="font-mono text-slate-400">{p.node_name || '-'} ({p.pod_ip || '-'})</td>
-                        <td className="flex justify-end gap-1.5 py-2">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setErrorMsg('');
-                              try {
-                                const res = await apiFetch<{ logs: string }>(
-                                  `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/pods/${encodeURIComponent(p.namespace)}/${encodeURIComponent(p.name)}/logs?tail=200`
-                                );
-                                setK8sPodLogs({ ns: p.namespace, name: p.name, logs: res.logs || '(no logs)' });
-                              } catch (err) {
-                                setErrorMsg(err instanceof Error ? err.message : 'Failed to fetch pod logs');
-                              }
-                            }}
-                            className="seaport-btn-secondary px-2 py-1"
-                          >
-                            Logs
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (!window.confirm(`Delete/Restart pod "${p.namespace}/${p.name}"?`)) return;
-                              setErrorMsg('');
-                              try {
-                                await apiFetch(
-                                  `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/pods/${encodeURIComponent(p.namespace)}/${encodeURIComponent(p.name)}`,
-                                  { method: 'DELETE' }
-                                );
-                                void k8sPodsQ.refetch();
-                              } catch (err) {
-                                setErrorMsg(err instanceof Error ? err.message : 'Failed to delete pod');
-                              }
-                            }}
-                            className="seaport-btn-secondary px-2 py-1 text-rose-300"
-                            title="Delete / Restart Pod"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </td>
+              {k8sPodsQ.isLoading ? (
+                <TableRowsSkeleton rows={5} cols={6} />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left">
+                    <thead className="border-b border-slate-800 text-slate-400">
+                      <tr>
+                        <th className="py-2">Pod</th>
+                        <th>Namespace</th>
+                        <th>Phase</th>
+                        <th>Ready</th>
+                        <th>Restarts</th>
+                        <th>Node / IP</th>
+                        <th className="text-right">Actions</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {visiblePods.map((p) => (
+                        <tr key={`${p.namespace}/${p.name}`} className="border-b border-slate-900">
+                          <td className="py-2 font-mono font-semibold text-slate-200">{p.name}</td>
+                          <td className="text-cyan-300">{p.namespace}</td>
+                          <td>
+                            <span className={`rounded px-2 py-0.5 text-[10px] ${
+                              p.phase === 'Running' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'
+                            }`}>{p.phase}</span>
+                          </td>
+                          <td className="tabular-nums">{p.ready_containers}/{p.total_containers}</td>
+                          <td className="tabular-nums">{p.restarts}</td>
+                          <td className="font-mono text-slate-400">{p.node_name || '-'} ({p.pod_ip || '-'})</td>
+                          <td className="flex justify-end gap-1.5 py-2">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const res = await apiFetch<{ logs: string }>(
+                                    `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/pods/${encodeURIComponent(p.namespace)}/${encodeURIComponent(p.name)}/logs?tail=200`
+                                  );
+                                  setK8sPodLogs({ ns: p.namespace, name: p.name, logs: res.logs || '(no logs)' });
+                                } catch (err) {
+                                  toast.error(err instanceof Error ? err.message : 'Failed to fetch pod logs');
+                                }
+                              }}
+                              className="seaport-btn-secondary px-2 py-1"
+                            >
+                              Logs
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const ok = await confirm({
+                                  title: `Delete/Restart pod "${p.namespace}/${p.name}"?`,
+                                  description: 'Kubernetes will terminate the pod and reschedule it if owned by a Deployment/ReplicaSet.',
+                                  confirmLabel: 'Delete Pod',
+                                  tone: 'danger',
+                                });
+                                if (!ok) return;
+                                try {
+                                  await apiFetch(
+                                    `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/pods/${encodeURIComponent(p.namespace)}/${encodeURIComponent(p.name)}`,
+                                    { method: 'DELETE' }
+                                  );
+                                  toast.success(`Deleted pod ${p.namespace}/${p.name}.`);
+                                  void k8sPodsQ.refetch();
+                                } catch (err) {
+                                  toast.error(err instanceof Error ? err.message : 'Failed to delete pod');
+                                }
+                              }}
+                              className="seaport-btn-danger px-2 py-1"
+                              title="Delete / Restart Pod"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
               {k8sPodLogs && (
                 <div className="space-y-1">
-                  <div className="font-mono font-semibold text-slate-300">Pod Logs: {k8sPodLogs.ns}/{k8sPodLogs.name}</div>
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-semibold text-slate-300">Pod Logs: {k8sPodLogs.ns}/{k8sPodLogs.name}</span>
+                    <button type="button" onClick={() => setK8sPodLogs(null)} className="text-slate-400 hover:text-slate-200">Close</button>
+                  </div>
                   <pre className="max-h-72 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-emerald-300">
                     {k8sPodLogs.logs}
                   </pre>
@@ -633,118 +800,115 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
 
           {k8sTab === 'deployments' && (
             <div className="overflow-x-auto">
-              <table className="w-full text-left">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-2">Deployment</th>
-                    <th>Namespace</th>
-                    <th>Ready / Replicas</th>
-                    <th>Images</th>
-                    <th className="text-right">Scale</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(k8sDepsQ.data?.items || []).map((d) => {
-                    const key = `${d.namespace}/${d.name}`;
-                    const desired = scaleInputs[key] ?? String(d.replicas);
-                    return (
-                      <tr key={key} className="border-b border-slate-900">
-                        <td className="py-2 font-mono font-semibold text-slate-200">{d.name}</td>
-                        <td className="text-cyan-300">{d.namespace}</td>
-                        <td>{d.ready_replicas} / {d.replicas} (avail {d.available_replicas})</td>
-                        <td className="font-mono text-slate-400">{(d.images || []).join(', ') || '-'}</td>
-                        <td className="py-2">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <input
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={desired}
-                              onChange={(e) => setScaleInputs((prev) => ({ ...prev, [key]: e.target.value }))}
-                              className="seaport-input w-16 py-1 text-center"
-                            />
-                            <button
-                              type="button"
-                              disabled={scalingDepKey === key}
-                              onClick={async () => {
-                                const replicas = Number(desired);
-                                if (!Number.isInteger(replicas) || replicas < 0 || replicas > 100) {
-                                  setErrorMsg('Replicas must be an integer between 0 and 100.');
-                                  return;
-                                }
-                                setErrorMsg('');
-                                setScalingDepKey(key);
-                                try {
-                                  await apiFetch(
-                                    `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/deployments/${encodeURIComponent(d.namespace)}/${encodeURIComponent(d.name)}/scale`,
-                                    { method: 'PATCH', body: JSON.stringify({ replicas }) }
-                                  );
-                                  setStatusMsg(`Scaled ${key} to ${replicas} replica(s).`);
-                                  void k8sDepsQ.refetch();
-                                } catch (err) {
-                                  setErrorMsg(err instanceof Error ? err.message : `Failed to scale ${key}`);
-                                } finally {
-                                  setScalingDepKey('');
-                                }
-                              }}
-                              className="seaport-btn-secondary px-2 py-1 text-cyan-300 disabled:opacity-50"
-                            >
-                              {scalingDepKey === key ? '...' : 'Scale'}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              {k8sDepsQ.isLoading ? (
+                <TableRowsSkeleton rows={4} cols={5} />
+              ) : (
+                <table className="w-full text-left">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-2">Deployment</th>
+                      <th>Namespace</th>
+                      <th>Ready / Replicas</th>
+                      <th>Images</th>
+                      <th className="text-right">Scale</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleK8sDeps.map((d) => {
+                      const key = `${d.namespace}/${d.name}`;
+                      const desired = scaleInputs[key] ?? String(d.replicas);
+                      return (
+                        <tr key={key} className="border-b border-slate-900">
+                          <td className="py-2 font-mono font-semibold text-slate-200">{d.name}</td>
+                          <td className="text-cyan-300">{d.namespace}</td>
+                          <td className="tabular-nums">{d.ready_replicas} / {d.replicas} (avail {d.available_replicas})</td>
+                          <td className="font-mono text-slate-400">{(d.images || []).join(', ') || '-'}</td>
+                          <td className="py-2">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                value={desired}
+                                onChange={(e) => setScaleInputs((prev) => ({ ...prev, [key]: e.target.value }))}
+                                className="seaport-input w-16 py-1 text-center tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                disabled={scalingDepKey === key}
+                                onClick={async () => {
+                                  const replicas = Number(desired);
+                                  if (!Number.isInteger(replicas) || replicas < 0 || replicas > 100) {
+                                    toast.error('Replicas must be an integer between 0 and 100.');
+                                    return;
+                                  }
+                                  setScalingDepKey(key);
+                                  try {
+                                    await apiFetch(
+                                      `/api/v1/endpoints/${encodeURIComponent(epId)}/k8s/deployments/${encodeURIComponent(d.namespace)}/${encodeURIComponent(d.name)}/scale`,
+                                      { method: 'PATCH', body: JSON.stringify({ replicas }) }
+                                    );
+                                    toast.success(`Scaled ${key} to ${replicas} replica(s).`);
+                                    void k8sDepsQ.refetch();
+                                  } catch (err) {
+                                    toast.error(err instanceof Error ? err.message : `Failed to scale ${key}`);
+                                  } finally {
+                                    setScalingDepKey('');
+                                  }
+                                }}
+                                className="seaport-btn-secondary px-2 py-1 text-cyan-300 disabled:opacity-50"
+                              >
+                                {scalingDepKey === key ? '...' : 'Scale'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
 
           {k8sTab === 'services' && (
             <div className="overflow-x-auto">
-              <table className="w-full text-left">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-2">Service</th>
-                    <th>Namespace</th>
-                    <th>Type</th>
-                    <th>Cluster IP</th>
-                    <th>Ports</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(k8sSvcsQ.data?.items || []).map((svc) => (
-                    <tr key={`${svc.namespace}/${svc.name}`} className="border-b border-slate-900">
-                      <td className="py-2 font-mono font-semibold text-slate-200">{svc.name}</td>
-                      <td className="text-cyan-300">{svc.namespace}</td>
-                      <td><span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">{svc.type || 'ClusterIP'}</span></td>
-                      <td className="font-mono text-slate-300">{svc.cluster_ip || '-'}</td>
-                      <td className="font-mono text-emerald-300">{(svc.ports || []).join(', ') || '-'}</td>
-                    </tr>
-                  ))}
-                  {(k8sSvcsQ.data?.items || []).length === 0 && (
+              {k8sSvcsQ.isLoading ? (
+                <TableRowsSkeleton rows={4} cols={5} />
+              ) : (
+                <table className="w-full text-left">
+                  <thead className="border-b border-slate-800 text-slate-400">
                     <tr>
-                      <td colSpan={5} className="py-4 text-center text-slate-500">No Kubernetes services found in this namespace.</td>
+                      <th className="py-2">Service</th>
+                      <th>Namespace</th>
+                      <th>Type</th>
+                      <th>Cluster IP</th>
+                      <th>Ports</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {visibleK8sSvcs.map((svc) => (
+                      <tr key={`${svc.namespace}/${svc.name}`} className="border-b border-slate-900">
+                        <td className="py-2 font-mono font-semibold text-slate-200">{svc.name}</td>
+                        <td className="text-cyan-300">{svc.namespace}</td>
+                        <td><span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">{svc.type || 'ClusterIP'}</span></td>
+                        <td className="font-mono text-slate-300 tabular-nums">{svc.cluster_ip || '-'}</td>
+                        <td className="font-mono text-emerald-300">{(svc.ports || []).join(', ') || '-'}</td>
+                      </tr>
+                    ))}
+                    {visibleK8sSvcs.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-4 text-center text-slate-400">No Kubernetes services found.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
         </div>
       ) : (
         <>
-          {errorMsg && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-              {errorMsg}
-            </div>
-          )}
-          {statusMsg && (
-            <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-3 text-xs text-cyan-200">
-              {statusMsg}
-            </div>
-          )}
           {(ctrQ.data?.docker_error || imgQ.data?.docker_error || volQ.data?.docker_error || netQ.data?.docker_error || eventsQ.data?.docker_error || hostAuditQ.data?.docker_error) && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
               Docker Engine status: {ctrQ.data?.docker_error || imgQ.data?.docker_error || volQ.data?.docker_error || netQ.data?.docker_error || eventsQ.data?.docker_error || hostAuditQ.data?.docker_error}
@@ -777,46 +941,174 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
 
       {tab === 'containers' && (
         <div className="space-y-4">
-          <div className="seaport-card overflow-x-auto p-4">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="py-2">Name</th>
-                  <th>Image</th>
-                  <th>State</th>
-                  <th className="text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(ctrQ.data?.items || []).map((c) => (
-                  <tr key={c.id} className="border-b border-slate-900">
-                    <td className="py-2.5 font-medium text-slate-200">{(c.names || []).join(', ') || c.id.slice(0, 12)}</td>
-                    <td className="font-mono text-slate-400">{c.image}</td>
-                    <td><span className="rounded bg-slate-800 px-2 py-0.5 text-cyan-300">{c.state}</span></td>
-                    <td className="flex justify-end gap-1.5 py-2">
-                      <button type="button" onClick={() => actContainer(c.id, 'start')} title="Start" className="seaport-btn-secondary px-2 py-1"><Play className="h-3 w-3" /></button>
-                      <button type="button" onClick={() => actContainer(c.id, 'stop')} title="Stop" className="seaport-btn-secondary px-2 py-1"><Square className="h-3 w-3" /></button>
-                      <button type="button" onClick={() => actContainer(c.id, 'restart')} title="Restart" className="seaport-btn-secondary px-2 py-1"><RotateCw className="h-3 w-3" /></button>
-                      <button type="button" onClick={() => openContainerLogs(c.id)} className="seaport-btn-secondary px-2 py-1">Logs</button>
-                      <button type="button" onClick={() => { setInspectId(c.id); setInspectMode('stats'); }} title="Live Stats" className="seaport-btn-secondary px-2 py-1"><Activity className="h-3 w-3 text-emerald-400" /></button>
-                      <button type="button" onClick={() => openInspect(c.id)} title="Inspect JSON" className="seaport-btn-secondary px-2 py-1"><FileCode2 className="h-3 w-3 text-sky-400" /></button>
-                      <button
-                        type="button"
-                        disabled={terminalUnsupported}
-                        onClick={() => { setInspectId(c.id); setInspectMode('terminal'); }}
-                        title={terminalUnsupported ? 'Interactive PTY terminal requires a local socket or direct TCP Docker API endpoint' : 'Terminal'}
-                        className="seaport-btn-secondary px-2 py-1 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        <Terminal className="h-3 w-3" />
-                      </button>
-                      <button type="button" onClick={() => browseFiles(c.id, '/')} title="Files" className="seaport-btn-secondary px-2 py-1"><FolderOpen className="h-3 w-3" /></button>
-                      <button type="button" onClick={() => actContainer(c.id, 'remove')} title="Remove" className="seaport-btn-secondary px-2 py-1 text-rose-300"><Trash2 className="h-3 w-3" /></button>
-                    </td>
-                  </tr>
+          <div className="seaport-card space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+                {(['all', 'running', 'stopped', 'unhealthy'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setContainerFilter(st)}
+                    className={`rounded-md px-2.5 py-1 capitalize transition ${
+                      containerFilter === st ? 'bg-cyan-500/20 text-cyan-200 font-semibold' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {st}
+                  </button>
                 ))}
-              </tbody>
-            </table>
+              </div>
+              <span className="font-mono text-slate-400 tabular-nums">
+                {visibleContainers.length} / {(ctrQ.data?.items || []).length} containers
+              </span>
+            </div>
+            {ctrQ.isLoading ? (
+              <TableRowsSkeleton rows={5} cols={4} />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-2" aria-sort={sortCol === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                        <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-slate-200">
+                          Name {sortCol === 'name' && (sortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+                        </button>
+                      </th>
+                      <th aria-sort={sortCol === 'image' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                        <button type="button" onClick={() => toggleSort('image')} className="inline-flex items-center gap-1 hover:text-slate-200">
+                          Image {sortCol === 'image' && (sortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+                        </button>
+                      </th>
+                      <th aria-sort={sortCol === 'state' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                        <button type="button" onClick={() => toggleSort('state')} className="inline-flex items-center gap-1 hover:text-slate-200">
+                          State / Status {sortCol === 'state' && (sortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+                        </button>
+                      </th>
+                      <th className="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleContainers.map((c) => {
+                      const st = (c.state || '').toLowerCase();
+                      const statusLower = (c.status || '').toLowerCase();
+                      const isUnhealthy = statusLower.includes('unhealthy');
+                      const stateBadgeCls = isUnhealthy
+                        ? 'border border-amber-500/40 bg-amber-500/15 text-amber-300'
+                        : st === 'running'
+                        ? 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                        : st === 'paused' || st === 'restarting'
+                        ? 'border border-amber-500/30 bg-amber-500/15 text-amber-300'
+                        : st === 'dead' || st === 'removing'
+                        ? 'border border-rose-500/30 bg-rose-500/15 text-rose-300'
+                        : 'border border-slate-700 bg-slate-800 text-slate-300';
+                      const isInspected = inspectId === c.id;
+                      return (
+                        <tr
+                          key={c.id}
+                          className={`border-b border-slate-900 transition ${
+                            isInspected ? 'bg-cyan-500/10' : 'hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="py-2.5 font-medium text-slate-200">
+                            {(c.names || []).join(', ') || c.id.slice(0, 12)}
+                          </td>
+                          <td className="font-mono text-slate-400">{c.image}</td>
+                          <td>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`rounded px-2 py-0.5 text-[10px] font-semibold ${stateBadgeCls}`}>
+                                {c.state}
+                              </span>
+                              {c.status && <span className="text-[11px] text-slate-400">{c.status}</span>}
+                            </div>
+                          </td>
+                          <td className="flex justify-end gap-1.5 py-2">
+                            <button type="button" onClick={() => void actContainer(c.id, 'start')} title="Start" className="seaport-btn-secondary px-2 py-1"><Play className="h-3 w-3" /></button>
+                            <button type="button" onClick={() => void actContainer(c.id, 'stop')} title="Stop" className="seaport-btn-secondary px-2 py-1"><Square className="h-3 w-3" /></button>
+                            <button type="button" onClick={() => void actContainer(c.id, 'restart')} title="Restart" className="seaport-btn-secondary px-2 py-1"><RotateCw className="h-3 w-3" /></button>
+                            <button type="button" onClick={() => void openContainerLogs(c.id)} className="seaport-btn-secondary px-2 py-1">Logs</button>
+                            <button type="button" onClick={() => { setInspectId(c.id); setInspectMode('stats'); }} title="Live Stats" className="seaport-btn-secondary px-2 py-1"><Activity className="h-3 w-3 text-emerald-400" /></button>
+                            <button type="button" onClick={() => void openInspect(c.id)} title="Inspect JSON" className="seaport-btn-secondary px-2 py-1"><FileCode2 className="h-3 w-3 text-sky-400" /></button>
+                            <button
+                              type="button"
+                              disabled={terminalUnsupported}
+                              onClick={() => { setInspectId(c.id); setInspectMode('terminal'); }}
+                              title={terminalUnsupported ? 'Interactive PTY terminal requires a local socket or direct TCP Docker API endpoint' : 'Terminal'}
+                              className="seaport-btn-secondary px-2 py-1 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <Terminal className="h-3 w-3" />
+                            </button>
+                            <button type="button" onClick={() => void browseFiles(c.id, '/')} title="Files" className="seaport-btn-secondary px-2 py-1"><FolderOpen className="h-3 w-3" /></button>
+                            <button type="button" onClick={() => void actContainer(c.id, 'remove')} title="Remove" className="seaport-btn-danger px-2 py-1"><Trash2 className="h-3 w-3" /></button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {visibleContainers.length === 0 && (
+                      <tr>
+                        <td colSpan={4} className="py-6 text-center text-slate-400">No containers match current filter.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
+
+          {inspectId && inspectMode && (
+            <div className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/40 bg-slate-900/95 px-4 py-2.5 text-xs shadow-xl backdrop-blur-md">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-cyan-200">
+                  Inspector: {(activeInspectContainer?.names || []).join(', ') || inspectId.slice(0, 12)}
+                </span>
+                <span className="font-mono text-[10px] text-slate-400">{inspectId.slice(0, 12)}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void openContainerLogs(inspectId)}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${inspectMode === 'logs' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                >
+                  Logs
+                </button>
+                <button
+                  type="button"
+                  disabled={terminalUnsupported}
+                  onClick={() => setInspectMode('terminal')}
+                  className={`rounded-lg px-2.5 py-1 font-medium disabled:opacity-40 ${inspectMode === 'terminal' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                >
+                  Terminal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectMode('stats')}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${inspectMode === 'stats' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                >
+                  Stats
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void browseFiles(inspectId, archivePath || '/')}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${inspectMode === 'files' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                >
+                  Files
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void openInspect(inspectId)}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${inspectMode === 'inspect' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                >
+                  Inspect
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setInspectId(''); setInspectMode(''); }}
+                  title="Close Inspector (Esc)"
+                  className="ml-1 rounded-lg border border-slate-700 p-1 text-slate-400 hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {inspectId && inspectMode === 'stats' && (
             <div className="seaport-card space-y-3 p-4 text-xs">
@@ -824,30 +1116,42 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
                 <span className="font-semibold text-slate-100">
                   Live Container Stats ({inspectId.slice(0, 12)}) — auto-refreshing every 3s
                 </span>
-                <span className="text-slate-400">PIDs: {statsQ.data?.pids ?? 0}</span>
+                <span className="tabular-nums text-slate-400">PIDs: {statsQ.data?.pids ?? 0}</span>
               </div>
               {statsQ.data ? (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="text-slate-400">CPU Usage</div>
-                    <div className="mt-1 text-xl font-bold text-cyan-300">{Number(statsQ.data.cpu_percent ?? 0).toFixed(2)}%</div>
+                    <div className="mt-1 text-xl font-bold tabular-nums text-cyan-300">{Number(statsQ.data.cpu_percent ?? 0).toFixed(2)}%</div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-cyan-400 transition-all"
+                        style={{ width: `${Math.min(100, Math.max(0, Number(statsQ.data.cpu_percent ?? 0)))}%` }}
+                      />
+                    </div>
                   </div>
                   <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="text-slate-400">Memory Usage</div>
-                    <div className="mt-1 text-xl font-bold text-emerald-300">
+                    <div className="mt-1 text-xl font-bold tabular-nums text-emerald-300">
                       {(Number(statsQ.data.mem_usage_bytes ?? 0) / (1024 * 1024)).toFixed(1)} MB
                       <span className="ml-1.5 text-xs font-normal text-slate-400">({Number(statsQ.data.mem_percent ?? 0).toFixed(1)}%)</span>
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-emerald-400 transition-all"
+                        style={{ width: `${Math.min(100, Math.max(0, Number(statsQ.data.mem_percent ?? 0)))}%` }}
+                      />
                     </div>
                   </div>
                   <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="text-slate-400">Network I/O</div>
-                    <div className="mt-1 font-mono text-sm font-semibold text-sky-300">
+                    <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-sky-300">
                       RX {(Number(statsQ.data.net_rx_bytes ?? 0) / 1024).toFixed(1)} KB / TX {(Number(statsQ.data.net_tx_bytes ?? 0) / 1024).toFixed(1)} KB
                     </div>
                   </div>
                 </div>
               ) : (
-                <div className="text-slate-500">Sampling live stats...</div>
+                <div className="text-slate-400">Sampling live stats...</div>
               )}
             </div>
           )}
@@ -1039,25 +1343,29 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
               <strong>{scanResult.image}</strong> ({scanResult.scanner}): {scanResult.summary}
             </div>
           )}
-          {(imgQ.data?.items || []).map((img) => {
-            const tag = img.repo_tags?.[0] || img.id.slice(0, 19);
-            return (
-              <div key={img.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                <div>
-                  <div className="font-mono font-semibold text-slate-200">{tag}</div>
-                  <div className="text-slate-500">{(img.size / (1024 * 1024)).toFixed(1)} MB</div>
+          {imgQ.isLoading ? (
+            <TableRowsSkeleton rows={4} cols={3} />
+          ) : (
+            visibleImages.map((img) => {
+              const tag = img.repo_tags?.[0] || img.id.slice(0, 19);
+              return (
+                <div key={img.id} className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                  <div>
+                    <div className="font-mono font-semibold text-slate-200">{tag}</div>
+                    <div className="tabular-nums text-slate-400">{(img.size / (1024 * 1024)).toFixed(1)} MB</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => void scanImg(tag)} className="seaport-btn-secondary">
+                      <ShieldAlert className="h-3.5 w-3.5" /> CVE Scan
+                    </button>
+                    <button type="button" onClick={() => void removeImage(img.id, tag)} className="seaport-btn-danger" title="Remove image">
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button type="button" onClick={() => scanImg(tag)} className="seaport-btn-secondary">
-                    <ShieldAlert className="h-3.5 w-3.5" /> CVE Scan
-                  </button>
-                  <button type="button" onClick={() => removeImage(img.id, tag)} className="seaport-btn-secondary text-rose-300" title="Remove image">
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       )}
 
@@ -1081,22 +1389,26 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
               <Plus className="h-3.5 w-3.5" /> Create Volume
             </button>
           </form>
-          {(volQ.data?.items || []).map((v) => (
-            <div key={v.name} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div>
-                <div className="font-semibold text-slate-200">{v.name} ({v.driver})</div>
-                <div className="font-mono text-[11px] text-slate-500">{v.mountpoint}</div>
+          {volQ.isLoading ? (
+            <TableRowsSkeleton rows={4} cols={2} />
+          ) : (
+            visibleVolumes.map((v) => (
+              <div key={v.name} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div>
+                  <div className="font-semibold text-slate-200">{v.name} ({v.driver})</div>
+                  <div className="font-mono text-[11px] text-slate-400">{v.mountpoint}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void removeVolume(v.name)}
+                  className="seaport-btn-danger"
+                  title="Remove volume"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => removeVolume(v.name)}
-                className="seaport-btn-secondary text-rose-300"
-                title="Remove volume"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       )}
 
@@ -1110,25 +1422,29 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
             </label>
             <button type="submit" className="seaport-btn-primary">{t.resources.createInternalNet}</button>
           </form>
-          <div className="space-y-2">
-            {(netQ.data?.items || []).map((n) => (
-              <div key={n.id} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                <div>
-                  <span className="font-semibold text-slate-200">{n.name}</span>
-                  <span className="ml-2 text-slate-500">driver: {n.driver}</span>
-                  {n.internal && <span className="ml-2 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-300">internal: true</span>}
+          {netQ.isLoading ? (
+            <TableRowsSkeleton rows={4} cols={2} />
+          ) : (
+            <div className="space-y-2">
+              {visibleNetworks.map((n) => (
+                <div key={n.id} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                  <div>
+                    <span className="font-semibold text-slate-200">{n.name}</span>
+                    <span className="ml-2 text-slate-400">driver: {n.driver}</span>
+                    {n.internal && <span className="ml-2 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-300">internal: true</span>}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void removeNetwork(n.id, n.name)}
+                    className="seaport-btn-danger"
+                    title="Remove network"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => removeNetwork(n.id, n.name)}
-                  className="seaport-btn-secondary text-rose-300"
-                  title="Remove network"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1140,35 +1456,39 @@ export function ResourcesPage({ activeEndpoint = null, endpoints = [], onSelectE
               <RotateCw className="h-3.5 w-3.5" /> Refresh Events
             </button>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="py-2">Time</th>
-                  <th>Type</th>
-                  <th>Action</th>
-                  <th>Actor</th>
-                  <th>Scope</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {(eventsQ.data?.items || []).map((ev, idx) => (
-                  <tr key={`${ev.time}-${ev.actor_id}-${idx}`}>
-                    <td className="py-2 font-mono text-slate-400">{ev.time ? new Date(ev.time * 1000).toLocaleString() : '-'}</td>
-                    <td className="font-semibold text-cyan-300">{ev.type}</td>
-                    <td>{ev.action}</td>
-                    <td className="font-mono text-slate-200">{ev.actor_name || ev.actor_id?.slice(0, 12) || '-'}</td>
-                    <td className="text-slate-400">{ev.scope || 'local'}</td>
-                  </tr>
-                ))}
-                {(eventsQ.data?.items || []).length === 0 && (
+          {eventsQ.isLoading ? (
+            <TableRowsSkeleton rows={5} cols={5} />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-800 text-slate-400">
                   <tr>
-                    <td colSpan={5} className="py-4 text-center text-slate-500">No engine events recorded in the last 60 minutes.</td>
+                    <th className="py-2">Time</th>
+                    <th>Type</th>
+                    <th>Action</th>
+                    <th>Actor</th>
+                    <th>Scope</th>
                   </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {visibleEvents.map((ev, idx) => (
+                    <tr key={`${ev.time}-${ev.actor_id}-${idx}`}>
+                      <td className="py-2 font-mono tabular-nums text-slate-400">{ev.time ? new Date(ev.time * 1000).toLocaleString() : '-'}</td>
+                      <td className="font-semibold text-cyan-300">{ev.type}</td>
+                      <td>{ev.action}</td>
+                      <td className="font-mono text-slate-200">{ev.actor_name || ev.actor_id?.slice(0, 12) || '-'}</td>
+                      <td className="text-slate-400">{ev.scope || 'local'}</td>
+                    </tr>
+                  ))}
+                  {visibleEvents.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="py-4 text-center text-slate-400">No engine events recorded in the last 60 minutes.</td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

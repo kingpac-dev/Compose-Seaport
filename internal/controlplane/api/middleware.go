@@ -1,10 +1,92 @@
 package api
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	skip        bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code < 200 || code == http.StatusNoContent || code == http.StatusNotModified || g.ResponseWriter.Header().Get("Content-Encoding") != "" {
+		g.skip = true
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.ResponseWriter.Header().Del("Content-Length")
+	g.ResponseWriter.Header().Set("Content-Encoding", "gzip")
+	g.ResponseWriter.Header().Add("Vary", "Accept-Encoding")
+	g.gz = gzipWriterPool.Get().(*gzip.Writer)
+	g.gz.Reset(g.ResponseWriter)
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.skip || g.gz == nil {
+		return g.ResponseWriter.Write(b)
+	}
+	return g.gz.Write(b)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+// gzipMiddleware compresses JSON and embedded SPA assets on-the-fly while bypassing streaming WS/SSE routes.
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead ||
+			!strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") ||
+			r.Header.Get("Upgrade") != "" ||
+			strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") ||
+			strings.HasSuffix(r.URL.Path, "/logs") ||
+			strings.Contains(r.URL.Path, "/terminal") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer func() {
+			if gw.gz != nil {
+				_ = gw.gz.Close()
+				gw.gz.Reset(io.Discard)
+				gzipWriterPool.Put(gw.gz)
+			}
+		}()
+		next.ServeHTTP(gw, r)
+	})
+}
 
 // securityHeadersMiddleware applies standard OWASP defense-in-depth HTTP response headers.
 func securityHeadersMiddleware(next http.Handler) http.Handler {

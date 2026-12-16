@@ -462,6 +462,19 @@ func (d *DB) GetStack(ctx context.Context, id string) (*types.Stack, error) {
 	return &s, nil
 }
 
+// IsStackAdminOnly reports whether a stack is restricted to administrators (access_mode = administrators).
+func (d *DB) IsStackAdminOnly(ctx context.Context, stackID string) (bool, error) {
+	var mode string
+	err := d.QueryRow(ctx, `SELECT access_mode FROM git_stack_configs WHERE stack_id = ?`, stackID).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("load stack access mode: %w", err)
+	}
+	return mode == "administrators", nil
+}
+
 func (d *DB) DeleteStackRecord(ctx context.Context, id string) error {
 	_, err := d.Exec(ctx, `DELETE FROM stacks WHERE id = ?`, id)
 	return err

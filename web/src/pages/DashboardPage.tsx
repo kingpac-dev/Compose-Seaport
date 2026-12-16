@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Activity, ArrowRight, Box, CheckCircle2, Cpu, HardDrive, Layers, Network, Package, RefreshCw, Server } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Activity, ArrowRight, Box, CheckCircle2, Cpu, HardDrive, Layers, Network, Package, Radio, RefreshCw, Server } from 'lucide-react';
 import {
   apiFetch,
   type DiscoveredStack,
@@ -8,6 +8,8 @@ import {
   type NodeItem,
   type StackItem,
 } from '../api/client';
+import { StatCardsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -27,9 +29,10 @@ interface DiscoverResponse {
 
 export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null, onSelectStack, onNavigate }: Props) {
   const { t } = useI18n();
-  const [msg, setMsg] = useState('');
-  const [errMsg, setErrMsg] = useState('');
+  const toast = useToast();
+  const qc = useQueryClient();
   const [adoptingAll, setAdoptingAll] = useState(false);
+  const [pingingAll, setPingingAll] = useState(false);
   const [fleetDrift, setFleetDrift] = useState<{
     total: number;
     in_sync: number;
@@ -106,20 +109,34 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
 
   async function scanFleetDrift() {
     setScanningDrift(true);
-    setErrMsg('');
     try {
       const summary = await apiFetch<NonNullable<typeof fleetDrift>>(`/api/v1/stacks/drift-summary${orgQS}`);
       setFleetDrift(summary);
+      toast.info(`Drift scan complete: ${summary.in_sync}/${summary.total} in sync.`);
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Failed to scan fleet drift');
+      toast.error(err instanceof Error ? err.message : 'Failed to scan fleet drift');
     } finally {
       setScanningDrift(false);
     }
   }
 
+  async function pingAllEndpoints() {
+    setPingingAll(true);
+    try {
+      const res = await apiFetch<{ total: number; online: number; offline: number }>(
+        `/api/v1/endpoints/ping-all${orgQS}`,
+        { method: 'POST' }
+      );
+      toast.success(`Pinged ${res.total} endpoints: ${res.online} online, ${res.offline} offline.`);
+      void qc.invalidateQueries({ queryKey: ['endpoints'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to ping endpoints');
+    } finally {
+      setPingingAll(false);
+    }
+  }
+
   async function adoptStack(ds: DiscoveredStack, overrideProject = '') {
-    setErrMsg('');
-    setMsg('');
     try {
       const st = await apiFetch<StackItem>('/api/v1/stacks/adopt-cli', {
         method: 'POST',
@@ -135,18 +152,16 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
           portainer_stack_id: ds.portainer_stack_id || 0,
         }),
       });
-      setMsg(`Adopted "${ds.name}" into File-First (/opt/stacks/${st.project_slug}/${st.name}) without stopping containers.`);
+      toast.success(`Adopted "${ds.name}" into File-First (/opt/stacks/${st.project_slug}/${st.name}) without stopping containers.`);
       void stacksQ.refetch();
       void discoverQ.refetch();
       onSelectStack(st.id);
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : `Failed to adopt "${ds.name}"`);
+      toast.error(err instanceof Error ? err.message : `Failed to adopt "${ds.name}"`);
     }
   }
 
   async function adoptDiskStack(name: string, diskPath: string, proj: string) {
-    setErrMsg('');
-    setMsg('');
     try {
       const st = await apiFetch<StackItem>('/api/v1/stacks/adopt-cli', {
         method: 'POST',
@@ -159,19 +174,17 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
           disk_path: diskPath,
         }),
       });
-      setMsg(`Adopted disk stack "${st.name}" as File-First.`);
+      toast.success(`Adopted disk stack "${st.name}" as File-First.`);
       void stacksQ.refetch();
       void discoverQ.refetch();
       onSelectStack(st.id);
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : `Failed to adopt "${name}"`);
+      toast.error(err instanceof Error ? err.message : `Failed to adopt "${name}"`);
     }
   }
 
   async function adoptAllExternal() {
     setAdoptingAll(true);
-    setErrMsg('');
-    setMsg('');
     try {
       const res = await apiFetch<{ adopted: number }>('/api/v1/stacks/adopt-all', {
         method: 'POST',
@@ -182,11 +195,11 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
           project_slug: projectSlug || 'default',
         }),
       });
-      setMsg(`Adopted ${res.adopted} external stack(s) into File-First (/opt/stacks) without stopping running containers.`);
+      toast.success(`Adopted ${res.adopted} external stack(s) into File-First (/opt/stacks) without stopping running containers.`);
       void stacksQ.refetch();
       void discoverQ.refetch();
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : 'Failed to adopt external stacks');
+      toast.error(err instanceof Error ? err.message : 'Failed to adopt external stacks');
     } finally {
       setAdoptingAll(false);
     }
@@ -238,6 +251,14 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
           )}
           <button
             type="button"
+            disabled={pingingAll}
+            onClick={() => void pingAllEndpoints()}
+            className="seaport-btn-secondary py-1.5 text-xs disabled:opacity-50"
+          >
+            <Radio className={`h-3.5 w-3.5 text-emerald-400 ${pingingAll ? 'animate-pulse' : ''}`} /> Ping All
+          </button>
+          <button
+            type="button"
             onClick={() => {
               void stacksQ.refetch();
               void nodesQ.refetch();
@@ -259,39 +280,41 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
         </div>
       </div>
 
-      {errMsg && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-          {errMsg}
-        </div>
-      )}
-
       {isK8s ? (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <StatCard
-              icon={<Network className="h-5 w-5 text-sky-400" />}
-              label="Kubernetes Cluster"
-              value={activeEndpoint?.status || 'online'}
-              sub={activeEndpoint?.url}
-            />
-            <StatCard
-              icon={<Layers className="h-5 w-5 text-cyan-400" />}
-              label="Namespaces"
-              value={String(k8sNsQ.data?.items?.length ?? 0)}
-              sub={activeEndpoint?.name}
-            />
-            <StatCard
-              icon={<Server className="h-5 w-5 text-emerald-400" />}
-              label={t.dashboard.nodesOnline}
-              value={`${onlineNodes} / ${nodesQ.data?.length ?? 0}`}
-              sub={`Control Plane Nodes`}
-            />
-            <StatCard
-              icon={<Activity className="h-5 w-5 text-amber-400" />}
-              label="Jobs"
-              value={String(jobsQ.data?.length ?? 0)}
-            />
-          </div>
+          {k8sNsQ.isLoading ? (
+            <StatCardsSkeleton count={4} />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <StatCard
+                icon={<Network className="h-5 w-5 text-sky-400" />}
+                label="Kubernetes Cluster"
+                value={activeEndpoint?.status || 'online'}
+                sub={activeEndpoint?.url}
+                onClick={() => onNavigate?.('endpoints')}
+              />
+              <StatCard
+                icon={<Layers className="h-5 w-5 text-cyan-400" />}
+                label="Namespaces"
+                value={String(k8sNsQ.data?.items?.length ?? 0)}
+                sub={activeEndpoint?.name}
+                onClick={() => onNavigate?.('resources')}
+              />
+              <StatCard
+                icon={<Server className="h-5 w-5 text-emerald-400" />}
+                label={t.dashboard.nodesOnline}
+                value={`${onlineNodes} / ${nodesQ.data?.length ?? 0}`}
+                sub={`Control Plane Nodes`}
+                onClick={() => onNavigate?.('nodes')}
+              />
+              <StatCard
+                icon={<Activity className="h-5 w-5 text-amber-400" />}
+                label="Jobs"
+                value={String(jobsQ.data?.length ?? 0)}
+                onClick={() => onNavigate?.('projects')}
+              />
+            </div>
+          )}
           <div className="seaport-card space-y-3 p-5 text-xs">
             <div className="font-semibold text-slate-100">Kubernetes Namespaces ({activeEndpoint?.name})</div>
             {k8sNsQ.data?.k8s_error && (
@@ -311,42 +334,52 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-            <StatCard
-              icon={<Layers className="h-5 w-5 text-cyan-400" />}
-              label={t.dashboard.stacksCount}
-              value={String(totalStacks)}
-              sub={`${managedStacks.length} File-First • ${unmanagedStacks.length} External`}
-            />
-            <StatCard
-              icon={<Box className="h-5 w-5 text-indigo-400" />}
-              label={t.dashboard.containersCount}
-              value={String(containers.length)}
-              sub={`${runningCtrs} running • ${stoppedCtrs} stopped`}
-              progressPct={containers.length > 0 ? containerHealthPct : undefined}
-            />
-            <StatCard
-              icon={<Package className="h-5 w-5 text-sky-400" />}
-              label={t.dashboard.imagesCount}
-              value={String(imgQ.data?.items?.length ?? 0)}
-            />
-            <StatCard
-              icon={<HardDrive className="h-5 w-5 text-purple-400" />}
-              label={t.dashboard.volumesCount}
-              value={String(volQ.data?.items?.length ?? 0)}
-            />
-            <StatCard
-              icon={<Network className="h-5 w-5 text-teal-400" />}
-              label={t.dashboard.networksCount}
-              value={String(netQ.data?.items?.length ?? 0)}
-            />
-            <StatCard
-              icon={<Server className="h-5 w-5 text-emerald-400" />}
-              label={t.dashboard.nodesOnline}
-              value={`${onlineNodes} / ${nodesQ.data?.length ?? 0}`}
-              sub={`Jobs: ${jobsQ.data?.length ?? 0}`}
-            />
-          </div>
+          {stacksQ.isLoading || ctrQ.isLoading ? (
+            <StatCardsSkeleton count={6} />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+              <StatCard
+                icon={<Layers className="h-5 w-5 text-cyan-400" />}
+                label={t.dashboard.stacksCount}
+                value={String(totalStacks)}
+                sub={`${managedStacks.length} File-First • ${unmanagedStacks.length} External`}
+                onClick={() => onNavigate?.('stacks')}
+              />
+              <StatCard
+                icon={<Box className="h-5 w-5 text-indigo-400" />}
+                label={t.dashboard.containersCount}
+                value={String(containers.length)}
+                sub={`${runningCtrs} running • ${stoppedCtrs} stopped`}
+                progressPct={containers.length > 0 ? containerHealthPct : undefined}
+                onClick={() => onNavigate?.('resources')}
+              />
+              <StatCard
+                icon={<Package className="h-5 w-5 text-sky-400" />}
+                label={t.dashboard.imagesCount}
+                value={String(imgQ.data?.items?.length ?? 0)}
+                onClick={() => onNavigate?.('resources')}
+              />
+              <StatCard
+                icon={<HardDrive className="h-5 w-5 text-purple-400" />}
+                label={t.dashboard.volumesCount}
+                value={String(volQ.data?.items?.length ?? 0)}
+                onClick={() => onNavigate?.('resources')}
+              />
+              <StatCard
+                icon={<Network className="h-5 w-5 text-teal-400" />}
+                label={t.dashboard.networksCount}
+                value={String(netQ.data?.items?.length ?? 0)}
+                onClick={() => onNavigate?.('resources')}
+              />
+              <StatCard
+                icon={<Server className="h-5 w-5 text-emerald-400" />}
+                label={t.dashboard.nodesOnline}
+                value={`${onlineNodes} / ${nodesQ.data?.length ?? 0}`}
+                sub={`Jobs: ${jobsQ.data?.length ?? 0}`}
+                onClick={() => onNavigate?.('nodes')}
+              />
+            </div>
+          )}
 
           <div className="seaport-card p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -371,15 +404,13 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
               </div>
             </div>
 
-            {msg && <div className="mt-3 rounded-lg bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">{msg}</div>}
-
             <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
               <div className="lg:col-span-8">
                 <div className="mb-2 text-xs font-semibold uppercase text-slate-400">
                   Live Environment Compose / Swarm / Portainer Stacks ({discoveredStacks.length})
                 </div>
                 {discoveredStacks.length === 0 ? (
-                  <div className="text-xs text-slate-500">No external CLI Compose stacks detected on this environment.</div>
+                  <div className="text-xs text-slate-400">No external CLI Compose stacks detected on this environment.</div>
                 ) : (
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {discoveredStacks.map((ds) => (
@@ -399,7 +430,7 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
                               {ds.status}
                             </span>
                           </div>
-                          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400 tabular-nums">
                             {ds.running_count}/{ds.container_count} containers • {ds.source}
                             {ds.disk_path ? ` • ${ds.disk_path}` : ''}
                           </div>
@@ -430,14 +461,14 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
               <div className="lg:col-span-4">
                 <div className="mb-2 text-xs font-semibold uppercase text-slate-400">Disk Stacks (/opt/stacks)</div>
                 {(discoverQ.data?.disk_stacks || []).length === 0 ? (
-                  <div className="text-xs text-slate-500">No unmanaged stacks found on disk.</div>
+                  <div className="text-xs text-slate-400">No unmanaged stacks found on disk.</div>
                 ) : (
                   <div className="space-y-2">
                     {(discoverQ.data?.disk_stacks || []).map((ds) => (
                       <div key={ds.disk_path} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs">
                         <div className="min-w-0">
                           <div className="truncate font-medium text-slate-200">{ds.project_slug}/{ds.stack_name}</div>
-                          <div className="truncate font-mono text-[10px] text-slate-500">{ds.disk_path}</div>
+                          <div className="truncate font-mono text-[10px] text-slate-400">{ds.disk_path}</div>
                         </div>
                         <button
                           type="button"
@@ -510,7 +541,7 @@ export function DashboardPage({ orgId, envId, projectSlug, activeEndpoint = null
               )}
             </div>
           ) : (
-            <div className="text-xs text-slate-500">Click "Scan Fleet Drift" to verify File-First disk manifests across all managed stacks.</div>
+            <div className="text-xs text-slate-400">Click "Scan Fleet Drift" to verify File-First disk manifests across all managed stacks.</div>
           )}
         </div>
 
@@ -551,15 +582,21 @@ function StatCard({
   value,
   sub,
   progressPct,
+  onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   value: string;
   sub?: string;
   progressPct?: number;
+  onClick?: () => void;
 }) {
+  const Tag = onClick ? 'button' : 'div';
   return (
-    <div className="seaport-card flex flex-col justify-between gap-2.5 p-4">
+    <Tag
+      {...(onClick ? { type: 'button' as const, onClick } : {})}
+      className={`seaport-card flex flex-col justify-between gap-2.5 p-4 text-left ${onClick ? 'seaport-card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60' : ''}`}
+    >
       <div className="flex items-center gap-3.5">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-700/70 bg-slate-800/80">{icon}</div>
         <div className="min-w-0">
@@ -576,6 +613,6 @@ function StatCard({
           />
         </div>
       )}
-    </div>
+    </Tag>
   );
 }

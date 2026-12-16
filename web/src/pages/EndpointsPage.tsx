@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  ArrowDown,
   ArrowDownUp,
   ArrowRight,
+  ArrowUp,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -18,6 +20,7 @@ import {
   Lock,
   Plug,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Server,
@@ -41,6 +44,10 @@ import {
 } from '../api/client';
 import { PlatformBadgeIcon } from '../components/PlatformIcons';
 import { copyToClipboard } from '../api/clipboard';
+import { useConfirm } from '../components/ConfirmDialog';
+import { TableRowsSkeleton } from '../components/Skeleton';
+import { useToast } from '../components/ToastProvider';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -244,10 +251,13 @@ function buildLocalWizardCommands(
 
 export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelectEndpoint, onOpenResources }: Props) {
   const { t } = useI18n();
+  const toast = useToast();
+  const confirm = useConfirm();
   const [subTab, setSubTab] = useState<SubTab>('environments');
 
   // Table filter & sort state
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [groupFilter, setGroupFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'native' | 'portainer'>('all');
   const [sortBy, setSortBy] = useState<SortField>('name');
@@ -258,9 +268,9 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
   const [deleteOnPortainer, setDeleteOnPortainer] = useState(false);
 
   // Feedback & inspector
-  const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [inspectedEndpoint, setInspectedEndpoint] = useState<EndpointItem | null>(null);
   const [pingingId, setPingingId] = useState('');
+  const [pingingAll, setPingingAll] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
   // Modals: Edit & Manage Access
@@ -333,8 +343,18 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
     setAccessEp(null);
     setWizCreatedList([]);
     setPreviewJoinToken('');
-    setBanner(null);
   }, [orgId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setEditingEp(null);
+        setAccessEp(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -346,11 +366,11 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
 
   // Queries
   const endpointsQ = useQuery({
-    queryKey: ['endpoints', orgId, search, groupFilter, sourceFilter, sortBy, sortDir],
+    queryKey: ['endpoints', orgId, debouncedSearch, groupFilter, sourceFilter, sortBy, sortDir],
     queryFn: () => {
       const qs = new URLSearchParams({
         org_id: orgId,
-        search,
+        search: debouncedSearch,
         group_id: groupFilter,
         source: sourceFilter === 'all' ? '' : sourceFilter,
         sort_by: sortBy,
@@ -449,7 +469,15 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
 
   async function handleBulkRemove() {
     if (selectedIds.length === 0) return;
-    if (!window.confirm(`Remove ${selectedIds.length} selected environment(s)?`)) return;
+    const ok = await confirm({
+      title: `Remove ${selectedIds.length} selected environment(s)?`,
+      description: deleteOnPortainer
+        ? 'Removes the selected endpoints from Compose Seaport and the linked Portainer.io server.'
+        : 'Removes the selected environment registrations from Compose Seaport.',
+      confirmLabel: 'Remove Environments',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       const res = await apiFetch<{ deleted: number }>('/api/v1/endpoints/bulk-delete', {
         method: 'POST',
@@ -467,13 +495,13 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       }
       setSelectedIds([]);
       setDeleteOnPortainer(false);
-      setBanner({ kind: 'ok', text: `Removed ${res.deleted} environment(s).` });
+      toast.success(`Removed ${res.deleted} environment(s).`);
       void endpointsQ.refetch();
       void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -487,13 +515,31 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       if (activeEndpointId === ep.id) {
         onSelectEndpoint(refreshed);
       }
-      setBanner({ kind: 'ok', text: `Checked "${refreshed.name}": status=${refreshed.status}` });
+      toast.success(`Checked "${refreshed.name}": status=${refreshed.status}`);
       void endpointsQ.refetch();
       void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setPingingId('');
+    }
+  }
+
+  async function handlePingAll() {
+    setPingingAll(true);
+    try {
+      const qs = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+      const res = await apiFetch<{ total: number; online: number; offline: number; items: EndpointItem[] }>(
+        `/api/v1/endpoints/ping-all${qs}`,
+        { method: 'POST' }
+      );
+      toast.success(`Pinged ${res.total} endpoints: ${res.online} online, ${res.offline} offline.`);
+      void endpointsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPingingAll(false);
     }
   }
 
@@ -508,24 +554,18 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
         }
       );
       if (sum.connections_scanned === 0) {
-        setBanner({ kind: 'err', text: 'No Portainer.io server linked yet. Link one via Quick Setup Wizard -> Portainer.io Sync or Portainer Bridge.' });
+        toast.warning('No Portainer.io server linked yet. Link one via Quick Setup Wizard -> Portainer.io Sync or Portainer Bridge.');
       } else if (sum.errors && sum.errors.length > 0) {
-        setBanner({
-          kind: 'err',
-          text: `Synced ${sum.endpoints_synced} environments (${sum.groups_synced} groups, ${sum.tags_synced} tags) with warnings: ${sum.errors.join('; ')}`,
-        });
+        toast.warning(`Synced ${sum.endpoints_synced} environments (${sum.groups_synced} groups, ${sum.tags_synced} tags) with warnings: ${sum.errors.join('; ')}`);
       } else {
-        setBanner({
-          kind: 'ok',
-          text: `Synced ${sum.endpoints_synced} environments, ${sum.groups_synced} groups, and ${sum.tags_synced} tags from Portainer.io.`,
-        });
+        toast.success(`Synced ${sum.endpoints_synced} environments, ${sum.groups_synced} groups, and ${sum.tags_synced} tags from Portainer.io.`);
       }
       void endpointsQ.refetch();
       void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
     }
@@ -569,13 +609,13 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       if (inspectedEndpoint?.id === updated.id) setInspectedEndpoint(updated);
       if (activeEndpointId === updated.id) onSelectEndpoint(updated);
       setEditingEp(null);
-      setBanner({ kind: 'ok', text: `Updated environment "${updated.name}".` });
+      toast.success(`Updated environment "${updated.name}".`);
       void endpointsQ.refetch();
       void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -585,7 +625,7 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       const cur = await apiFetch<EndpointAccessItem[]>(`/api/v1/endpoints/${ep.id}/access`);
       setAccessDraft(cur.map((c) => ({ user_id: c.user_id, role: c.role })));
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
       setAccessEp(null);
     }
   }
@@ -598,10 +638,10 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
         body: JSON.stringify({ policies: accessDraft }),
       });
       setAccessEp(null);
-      setBanner({ kind: 'ok', text: `Access policies updated for "${accessEp.name}".` });
+      toast.success(`Access policies updated for "${accessEp.name}".`);
       void endpointsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -639,9 +679,9 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
         }),
       });
       setPreviewJoinToken(res.token);
-      setBanner({ kind: 'ok', text: 'One-time Join Token generated directly in command block.' });
+      toast.success('One-time Join Token generated directly in command block.');
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setMintingToken(false);
     }
@@ -701,13 +741,13 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       setWizPublicURL('');
       setPreviewJoinToken('');
       setWizAccessDraft([]);
-      setBanner({ kind: 'ok', text: `Environment "${res.endpoint.name}" registered (${res.endpoint.status}).` });
+      toast.success(`Environment "${res.endpoint.name}" registered (${res.endpoint.status}).`);
       void endpointsQ.refetch();
       void qc.invalidateQueries({ queryKey: ['endpoints_sidebar'] });
       void groupsQ.refetch();
       void tagsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -729,7 +769,7 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       await portainerQ.refetch();
       await handleSyncPortainer(conn.id);
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -742,9 +782,10 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
       });
       setNewGroupName('');
       setNewGroupDesc('');
+      toast.success('Endpoint group created.');
       void groupsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -756,9 +797,10 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
         body: JSON.stringify({ org_id: orgId, name: newTagName }),
       });
       setNewTagName('');
+      toast.success('Endpoint tag created.');
       void tagsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -774,11 +816,11 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
         }),
       });
       setEditingGroupId('');
-      setBanner({ kind: 'ok', text: `Updated group "${editGroupName.trim()}".` });
+      toast.success(`Updated group "${editGroupName.trim()}".`);
       void groupsQ.refetch();
       void endpointsQ.refetch();
     } catch (err) {
-      setBanner({ kind: 'err', text: String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -786,7 +828,7 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
     if (!txt) return;
     const ok = await copyToClipboard(txt);
     if (!ok) {
-      setBanner({ kind: 'err', text: 'Clipboard copy failed — copy the command manually.' });
+      toast.error('Clipboard copy failed — copy the command manually.');
       return;
     }
     if (cardId) {
@@ -849,21 +891,6 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
         </div>
       </div>
 
-      {banner && (
-        <div
-          className={`flex items-center justify-between rounded-lg border px-4 py-2.5 text-xs ${
-            banner.kind === 'ok'
-              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-              : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
-          }`}
-        >
-          <span>{banner.text}</span>
-          <button type="button" onClick={() => setBanner(null)} className="text-slate-400 hover:text-slate-200">
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* ==================== TAB 1: ENVIRONMENTS (/endpoints) ==================== */}
       {subTab === 'environments' && (
         <div className="space-y-4">
@@ -897,9 +924,10 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
                   <input
-                    className="seaport-input w-56 py-1.5 pl-8 text-xs"
+                    data-seaport-search
+                    className="seaport-input w-56 py-1.5 pl-8 pr-7 text-xs"
                     placeholder={t.endpoints.searchPlaceholder}
                     value={search}
                     onChange={(e) => {
@@ -907,7 +935,30 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                       setPageIdx(0);
                     }}
                   />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch('');
+                        setPageIdx(0);
+                      }}
+                      className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                      aria-label="Clear search"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
+
+                <button
+                  type="button"
+                  disabled={pingingAll}
+                  onClick={() => void handlePingAll()}
+                  className="seaport-btn-secondary py-1.5 text-xs disabled:opacity-50"
+                >
+                  <Radio className={`h-3.5 w-3.5 text-emerald-400 ${pingingAll ? 'animate-pulse' : ''}`} />
+                  {pingingAll ? 'Pinging...' : 'Ping All'}
+                </button>
 
                 <button
                   type="button"
@@ -997,6 +1048,9 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
 
             {/* Environments Table */}
             <div className="overflow-x-auto">
+              {endpointsQ.isLoading ? (
+                <TableRowsSkeleton rows={6} cols={6} />
+              ) : (
               <table className="w-full text-left text-xs">
                 <thead className="border-y border-slate-800 bg-slate-950/60 text-slate-400">
                   <tr>
@@ -1010,29 +1064,29 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                         onChange={toggleSelectAll}
                       />
                     </th>
-                    <th className="py-2.5">
+                    <th className="py-2.5" aria-sort={sortBy === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <button type="button" onClick={() => toggleSort('name')} className="flex items-center gap-1 hover:text-slate-200">
-                        Name <ArrowDownUp className="h-3 w-3" />
+                        Name {sortBy === 'name' ? (sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-cyan-400" /> : <ArrowDown className="h-3 w-3 text-cyan-400" />) : <ArrowDownUp className="h-3 w-3 opacity-50" />}
                       </button>
                     </th>
-                    <th>
+                    <th aria-sort={sortBy === 'type' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <button type="button" onClick={() => toggleSort('type')} className="flex items-center gap-1 hover:text-slate-200">
-                        Type <ArrowDownUp className="h-3 w-3" />
+                        Type {sortBy === 'type' ? (sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-cyan-400" /> : <ArrowDown className="h-3 w-3 text-cyan-400" />) : <ArrowDownUp className="h-3 w-3 opacity-50" />}
                       </button>
                     </th>
-                    <th>
+                    <th aria-sort={sortBy === 'url' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <button type="button" onClick={() => toggleSort('url')} className="flex items-center gap-1 hover:text-slate-200">
-                        URL <ArrowDownUp className="h-3 w-3" />
+                        URL {sortBy === 'url' ? (sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-cyan-400" /> : <ArrowDown className="h-3 w-3 text-cyan-400" />) : <ArrowDownUp className="h-3 w-3 opacity-50" />}
                       </button>
                     </th>
-                    <th>
+                    <th aria-sort={sortBy === 'group_name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <button type="button" onClick={() => toggleSort('group_name')} className="flex items-center gap-1 hover:text-slate-200">
-                        Group Name <ArrowDownUp className="h-3 w-3" />
+                        Group Name {sortBy === 'group_name' ? (sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-cyan-400" /> : <ArrowDown className="h-3 w-3 text-cyan-400" />) : <ArrowDownUp className="h-3 w-3 opacity-50" />}
                       </button>
                     </th>
-                    <th>
+                    <th aria-sort={sortBy === 'status' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <button type="button" onClick={() => toggleSort('status')} className="flex items-center gap-1 hover:text-slate-200">
-                        Status <ArrowDownUp className="h-3 w-3" />
+                        Status {sortBy === 'status' ? (sortDir === 'asc' ? <ArrowUp className="h-3 w-3 text-cyan-400" /> : <ArrowDown className="h-3 w-3 text-cyan-400" />) : <ArrowDownUp className="h-3 w-3 opacity-50" />}
                       </button>
                     </th>
                     <th className="text-right">Actions</th>
@@ -1177,9 +1231,8 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                   )}
                 </tbody>
               </table>
+              )}
             </div>
-
-            {/* Pagination Footer */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
               <div>
                 Showing {paginatedEndpoints.length} of {allEndpoints.length} environment(s)
@@ -2137,13 +2190,20 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                             <button
                               type="button"
                               onClick={async () => {
-                                if (!window.confirm(`Delete group "${g.name}"?`)) return;
+                                const ok = await confirm({
+                                  title: `Delete group "${g.name}"?`,
+                                  description: 'Environments inside this group will fall back to Unassigned.',
+                                  confirmLabel: 'Delete Group',
+                                  tone: 'danger',
+                                });
+                                if (!ok) return;
                                 try {
                                   await apiFetch(`/api/v1/endpoint-groups/${encodeURIComponent(g.id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+                                  toast.success(`Deleted group "${g.name}".`);
                                   void groupsQ.refetch();
                                   void endpointsQ.refetch();
                                 } catch (err) {
-                                  setBanner({ kind: 'err', text: String(err) });
+                                  toast.error(err instanceof Error ? err.message : String(err));
                                 }
                               }}
                               className="text-rose-400 hover:text-rose-300"
@@ -2206,13 +2266,20 @@ export function EndpointsPage({ orgId, activeEndpointId, publicURL = '', onSelec
                       <button
                         type="button"
                         onClick={async () => {
-                          if (!window.confirm(`Delete tag "#${tg.name}"?`)) return;
+                          const ok = await confirm({
+                            title: `Delete tag "#${tg.name}"?`,
+                            description: 'This tag will be detached from all tagged environments.',
+                            confirmLabel: 'Delete Tag',
+                            tone: 'danger',
+                          });
+                          if (!ok) return;
                           try {
                             await apiFetch(`/api/v1/endpoint-tags/${encodeURIComponent(tg.id)}?org_id=${encodeURIComponent(orgId)}`, { method: 'DELETE' });
+                            toast.success(`Deleted tag "#${tg.name}".`);
                             void tagsQ.refetch();
                             void endpointsQ.refetch();
                           } catch (err) {
-                            setBanner({ kind: 'err', text: String(err) });
+                            toast.error(err instanceof Error ? err.message : String(err));
                           }
                         }}
                         className="text-rose-400 hover:text-rose-300"

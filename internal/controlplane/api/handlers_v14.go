@@ -103,6 +103,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, claims
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	_ = s.Auth.RBAC.Reload(r.Context())
 	orgID := s.resolveDefaultOrgIDForClaims(r, claims)
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),

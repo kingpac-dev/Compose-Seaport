@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import '@xyflow/react/dist/style.css';
 import {
   Background,
   Controls,
@@ -156,8 +157,14 @@ export function TopologyGraph({ graph, height = '380px' }: TopologyGraphProps) {
           fitView
         >
           <Background color="#1e293b" gap={18} />
-          <Controls />
-          <MiniMap pannable zoomable />
+          <Controls className="!rounded-lg !border !border-slate-700 !bg-slate-900/95 !shadow-lg [&>button]:!border-slate-800 [&>button]:!bg-slate-900 [&>button]:!fill-slate-300 [&>button:hover]:!bg-slate-800" />
+          <MiniMap
+            pannable
+            zoomable
+            className="!rounded-lg !border !border-slate-700 !bg-slate-900/90"
+            maskColor="rgba(2, 6, 23, 0.75)"
+            nodeColor="#0ea5e9"
+          />
         </ReactFlow>
       </div>
     </div>
