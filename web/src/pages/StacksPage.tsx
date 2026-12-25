@@ -1048,7 +1048,15 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
                         {buildConfig.gitops_updates ? ' · GitOps' : ''}
                       </span>
                     )}
-                    {buildConfig && buildConfig.build_method !== 'git_repository' && (
+                    {activeStack.preview_pr ? (
+                      <span
+                        title={isTH ? 'Stack ชั่วคราวของ Pull Request: ไม่ได้รับ Vault secrets และจะถูกลบเมื่อปิด Pull Request' : 'Temporary stack of a pull request: it gets no Vault secrets and is removed when the pull request closes'}
+                        className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300"
+                      >
+                        PR #{activeStack.preview_pr} preview
+                      </span>
+                    ) : null}
+                    {buildConfig && buildConfig.build_method !== 'git_repository' && buildConfig.build_method !== 'pr_preview' && (
                       <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2 py-0.5 text-[10px] text-slate-300">
                         {buildConfig.build_method.replace('_', ' ')}
                       </span>
@@ -1155,7 +1163,16 @@ export function StacksPage({ orgId = '', envId, projectSlug, activeEndpoint = nu
                   <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/60 p-1">
                     <button type="button" onClick={() => void handleAction('pull')} className="seaport-btn-secondary py-1.5 text-xs"><Download className="h-3.5 w-3.5" /> {t.stacks.pull}</button>
                     <button type="button" onClick={() => void handleAction('restart')} className="seaport-btn-secondary py-1.5 text-xs"><RotateCw className="h-3.5 w-3.5" /> Restart</button>
-                    <button type="button" onClick={() => void handleAction('rollout')} className="seaport-btn-secondary py-1.5 text-xs"><Rocket className="h-3.5 w-3.5" /> Rollout</button>
+                    <button
+                      type="button"
+                      onClick={() => void handleAction('rollout')}
+                      className="seaport-btn-secondary py-1.5 text-xs"
+                      title={isTH
+                        ? 'เปลี่ยน container ที่อยู่หลัง Proxy Route ของ Stack นี้โดยไม่ตัดทราฟฟิก ต้องมี Proxy Route ก่อน หากไม่มีให้ใช้ Pull แล้ว Up'
+                        : "Replaces the container behind this stack's proxy route without interrupting traffic. Needs a proxy route; without one use Pull and Up."}
+                    >
+                      <Rocket className="h-3.5 w-3.5" /> Rollout
+                    </button>
                     <button type="button" onClick={() => void handleAction('up')} className="seaport-btn-primary py-1.5 text-xs"><Play className="h-3.5 w-3.5" /> {t.stacks.up}</button>
                     <button type="button" onClick={() => void handleAction('down')} className="seaport-btn-danger py-1.5 text-xs"><Square className="h-3.5 w-3.5" /> {t.stacks.down}</button>
                   </div>

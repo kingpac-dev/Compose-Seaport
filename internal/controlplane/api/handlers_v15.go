@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/kingpac-dev/compose-seaport/internal/agent/hostops"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
@@ -239,87 +238,4 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request, claims *
 		DiffText: fmt.Sprintf("retried_from=%s type=%s", j.ID, j.JobType),
 	})
 	writeJSON(w, http.StatusCreated, retried)
-}
-
-func (s *Server) handleBackupRestorePlan(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
-	runID := r.PathValue("id")
-	var stackID, stackName, diskPath, snapshotID, s3Endpoint, s3Bucket, dbType, dbService, status string
-	err := s.Store.QueryRow(r.Context(),
-		`SELECT bc.stack_id, st.name, st.disk_path, br.snapshot_id, bc.s3_endpoint, bc.s3_bucket, bc.db_type, bc.db_service, br.status
-		 FROM backup_runs br
-		 JOIN backup_configs bc ON bc.id = br.config_id
-		 JOIN stacks st ON st.id = bc.stack_id
-		 WHERE br.id = ?`,
-		runID,
-	).Scan(&stackID, &stackName, &diskPath, &snapshotID, &s3Endpoint, &s3Bucket, &dbType, &dbService, &status)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			writeError(w, http.StatusNotFound, "backup run not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	ok, _, err := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, stackID, "read")
-	if err != nil || !ok {
-		writeError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	snapRef := strings.TrimSpace(snapshotID)
-	if snapRef == "" {
-		snapRef = "latest"
-	}
-	repoURL := "s3:" + strings.TrimRight(s3Endpoint, "/") + "/" + strings.TrimPrefix(s3Bucket, "/")
-	if strings.TrimSpace(s3Endpoint) == "" {
-		repoURL = "s3:" + strings.TrimPrefix(s3Bucket, "/")
-	}
-	safeTargetDir := "/tmp/seaport-restore-" + stackName
-	if len(runID) >= 8 {
-		safeTargetDir += "-" + runID[:8]
-	}
-	resticCmd := fmt.Sprintf("restic -r %s restore %s --target %s", repoURL, snapRef, safeTargetDir)
-
-	var dbRestoreCmd string
-	switch dbType {
-	case "postgres":
-		svc := dbService
-		if svc == "" {
-			svc = "<postgres-container>"
-		}
-		dbRestoreCmd = fmt.Sprintf("docker exec -i %s pg_restore -U seaport -d app --clean --if-exists < %s/db.dump", svc, safeTargetDir)
-	case "mariadb":
-		svc := dbService
-		if svc == "" {
-			svc = "<mariadb-container>"
-		}
-		dbRestoreCmd = fmt.Sprintf("docker exec -i %s mariadb -u root -p\"$MARIADB_ROOT_PASSWORD\" < %s/db.sql", svc, safeTargetDir)
-	case "mongodb":
-		svc := dbService
-		if svc == "" {
-			svc = "<mongo-container>"
-		}
-		dbRestoreCmd = fmt.Sprintf("docker exec -i %s mongorestore --archive --gzip --drop < %s/db.archive.gz", svc, safeTargetDir)
-	default:
-		dbRestoreCmd = fmt.Sprintf("# Files-only backup: inspect restored Compose files under %s before copying to %s", safeTargetDir, diskPath)
-	}
-	verifyCmd := fmt.Sprintf("restic -r %s snapshots %s && ls -la %s", repoURL, snapRef, safeTargetDir)
-	if diskPath == "" {
-		diskPath = s.Cfg.StacksDir
-	}
-	_ = hostops.BuildResticBackupArgs // ensure compile-time link to hostops backup conventions
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"run_id":             runID,
-		"stack_id":           stackID,
-		"stack_name":         stackName,
-		"snapshot_id":        snapRef,
-		"status":             status,
-		"db_type":            dbType,
-		"db_service":         dbService,
-		"restore_target_dir": safeTargetDir,
-		"restic_restore_cmd": resticCmd,
-		"db_restore_cmd":     dbRestoreCmd,
-		"verify_cmd":         verifyCmd,
-		"note":               "Restore always stages files to an isolated /tmp directory first so existing bind mounts are never overwritten automatically.",
-	})
 }

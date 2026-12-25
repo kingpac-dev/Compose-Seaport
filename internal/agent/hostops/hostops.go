@@ -1,10 +1,8 @@
 package hostops
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -153,33 +151,6 @@ func BuildLogicalDumpCommand(spec LogicalDumpSpec) (bin string, args []string, e
 	default:
 		return "", nil, fmt.Errorf("unsupported logical dump db_type %q", spec.DBType)
 	}
-}
-
-// RunLogicalDump executes a logical database dump and writes it atomically to OutputPath.
-func RunLogicalDump(ctx context.Context, spec LogicalDumpSpec) (int64, error) {
-	bin, args, err := BuildLogicalDumpCommand(spec)
-	if err != nil {
-		return 0, err
-	}
-	if err := os.MkdirAll(filepath.Dir(spec.OutputPath), 0o750); err != nil {
-		return 0, err
-	}
-	outFile, err := os.OpenFile(spec.OutputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdout = outFile
-	if err := cmd.Run(); err != nil {
-		_ = outFile.Close()
-		return 0, fmt.Errorf("logical dump failed: %w", err)
-	}
-	info, _ := outFile.Stat()
-	_ = outFile.Close()
-	if info != nil {
-		return info.Size(), nil
-	}
-	return 0, nil
 }
 
 // BuildResticBackupArgs returns safe argv slices for Restic S3/Rclone snapshot & restore.

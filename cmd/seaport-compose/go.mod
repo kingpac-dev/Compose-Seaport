@@ -1,6 +1,6 @@
 module github.com/kingpac-dev/compose-seaport/cmd/seaport-compose
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/compose-spec/compose-go/v2 v2.15.0

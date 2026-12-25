@@ -11,7 +11,8 @@ export type BuildMethod = 'web_editor' | 'upload' | 'git_repository' | 'custom_t
 
 export interface StackBuildConfig {
   stack_id: string;
-  build_method: BuildMethod;
+  /** 'pr_preview' marks a stack created by Compose Seaport for a pull request; it cannot be chosen in this panel. */
+  build_method: BuildMethod | 'pr_preview';
   repo_url?: string;
   reference?: string;
   compose_path?: string;

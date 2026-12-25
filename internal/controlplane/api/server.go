@@ -251,6 +251,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/backups/runs", s.requireAuth(s.handleListBackupRuns))
 	s.mux.HandleFunc("GET /api/v1/backups/runs/{id}/restore-plan", s.requireAuth(s.handleBackupRestorePlan))
 	s.mux.HandleFunc("POST /api/v1/backups/configs", s.requireAuth(s.handleCreateBackupConfig))
+	s.mux.HandleFunc("PUT /api/v1/backups/configs/{id}/credentials", s.requireAuth(s.handleUpdateBackupCredentials))
 	s.mux.HandleFunc("DELETE /api/v1/backups/configs/{id}", s.requireAuth(s.handleDeleteBackupConfig))
 	s.mux.HandleFunc("POST /api/v1/backups/{id}/run", s.requireAuth(s.handleRunBackup))
 

@@ -28,6 +28,15 @@ type DeployOptions struct {
 	RemoveOrphans  bool              `json:"remove_orphans"`
 	ScaleOverrides map[string]int    `json:"scale_overrides,omitempty"`
 	ExtraEnv       map[string]string `json:"extra_env,omitempty"`
+	// IsolateEnv runs docker compose with only the allowlisted host variables (pull request previews).
+	IsolateEnv bool `json:"isolate_env,omitempty"`
+	// ProjectOnly makes Down address the project by name alone, using container labels instead of stack files.
+	ProjectOnly bool `json:"project_only,omitempty"`
+	// Services limits Up to the named services; NoDeps and NoRecreate map to the flags of the same name.
+	// A rollout uses them to start a second container of one service while the first keeps serving.
+	Services   []string `json:"services,omitempty"`
+	NoDeps     bool     `json:"no_deps,omitempty"`
+	NoRecreate bool     `json:"no_recreate,omitempty"`
 }
 
 // ComposeDeployer isolates Compose v5 / compose-go execution from the main Agent process.
@@ -84,6 +93,8 @@ func (d *SubprocessDeployer) call(ctx context.Context, method string, opts Deplo
 
 	// Zero sh -c: invoke binary directly via exec.CommandContext.
 	cmd := exec.CommandContext(ctx, bin)
+	// The runner hands its environment to docker compose, which resolves ${VAR} in stack files from it.
+	cmd.Env = security.ScrubControlPlaneEnv(os.Environ())
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("open runner stdin: %w", err)

@@ -13,8 +13,6 @@ import (
 	"strings"
 
 	"github.com/kingpac-dev/compose-seaport/internal/agent/composeclient"
-	"github.com/kingpac-dev/compose-seaport/internal/agent/proxy"
-	"github.com/kingpac-dev/compose-seaport/internal/agent/rollout"
 	"github.com/kingpac-dev/compose-seaport/internal/builder/pipeline"
 	"github.com/kingpac-dev/compose-seaport/internal/builder/scanner"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/auth"
@@ -36,7 +34,11 @@ func (s *Server) ExecuteJob(ctx context.Context, job *queue.Job) error {
 		return s.executeBackupJob(ctx, job)
 	case "build_image":
 		return s.executeBuildJob(ctx, job)
-	case "gitops_deploy", "gitops_deploy_preview", "gitops_cleanup_preview":
+	case "gitops_deploy_preview":
+		return s.executePreviewDeployJob(ctx, job)
+	case "gitops_cleanup_preview":
+		return s.executePreviewCleanupJob(ctx, job)
+	case "gitops_deploy":
 		return s.executeGitOpsJob(ctx, job)
 	default:
 		return s.executeStackJob(ctx, job)
@@ -67,6 +69,8 @@ func (s *Server) executeStackJob(ctx context.Context, job *queue.Job) error {
 		StackDir:    st.DiskPath,
 		ProjectName: st.Name,
 		ExtraEnv:    extraEnv,
+		// A pull request preview runs unreviewed code, so it only sees the host variables the docker CLI needs.
+		IsolateEnv: s.previewLink(ctx, st.ID) != nil,
 	}
 
 	depID := db.NewID()
@@ -85,21 +89,8 @@ func (s *Server) executeStackJob(ctx context.Context, job *queue.Job) error {
 
 	switch p.Action {
 	case "rollout":
-		broker.Publish("system", fmt.Sprintf("Starting zero-downtime pre-flight & rolling deployment for %s on %s", st.Name, st.NodeID))
-		var readOut struct {
-			Files types.StackFiles `json:"files"`
-		}
-		if rerr := s.callAgent(ctx, st.NodeID, "fs.read_stack", map[string]string{"project": st.ProjectSlug, "stack": st.Name}, &readOut); rerr == nil && readOut.Files.ComposeYAML != "" {
-			if issues, verr := rollout.ValidateStaticYAMLPreFlight(readOut.Files.ComposeYAML); verr == nil {
-				for _, iss := range issues {
-					sink(fmt.Sprintf("[pre-flight %s] service=%s %s: %s", strings.ToUpper(iss.Severity), iss.Service, iss.Field, iss.Message))
-				}
-			}
-		}
-		execErr = s.runComposeAction(ctx, st.NodeID, "pull", opts, false, sink)
-		if execErr == nil {
-			execErr = s.runComposeAction(ctx, st.NodeID, "up", opts, false, sink)
-		}
+		broker.Publish("system", fmt.Sprintf("Starting zero-downtime rollout of %s on %s", st.Name, st.NodeID))
+		execErr = s.executeRollout(ctx, st, opts, sink)
 		if execErr == nil {
 			st.Status = "running"
 			_ = s.Store.UpsertStack(ctx, st)
@@ -283,9 +274,7 @@ func (s *Server) executeGitOpsJob(ctx context.Context, job *queue.Job) error {
 		broker.Publish("stdout", line)
 	}
 
-	if job.JobType == "gitops_cleanup_preview" {
-		// Tearing down a preview needs no fresh manifests and must work even if the repository is unreachable.
-	} else if synced, syncErr := s.syncStackFromGitIfConfigured(ctx, st, p.CommitSHA, sink); syncErr != nil {
+	if synced, syncErr := s.syncStackFromGitIfConfigured(ctx, st, p.CommitSHA, sink); syncErr != nil {
 		sink("gitops sync error: " + s.Vault.Redactor().Redact(syncErr.Error()))
 		return syncErr
 	} else if !synced && (st.NodeID == "" || st.NodeID == "local-node") && st.DiskPath != "" {
@@ -301,21 +290,11 @@ func (s *Server) executeGitOpsJob(ctx context.Context, job *queue.Job) error {
 		}
 	}
 
-	var execErr error
-	if job.JobType == "gitops_cleanup_preview" {
-		broker.Publish("system", fmt.Sprintf("GitOps cleaning up PR #%d preview for %s", p.PRNumber, st.Name))
-		execErr = s.runComposeAction(ctx, st.NodeID, "down", opts, false, sink)
-		if execErr == nil {
-			st.Status = "stopped"
-			_ = s.Store.UpsertStack(ctx, st)
-		}
-	} else {
-		broker.Publish("system", fmt.Sprintf("GitOps deploying %s (commit %s)", st.Name, p.CommitSHA))
-		execErr = s.runComposeAction(ctx, st.NodeID, "up", opts, false, sink)
-		if execErr == nil {
-			st.Status = "running"
-			_ = s.Store.UpsertStack(ctx, st)
-		}
+	broker.Publish("system", fmt.Sprintf("GitOps deploying %s (commit %s)", st.Name, p.CommitSHA))
+	execErr := s.runComposeAction(ctx, st.NodeID, "up", opts, false, sink)
+	if execErr == nil {
+		st.Status = "running"
+		_ = s.Store.UpsertStack(ctx, st)
 	}
 
 	status := "completed"
@@ -333,15 +312,10 @@ func (s *Server) executeGitOpsJob(ctx context.Context, job *queue.Job) error {
 	return execErr
 }
 
-func (s *Server) syncStackFromGitIfConfigured(ctx context.Context, st *types.Stack, commitHint string, sink func(string)) (bool, error) {
-	if s.GitOps == nil || st == nil {
-		return false, nil
-	}
-	var fetchOpts gitops.FetchOptions
-	var hasConfig bool
+// gitFetchOptionsForStack returns how a stack's repository is fetched, or nil when the stack has no repository.
+func (s *Server) gitFetchOptionsForStack(ctx context.Context, st *types.Stack) (*gitops.FetchOptions, error) {
 	if cfg, encPass, err := s.GitOps.GetStackBuildConfig(ctx, st.ID); err == nil && cfg != nil && cfg.RepoURL != "" {
-		hasConfig = true
-		fetchOpts = gitops.FetchOptions{
+		fetchOpts := &gitops.FetchOptions{
 			RepoURL:         cfg.RepoURL,
 			Reference:       cfg.Reference,
 			ComposePath:     cfg.ComposePath,
@@ -353,24 +327,32 @@ func (s *Server) syncStackFromGitIfConfigured(ctx context.Context, st *types.Sta
 		if cfg.AuthEnabled && encPass != "" && s.Vault != nil {
 			plain, derr := s.Vault.OpenString(encPass)
 			if derr != nil {
-				return false, fmt.Errorf("decrypt git auth credentials: %w", derr)
+				return nil, fmt.Errorf("decrypt git auth credentials: %w", derr)
 			}
 			fetchOpts.AuthPassword = plain
 			s.Vault.Redactor().Add(plain)
 		}
-	} else {
-		var repoURL, branch string
-		if qerr := s.Store.QueryRow(ctx, `SELECT repo_url, branch FROM git_sources WHERE stack_id = ? LIMIT 1`, st.ID).Scan(&repoURL, &branch); qerr == nil && repoURL != "" {
-			hasConfig = true
-			fetchOpts = gitops.FetchOptions{
-				RepoURL:   repoURL,
-				Reference: branch,
-			}
-		}
+		return fetchOpts, nil
 	}
-	if !hasConfig {
+	var repoURL, branch string
+	if qerr := s.Store.QueryRow(ctx, `SELECT repo_url, branch FROM git_sources WHERE stack_id = ? LIMIT 1`, st.ID).Scan(&repoURL, &branch); qerr == nil && repoURL != "" {
+		return &gitops.FetchOptions{RepoURL: repoURL, Reference: branch}, nil
+	}
+	return nil, nil
+}
+
+func (s *Server) syncStackFromGitIfConfigured(ctx context.Context, st *types.Stack, commitHint string, sink func(string)) (bool, error) {
+	if s.GitOps == nil || st == nil {
 		return false, nil
 	}
+	fetchOptsPtr, err := s.gitFetchOptionsForStack(ctx, st)
+	if err != nil {
+		return false, err
+	}
+	if fetchOptsPtr == nil {
+		return false, nil
+	}
+	fetchOpts := *fetchOptsPtr
 	if err := security.ValidateExternalURL(fetchOpts.RepoURL, s.Cfg.AllowPrivateURLs); err != nil {
 		return true, fmt.Errorf("blocked gitops repo_url: %w", err)
 	}
@@ -422,52 +404,12 @@ func (s *Server) syncStackFromGitIfConfigured(ctx context.Context, st *types.Sta
 	return true, nil
 }
 
-func (s *Server) executeBackupJob(ctx context.Context, job *queue.Job) error {
-	var p struct {
-		RunID      string `json:"run_id"`
-		ConfigID   string `json:"config_id"`
-		StackID    string `json:"stack_id"`
-		DBType     string `json:"db_type"`
-		DBService  string `json:"db_service"`
-		S3Endpoint string `json:"s3_endpoint"`
-		S3Bucket   string `json:"s3_bucket"`
-	}
-	_ = json.Unmarshal(job.Payload, &p)
-	st, err := s.Store.GetStack(ctx, p.StackID)
-	if err != nil {
-		_, _ = s.Store.Exec(ctx, `UPDATE backup_runs SET status = 'failed', message = ? WHERE id = ?`, err.Error(), p.RunID)
-		return err
-	}
-	start := db.NowMillis()
-	var res struct {
-		SizeBytes int64  `json:"size_bytes"`
-		Message   string `json:"message"`
-	}
-	err = s.callAgent(ctx, st.NodeID, "backup.run", map[string]string{
-		"stack_dir":   st.DiskPath,
-		"db_type":     p.DBType,
-		"db_service":  p.DBService,
-		"s3_endpoint": p.S3Endpoint,
-		"s3_bucket":   p.S3Bucket,
-	}, &res)
-	dur := db.NowMillis() - start
-	status := "completed"
-	msg := res.Message
-	if err != nil {
-		status = "failed"
-		msg = err.Error()
-	} else if msg == "" {
-		msg = "Backup snapshot executed"
-	}
-	_, _ = s.Store.Exec(ctx,
-		`UPDATE backup_runs SET status = ?, size_bytes = ?, duration_ms = ?, message = ? WHERE id = ?`,
-		status, res.SizeBytes, dur, msg, p.RunID,
-	)
-	return err
-}
-
 func (s *Server) resolveVaultEnv(ctx context.Context, orgID, projID, envID, stackID string) map[string]string {
 	if s.Vault == nil || orgID == "" {
+		return nil
+	}
+	// A pull request preview runs code nobody has reviewed, so it never receives Vault secrets.
+	if s.previewLink(ctx, stackID) != nil {
 		return nil
 	}
 	envMap, err := s.Vault.ResolveScopedEnv(ctx, orgID, projID, envID, stackID)
@@ -539,62 +481,13 @@ func (s *Server) ReloadProxyRoutes(ctx context.Context) error {
 	if s.LocalAgent == nil || s.LocalAgent.Proxy == nil {
 		return nil
 	}
-	rows, err := s.Store.Query(ctx, `
-		SELECT r.id, r.stack_id, COALESCE(st.name, ''), r.domains_json, r.upstream_addrs_json, r.enable_tls, r.challenge_type, r.dns_provider,
-		       COALESCE(p.geo_region, ''), COALESCE(p.lb_policy, ''), COALESCE(p.health_path, ''), COALESCE(p.health_interval_sec, 0), COALESCE(p.failover_addrs_json, '[]')
-		FROM proxy_routes r
-		LEFT JOIN stacks st ON st.id = r.stack_id
-		LEFT JOIN proxy_route_policies p ON p.route_id = r.id
-		WHERE COALESCE(st.node_id, '') IN ('', 'local-node')`)
-	if err != nil {
-		return err
-	}
-	type routeRow struct {
-		id, stackID, stackName, domJ, upJ, chType, dnsP string
-		tlsInt                                          int
-		geoRegion, lbPolicy, healthPath, failoverJ      string
-		healthIntervalSec                               int
-	}
-	var scanned []routeRow
-	for rows.Next() {
-		var rr routeRow
-		if err := rows.Scan(
-			&rr.id, &rr.stackID, &rr.stackName, &rr.domJ, &rr.upJ, &rr.tlsInt, &rr.chType, &rr.dnsP,
-			&rr.geoRegion, &rr.lbPolicy, &rr.healthPath, &rr.healthIntervalSec, &rr.failoverJ,
-		); err != nil {
-			continue
-		}
-		scanned = append(scanned, rr)
-	}
-	rerr := rows.Err()
-	_ = rows.Close()
-	for _, rr := range scanned {
-		var doms, ups, failovers []string
-		_ = json.Unmarshal([]byte(rr.domJ), &doms)
-		_ = json.Unmarshal([]byte(rr.upJ), &ups)
-		_ = json.Unmarshal([]byte(rr.failoverJ), &failovers)
-		routeID := rr.stackName
-		if routeID == "" {
-			routeID = rr.id
-		}
-		spec := proxy.RouteSpec{
-			RouteID:           routeID,
-			Domains:           doms,
-			UpstreamAddrs:     ups,
-			EnableTLS:         rr.tlsInt == 1,
-			ChallengeType:     rr.chType,
-			DNSProvider:       rr.dnsP,
-			GeoRegion:         rr.geoRegion,
-			LBPolicy:          rr.lbPolicy,
-			HealthCheckPath:   rr.healthPath,
-			HealthIntervalSec: rr.healthIntervalSec,
-			FailoverAddrs:     failovers,
-		}
-		if err := s.LocalAgent.Proxy.ApplyRoute(ctx, spec); err != nil {
-			log.Printf("warning: replay proxy route %s (%s): %v", rr.id, rr.stackID, err)
+	routes, err := s.nodeRoutes(ctx, "local-node")
+	for _, route := range routes {
+		if aerr := s.LocalAgent.Proxy.ApplyRoute(ctx, route.Spec); aerr != nil {
+			log.Printf("warning: replay proxy route %s (%s): %v", route.RowID, route.StackID, aerr)
 		}
 	}
-	return rerr
+	return err
 }
 
 // SavePersistedOIDC stores OIDC provider configuration in DB with MasterKEK-sealed client_secret.

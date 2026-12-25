@@ -282,7 +282,11 @@ sudo systemctl enable --now seaport
 1. **แถบซ้ายอัจฉริยะ:** ค้นหา Stack (`/`), กรองสถานะ `All | Running | Stopped`, เรียงตาม `Name | Status | Updated`, เลือกหลายรายการเพื่อสั่ง **Bulk Actions** (`Pull`, `Restart`, `Rollout`, `Up`, `Down` พร้อมหน้าต่างยืนยันความปลอดภัย) และแจ้งเตือนหากกำลังเปลี่ยน Stack โดยมียอดแก้ไขค้างอยู่ (**`Unsaved`**)
 2. **Toolbar แบ่ง 3 กลุ่ม:**
    - **Authoring:** `Save (Ctrl+S)`, `Resolved Preview` และเมนู **Tools ▾** (`Security Lint`, `Smart Diagnose` รองรับ AI Redacted, `Promote / Clone` ข้าม Env/Node, `Export Portable Bundle .json`, `Check Disk Drift` + Sync เข้า Revision)
-   - **Lifecycle:** `Pull`, `Restart`, `Rollout` (Zero-Downtime 4 ขั้น: Start คู่ขนาน → Healthcheck Gate → Cutover → Drain + Auto-Rollback), `Up`, `Down`
+   - **Lifecycle:** `Pull`, `Restart`, `Rollout`, `Up`, `Down`
+     - **Rollout** เปลี่ยน container ที่อยู่หลัง Reverse Proxy โดยไม่ตัดทราฟฟิก: Pull image → เริ่ม container ใหม่คู่กับตัวเดิม → รอจนตัวใหม่พร้อม (Docker `healthcheck` ถ้ามี, ต่อพอร์ตได้ และตอบ Health Path ของ Route ถ้าตั้งไว้) → สลับ Route ไปตัวใหม่ → รอ 15 วินาทีให้คำขอค้างเสร็จแล้วจึงลบตัวเดิม จากนั้นจึงปรับ service อื่นให้ตรงกับไฟล์ Compose
+     - **เงื่อนไข:** Stack ต้องมี Proxy Route (หน้า **Projects & PaaS → Reverse Proxy**) ที่ Upstream ชี้ไปยัง container ของ Stack นั้น, service หลัง Route ต้องรันอยู่ 1 container และต้องไม่กำหนด `container_name` หรือ host port ตายตัว หากไม่ครบ Rollout จะหยุดพร้อมบอกเหตุผล **ก่อนแตะ container ใด ๆ** ให้ใช้ `Pull` แล้ว `Up` แทน (มีช่วงหยุดสั้น ๆ)
+     - หาก container ใหม่ไม่พร้อมภายใน 2 นาที ระบบจะลบตัวใหม่ทิ้ง (พร้อมเก็บ log ท้ายของมันไว้ในประวัติ Deployment) และตัวเดิมให้บริการต่อ งาน Rollout ที่ล้มเหลวจะไม่ถูกรันซ้ำอัตโนมัติ
+     - โหนดระยะไกลต้องใช้ `seaport-agent` รุ่นเดียวกับ Control Plane
    - **Destructive:** ปุ่มลบ Stack พร้อม Confirm Dialog
 3. **โหมดหน้าจอ IDE:** สลับระหว่าง **Split (`.yaml` + `.env`) | `compose.yaml` | `.env`** พร้อมแก้ปัญหา Monaco Thrash เมื่อเปลี่ยนสถานะ `readOnly`
 4. **แท็บย่อยใน IDE:**
@@ -312,6 +316,14 @@ sudo systemctl enable --now seaport
   - Git Sync ไม่อนุญาต Compose ที่ใช้ `privileged` หรือสิทธิ์ระดับโฮสต์ แม้ Stack นั้นสร้างโดย superadmin
 - **GitOps updates:** เมื่อเปิดใช้และตั้ง Webhook secret แล้ว ให้คัดลอก Webhook URL จาก **Projects & PaaS → GitOps & Job Queue** ไปตั้งค่าใน GitHub/GitLab ทุก push ที่แก้ไฟล์ Compose หรือ `.env` ของ Stack จะ Deploy ใหม่ หากไม่เปิดใช้จะอัปเดตได้ด้วยปุ่ม **Sync** เท่านั้น
 - **ค่า `.env` ตอน Sync:** ค่าที่มาจาก repository จะอัปเดตตาม repository ส่วนค่าที่แก้ใน Compose Seaport จะคงไว้
+- **Pull request previews (ปิดไว้เป็นค่าเริ่มต้น):** เปิดได้ที่ **Projects & PaaS → GitOps & Job Queue** ต่อ Git source
+  - แต่ละ Pull Request (GitHub) / Merge Request (GitLab) ที่ branch อยู่ใน repository เดียวกันและขอ merge เข้า branch ที่ Stack ติดตาม จะถูก Deploy เป็น **Stack แยก** ชื่อ `<stack>-pr-<เลข PR>` มีโฟลเดอร์, Compose project, volume และ network ของตัวเอง **Stack หลักไม่ถูกแตะ** ทั้งตอนเปิด, อัปเดต และปิด PR
+  - เมื่อปิดหรือ merge PR ระบบจะลบ preview ทั้งชุด (container, network, volume และไฟล์) ลบ Stack หลักหรือ Git source ก็จะลบ preview ของมันด้วย
+  - ระบบปรับไฟล์ Compose ของ preview อัตโนมัติและบันทึกสิ่งที่ปรับไว้ใน log: host port ตายตัวกลายเป็นพอร์ตสุ่ม (ดูพอร์ตจริงได้ใน log ของ Deployment), ตัด `container_name` / `labels` / IP ตายตัว / `build`, volume และ network ทุกตัวกลายเป็นของ preview เอง
+  - Compose ที่อ้างสิ่งนอก preview จะถูกปฏิเสธ เช่น bind mount แบบ absolute path, `network_mode: host`, `privileged`, `devices`, `include`, `extends` ข้ามไฟล์, `env_file` นอกโฟลเดอร์ และ option ของ service ที่ไม่อยู่ในรายการที่อนุญาต
+  - preview รันโค้ดที่ยังไม่ผ่านการรีวิว จึง **ไม่ได้รับ Vault secrets** และไม่ได้รับค่าที่แก้ไว้ใน `.env` ของ Stack หลัก ให้ใส่ค่าสำหรับ preview ในช่อง **Preview variables** (เก็บแบบเข้ารหัส, ไม่แสดงซ้ำ, ห้ามใส่ secret ของ production) PR จาก fork จะไม่ถูก Deploy
+  - เปิดใช้เฉพาะกับ repository ที่ทุกคนซึ่ง push branch ได้เป็นผู้ที่ไว้ใจให้รัน container บนโหนดนั้น
+  - **หลังอัปเกรดจากรุ่นก่อนหน้า:** Control Plane จะปิด preview ของ Git source เดิมทุกตัวหนึ่งครั้งตอนเริ่มทำงานครั้งแรก (รุ่นเก่าบันทึกค่า "เปิด" ให้ทุก source โดยผู้ใช้ไม่ได้เลือก) หากต้องการใช้ให้กด **Edit** ที่ source แล้วติ๊ก **Pull request previews**
 - **Access control:** **จำกัดสิทธิ์ (Restricted)** เป็นค่าเริ่มต้น ใช้ RBAC ตามปกติ ส่วน **ผู้ดูแลระบบ (Administrators)** ให้เฉพาะ `superadmin` และ `org_admin` เห็นและจัดการ Stack ได้ และเลือกได้เฉพาะผู้ที่มี role ดังกล่าว ข้อจำกัดนี้มีผลกับ Stack ไม่รวมการเปิดดู Container โดยตรงผ่านหน้า Resources ซึ่งใช้สิทธิ์ของ Environment
 
 ### 5.6 Docker & Kubernetes Resources Console (`/resources`)
@@ -338,14 +350,19 @@ sudo systemctl enable --now seaport
 1. **Tenants & Quotas:** สร้าง/ลบ Organization, Project, Environment (ป้องกัน HTTP `409 Conflict` หากยังมี Stack อยู่) และกำหนด **Max Stacks Quota** ต่อองค์กร
 2. **Envelope Vault:** บันทึก Secret แยก Scope (`org` / `project` / `env`) และกด **Rotate DEK** เพื่อหมุนกุญแจ AES-256-GCM ขององค์กรทั้งชุด
 3. **Reverse Proxy:** ตั้งค่า Auto-TLS (`HTTP-01` หรือ Wildcard `DNS-01`), Geo-Region, Load Balancing Policy (`first` / `round_robin` / `least_conn`), Health Path และ Failover Upstreams พร้อม Badge สรุปในรายการ
-4. **GitOps & Job Queue:** ตั้ง GitHub/GitLab HMAC Webhooks พร้อม Watch Paths, กด Sync ทันที, กรอง Job Queue ตามสถานะ (`all | queued | running | failed | completed`), ปุ่ม Retry/Cancel และสวิตช์ **Auto-Refresh 5s**
+4. **GitOps & Job Queue:** ตั้ง GitHub/GitLab HMAC Webhooks พร้อม Watch Paths, เปิด/ปิด **Pull request previews** และ Preview variables ต่อ Git source (ปุ่ม **Edit** โหลดค่าเดิมกลับมาแก้), กด Sync ทันที, กรอง Job Queue ตามสถานะ (`all | queued | running | failed | completed`), ปุ่ม Retry/Cancel และสวิตช์ **Auto-Refresh 5s**
 
 ### 5.9 Nodes, 30-Day FinOps & Dual-Path Backups (`/nodes`)
 ![Fleet Bulk Ops, FIFO Queue, Quotas & FinOps](assets/13-fleet-bulk-ops-and-quotas-finops.jpg)
 
 - กรองโหนดตาม **Role** (`all | runtime | build | control`) และ **Status** (`all | online | maintenance | offline`) แสดงจุดชีพจรออนไลน์, เวลาที่ติดต่อล่าสุดแบบสัมพัทธ์ (`seen 12s ago`) และป้าย **`Cordoned • HTTP 409`** เมื่อสั่ง Cordon
 - **30-Day FinOps Advisor & Cgroups v2 Sparkline:** กราฟ SVG พื้นที่ไล่ระดับพร้อมเส้นอ้างอิง P95, แนะนำการปรับขนาด (`downsize` / `right_sized` / `scale_up`) และสคริปต์ Compose Resource Limits พร้อมปุ่ม Copy
-- **Dual-Path Backups (2×4 Form Grid):** ตั้งตาราง `cron` สำหรับ Restic File Snapshot + DB Logical Dump (`pg_dump` / `mariadb --single-transaction` / `mongodump`) ขึ้น S3 พร้อมปุ่มสร้าง **DR Restore Runbook** ทันที
+- **Dual-Path Backups:** ตั้งตาราง `cron` สำหรับ Restic Snapshot ของโฟลเดอร์ Stack รวมกับ DB Logical Dump ขึ้น S3
+  - **ข้อมูลที่ต้องกรอก:** S3 Endpoint (เว้นว่าง = Amazon S3), Bucket (ใส่โฟลเดอร์ต่อท้ายได้ เช่น `backups/team-a`), **S3 Access Key / Secret Key** (เว้นได้ถ้าโหนดมีสิทธิ์อยู่แล้ว เช่น instance role) และ **Repository Password** ซึ่งใช้เข้ารหัส snapshot ทั้งหมดถูกเก็บแบบเข้ารหัสและไม่แสดงซ้ำ แก้ภายหลังได้ด้วยปุ่ม **Credentials** — เก็บ Repository Password ไว้อีกที่ด้วย เพราะถ้าไม่มีจะกู้คืนไม่ได้ และ Policy ที่ใช้ bucket เดียวกันต้องใช้รหัสเดียวกัน
+  - **DB Service Name:** ชื่อ service ฐานข้อมูลในไฟล์ Compose ของ Stack นั้น (เช่น `db`) ระบบจะ dump เฉพาะ container ของ Stack นั้นเท่านั้น โดยอ่านชื่อผู้ใช้/รหัสผ่านจาก environment ของ container: PostgreSQL dump ทุกฐานข้อมูลพร้อม role, MariaDB/MySQL dump ทุกฐานข้อมูลด้วย root (หรือเฉพาะฐานข้อมูลของ application user หากไม่ทราบรหัส root), MongoDB dump ทั้งหมดเป็น archive
+  - **สิ่งที่อยู่ใน snapshot:** โฟลเดอร์ Stack (ไฟล์ Compose, `.env`, โฟลเดอร์ข้างเคียง) และไฟล์ dump — **ไม่รวม named volume** (ระบบแจ้งชื่อ volume ที่ไม่ได้เก็บไว้ในข้อความของ Run) และ **ยังไม่ลบ snapshot เก่าตาม Retention อัตโนมัติ**
+  - **สถานะ:** Run เป็น `completed` เฉพาะเมื่อมี snapshot จริงและ dump สำเร็จ คอลัมน์ Snapshot แสดง ID จริงจาก Restic หากไม่มี restic บนโหนด, ไม่มีรหัส หรือ dump ล้มเหลว จะเป็น `failed` พร้อมสาเหตุ Run ที่ล้มเหลวจะไม่ถูกรันซ้ำอัตโนมัติ
+  - ปุ่ม **Restore Plan** สร้างคำสั่งกู้คืนจากข้อมูลจริงของ Run นั้น (repository, snapshot, ตำแหน่งไฟล์ dump, container และผู้ใช้ฐานข้อมูล) Run ที่ไม่มี snapshot (รวมถึง Run ที่บันทึกไว้ก่อนรุ่นนี้ซึ่งมี ID ขึ้นต้น `snap-` / `cron-`) จะแจ้งว่ากู้คืนไม่ได้
 
 ### 5.10 Private OCI Registries (`/registries`) & App Templates (`/templates`)
 - **Registries:** จัดเก็บรหัสผ่าน Docker Hub, GHCR, Harbor, GitLab, AWS ECR, Custom OCI v2 แบบ Sealed in Vault พร้อมปุ่ม **Test Auth** และค้นหา
@@ -378,12 +395,21 @@ sudo journalctl -u seaport -f -n 150
 
 ### 6.2 การสำรองและกู้คืนข้อมูล Backup (Restic + Database Dump)
 
-```bash
-# ตรวจสอบ Snapshot ใน S3 Repository
-restic -r s3:https://s3.example.com/seaport-backups snapshots
+ใช้ปุ่ม **Restore Plan** ของ Run ที่ต้องการเพื่อให้ได้คำสั่งที่ตรงกับ snapshot นั้น ขั้นตอนโดยรวม:
 
-# กู้คืนไฟล์ Stack ไปยังโฟลเดอร์ชั่วคราวเพื่อตรวจสอบก่อนทับจริง
-restic -r s3:https://s3.example.com/seaport-backups restore latest --target /tmp/seaport-restore
+```bash
+# 1. ใส่รหัสของ repository และกุญแจ S3 (ค่าเดียวกับที่ตั้งใน Backup Policy)
+export RESTIC_PASSWORD='<repository password>' AWS_ACCESS_KEY_ID='<S3 access key>' AWS_SECRET_ACCESS_KEY='<S3 secret key>'
+
+# 2. ตรวจสอบ Snapshot ใน S3 Repository (Snapshot ของ Stack มี tag stack=<ชื่อ Stack>)
+restic -r s3:https://s3.example.com/seaport-backups snapshots --tag stack=my-stack
+
+# 3. กู้คืนไปยังโฟลเดอร์ชั่วคราวก่อนเสมอ (ไฟล์อยู่ใต้ path เดิมแบบเต็ม เช่น /tmp/seaport-restore/opt/stacks/...)
+restic -r s3:https://s3.example.com/seaport-backups restore <snapshot-id> --target /tmp/seaport-restore
+
+# 4. กู้คืนฐานข้อมูลจากไฟล์ dump ใน /tmp/seaport-restore/opt/stacks/.backups/<project>/<stack>/
+#    (หยุด container ของแอปก่อน แล้วใช้คำสั่งจาก Restore Plan เช่น)
+docker exec -i <db-container> pg_restore -U <user> --clean --if-exists --create -d postgres < /tmp/seaport-restore/opt/stacks/.backups/<project>/<stack>/postgres-<database>.dump
 ```
 
 ### 6.3 ตารางแก้ไขปัญหาที่พบบ่อย (Troubleshooting)

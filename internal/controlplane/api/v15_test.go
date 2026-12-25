@@ -268,7 +268,7 @@ func TestJobRetryAndBackupRestorePlan(t *testing.T) {
 
 	runID := db.NewID()
 	if _, err := srv.Store.Exec(context.Background(),
-		`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'manual', 'success', 'snap-abc123', 'ok', ?)`,
+		`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'manual', 'success', '4f3c2a1b9d8e7f60', 'ok', ?)`,
 		runID, cfgResp.ID, db.NowMillis(),
 	); err != nil {
 		t.Fatalf("insert backup run failed: %v", err)
@@ -282,7 +282,7 @@ func TestJobRetryAndBackupRestorePlan(t *testing.T) {
 		t.Fatalf("GET restore-plan failed: %d %s", rec.Code, rec.Body.String())
 	}
 	planText := rec.Body.String()
-	for _, want := range []string{"restic -r s3:https://s3.example.com/dr-bucket restore snap-abc123", "pg_restore", "dr-pg-1", "/tmp/seaport-restore-dr-stack"} {
+	for _, want := range []string{"restic -r s3:https://s3.example.com/dr-bucket restore 4f3c2a1b9d8e7f60", "pg_restore", "dr-pg-1", "/tmp/seaport-restore-dr-stack"} {
 		if !strings.Contains(planText, want) {
 			t.Fatalf("expected restore-plan to contain %q, got: %s", want, planText)
 		}

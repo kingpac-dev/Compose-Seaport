@@ -264,3 +264,15 @@ func TestSecretRedactorLongestFirstAndExternalURL(t *testing.T) {
 		t.Fatalf("expected ValidateExternalURL to fail closed on unresolvable host")
 	}
 }
+
+// Docker Compose resolves ${VAR} in stack files from its process environment, so the control plane's own secrets
+// must be removed before the compose runner is started.
+func TestComposeRunnerNeverInheritsControlPlaneSecrets(t *testing.T) {
+	got := security.ScrubControlPlaneEnv([]string{
+		"PATH=/usr/bin", "SEAPORT_MASTER_KEK=kek", "SEAPORT_JWT_SECRET=jwt", "SEAPORT_DB_DSN=postgres://u:p@h/db",
+		"seaport_admin_password=pw", "RESTIC_PASSWORD=repo", "DOCKER_HOST=tcp://engine:2375",
+	})
+	if strings.Join(got, ",") != "PATH=/usr/bin,DOCKER_HOST=tcp://engine:2375" {
+		t.Fatalf("control plane secrets leaked to the compose runner: %v", got)
+	}
+}

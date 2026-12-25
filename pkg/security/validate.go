@@ -276,3 +276,28 @@ func isDisallowedIP(ip net.IP) bool {
 	}
 	return false
 }
+
+// controlPlaneEnvPrefixes name the variables that hold Compose Seaport's own secrets (master key, JWT secret,
+// database DSN, bootstrap password) and the backup repository password.
+var controlPlaneEnvPrefixes = []string{"SEAPORT_", "RESTIC_"}
+
+// ScrubControlPlaneEnv removes Compose Seaport's own secrets from an environment before it is handed to a process
+// that runs user-supplied definitions. Docker Compose resolves ${VAR} in a compose file from its process
+// environment, so without this any stack author could read the master key with `${SEAPORT_MASTER_KEK}`.
+func ScrubControlPlaneEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(name)
+		denied := false
+		for _, prefix := range controlPlaneEnvPrefixes {
+			if strings.HasPrefix(upper, prefix) {
+				denied = true
+			}
+		}
+		if !denied {
+			out = append(out, kv)
+		}
+	}
+	return out
+}

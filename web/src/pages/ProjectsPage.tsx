@@ -44,6 +44,8 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
   const [gitBranch, setGitBranch] = useState('main');
   const [gitWatch, setGitWatch] = useState('apps/web/**');
   const [gitSecret, setGitSecret] = useState('');
+  const [gitPreview, setGitPreview] = useState(false);
+  const [gitPreviewEnv, setGitPreviewEnv] = useState('');
   const [copiedWebhookId, setCopiedWebhookId] = useState('');
 
   const [pxStackId, setPxStackId] = useState('');
@@ -272,16 +274,31 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
           branch: gitBranch,
           watch_paths: gitWatch.split(',').map((s) => s.trim()).filter(Boolean),
           webhook_secret: gitSecret,
-          pr_preview_enabled: true,
+          pr_preview_enabled: gitPreview,
+          preview_env: gitPreview ? gitPreviewEnv : '',
         }),
       });
       setGitRepo('');
       setGitSecret('');
+      setGitPreview(false);
+      setGitPreviewEnv('');
       toast.success('GitOps webhook source saved.');
       void gitSourcesQ.refetch();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save GitOps source');
     }
+  }
+
+  // Loads a saved source into the form. Secrets are never sent back, so blank fields keep the stored values.
+  function editGitSource(g: GitSourceItem) {
+    setGitStackId(g.stack_id);
+    setGitProvider(g.provider === 'gitlab' ? 'gitlab' : 'github');
+    setGitRepo(g.repo_url);
+    setGitBranch(g.branch);
+    setGitWatch((g.watch_paths || []).join(', '));
+    setGitSecret('');
+    setGitPreview(g.pr_preview_enabled);
+    setGitPreviewEnv('');
   }
 
   async function copyWebhookURL(id: string, stackId: string) {
@@ -733,7 +750,7 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
           <form onSubmit={saveGitOps} className="space-y-2 text-xs">
             <div className="grid grid-cols-2 gap-2">
               <select className="seaport-input" value={gitStackId} onChange={(e) => setGitStackId(e.target.value)}>
-                {(stacksQ.data || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                {(stacksQ.data || []).filter((s) => !s.preview_of).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
               <select className="seaport-input" value={gitProvider} onChange={(e) => setGitProvider(e.target.value as 'github' | 'gitlab')}>
                 <option value="github">GitHub Webhook</option>
@@ -744,8 +761,32 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
             <div className="grid grid-cols-3 gap-2">
               <input className="seaport-input" placeholder="branch" value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} />
               <input className="seaport-input" placeholder="watch paths" value={gitWatch} onChange={(e) => setGitWatch(e.target.value)} />
-              <input className="seaport-input" placeholder="HMAC Secret" value={gitSecret} onChange={(e) => setGitSecret(e.target.value)} />
+              <input className="seaport-input" placeholder="HMAC Secret (blank keeps the saved one)" value={gitSecret} onChange={(e) => setGitSecret(e.target.value)} />
             </div>
+            <label className="flex items-start gap-2 rounded border border-slate-800 bg-slate-950/50 p-2">
+              <input type="checkbox" className="mt-0.5" checked={gitPreview} onChange={(e) => setGitPreview(e.target.checked)} />
+              <span>
+                <span className="font-semibold text-slate-200">Pull request previews</span>
+                <span className="block text-slate-400">
+                  Each pull request from this repository runs as its own stack named <span className="font-mono">{'<stack>-pr-<number>'}</span>, with its own
+                  volumes, networks and random host ports. It is removed when the pull request closes. Previews run unreviewed code: they get no Vault
+                  secrets, and pull requests from forks are skipped.
+                </span>
+              </span>
+            </label>
+            {gitPreview && (
+              <div className="space-y-1">
+                <textarea
+                  className="seaport-input h-20 font-mono"
+                  placeholder={'Preview variables (.env lines), e.g.\nDATABASE_URL=postgres://preview-db/app'}
+                  value={gitPreviewEnv}
+                  onChange={(e) => setGitPreviewEnv(e.target.value)}
+                />
+                <div className="text-slate-400">
+                  Added to every preview&apos;s .env. Stored encrypted and never shown again; leave blank to keep what is saved. Never put production secrets here.
+                </div>
+              </div>
+            )}
             <button type="submit" className="seaport-btn-secondary">Save GitOps Webhook</button>
           </form>
           <div className="space-y-1.5 border-t border-slate-800 pt-2 text-xs">
@@ -755,6 +796,20 @@ export function ProjectsPage({ orgId, projectId, envId }: Props) {
                   <span className="truncate font-mono font-semibold text-slate-200">{g.repo_url}</span>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">{g.provider}:{g.branch}</span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] ${g.pr_preview_enabled ? 'bg-amber-500/15 text-amber-300' : 'bg-slate-800 text-slate-400'}`}
+                      title={g.pr_preview_enabled ? (g.has_preview_env ? 'Pull request previews are on, with preview variables' : 'Pull request previews are on') : 'Pull request previews are off'}
+                    >
+                      PR previews {g.pr_preview_enabled ? 'on' : 'off'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => editGitSource(g)}
+                      className="seaport-btn-secondary px-2 py-0.5 text-[10px]"
+                      title="Load into the form to edit"
+                    >
+                      Edit
+                    </button>
                     <button
                       type="button"
                       onClick={() => void syncGitSource(g.id, g.repo_url)}
