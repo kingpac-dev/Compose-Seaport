@@ -11,7 +11,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,6 +20,7 @@ import (
 	"github.com/kingpac-dev/compose-seaport/internal/agent/engine"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/hostops"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/proxy"
+	"github.com/kingpac-dev/compose-seaport/internal/agent/rollout"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/securefs"
 	"github.com/kingpac-dev/compose-seaport/internal/agent/streammux"
 	"github.com/kingpac-dev/compose-seaport/internal/builder/pipeline"
@@ -30,6 +30,10 @@ import (
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 )
 
+// Capabilities lists optional features of this agent build. The control plane checks them before it relies on an
+// option that an older agent would silently ignore.
+var Capabilities = []string{"compose.preview", "backup.snapshot", "rollout.run"}
+
 // LocalAgent implements Agent operations directly in-process (Single-Node) or inside seaport-agent.
 type LocalAgent struct {
 	NodeID   string
@@ -38,6 +42,10 @@ type LocalAgent struct {
 	Engine   engine.EngineAPI
 	Proxy    proxy.ProxyDriver
 	CgroupFS string
+	// Backup performs a backup run; nil means hostops.RunBackup. Tests replace it.
+	Backup func(ctx context.Context, req hostops.BackupRequest) hostops.BackupResult
+	// Rollout performs a zero-downtime rollout; nil means rollout.Live on this node's Docker and proxy. Tests replace it.
+	Rollout func(ctx context.Context, req rollout.RunRequest) rollout.RunResult
 }
 
 func NewLocalAgent(nodeID, stacksDir, runnerBin string, eng engine.EngineAPI, drv proxy.ProxyDriver) (*LocalAgent, error) {
@@ -58,7 +66,7 @@ func NewLocalAgent(nodeID, stacksDir, runnerBin string, eng engine.EngineAPI, dr
 func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams json.RawMessage) (any, error) {
 	switch method {
 	case "ping":
-		res := map[string]any{"node_id": a.NodeID, "host": hostops.HostSummary()}
+		res := map[string]any{"node_id": a.NodeID, "host": hostops.HostSummary(), "capabilities": Capabilities}
 		if a.Engine != nil {
 			if apiVer, err := a.Engine.Ping(ctx); err == nil {
 				res["docker_api_version"] = apiVer
@@ -479,55 +487,45 @@ func (a *LocalAgent) HandleRPC(ctx context.Context, method string, rawParams jso
 			"logs":  logs,
 		}, nil
 
-	case "backup.run":
+	case "rollout.run":
+		var req rollout.RunRequest
+		if err := json.Unmarshal(rawParams, &req); err != nil {
+			return nil, err
+		}
+		if a.Rollout != nil {
+			return a.Rollout(ctx, req), nil
+		}
+		if a.Proxy == nil {
+			return rollout.RunResult{Error: "this node has no reverse proxy driver, so traffic cannot be switched between containers", Logs: []string{}}, nil
+		}
+		live := &rollout.Live{Compose: a.Compose, Containers: rollout.DockerCLI{}, Proxy: a.Proxy}
+		// Failures travel inside the result, so the control plane still receives the log of what was done.
+		return live.Run(ctx, req), nil
+
+	case "backup.snapshot":
 		var p struct {
-			StackDir   string `json:"stack_dir"`
-			DBType     string `json:"db_type"`
-			DBService  string `json:"db_service"`
-			S3Endpoint string `json:"s3_endpoint"`
-			S3Bucket   string `json:"s3_bucket"`
+			hostops.BackupRequest
+			ProjectSlug string `json:"project_slug"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		var dumpSize int64
-		var msgs []string
-		var errs []string
-		if p.DBType != "" && p.DBType != "none" && p.DBService != "" {
-			dumpPath := filepath.Join(a.FS.StacksRoot(), ".backups", fmt.Sprintf("dump-%d.bak", time.Now().Unix()))
-			sz, derr := hostops.RunLogicalDump(ctx, hostops.LogicalDumpSpec{
-				DBType: p.DBType, ContainerName: p.DBService, OutputPath: dumpPath,
-			})
-			if derr != nil {
-				errMsg := "logical dump: " + derr.Error()
-				msgs = append(msgs, errMsg)
-				errs = append(errs, errMsg)
-			} else {
-				dumpSize = sz
-				msgs = append(msgs, fmt.Sprintf("logical dump ok (%d bytes)", sz))
-			}
+		// The folders are derived here from validated names, never taken from the caller.
+		stackDir, err := security.ResolveStackDir(a.FS.StacksRoot(), p.ProjectSlug, p.StackName)
+		if err != nil {
+			return nil, err
 		}
-		if resticBin, rerr := exec.LookPath("restic"); rerr == nil && p.S3Bucket != "" && p.StackDir != "" {
-			target := "s3:" + p.S3Bucket
-			if ep := strings.TrimSpace(p.S3Endpoint); ep != "" {
-				target = "s3:" + strings.TrimSuffix(ep, "/") + "/" + p.S3Bucket
-			}
-			args := hostops.BuildResticBackupArgs(target, p.StackDir)
-			out, berr := exec.CommandContext(ctx, resticBin, args...).CombinedOutput()
-			if berr != nil {
-				errMsg := fmt.Sprintf("restic: %v (%s)", berr, strings.TrimSpace(string(out)))
-				msgs = append(msgs, errMsg)
-				errs = append(errs, errMsg)
-			} else {
-				msgs = append(msgs, "restic backup ok")
-			}
-		} else if p.S3Bucket != "" {
-			msgs = append(msgs, "restic binary not installed on host; dry-run planned")
+		p.BackupRequest.StackDir = stackDir
+		p.BackupRequest.DumpDir = filepath.Join(a.FS.StacksRoot(), ".backups", p.ProjectSlug, p.StackName)
+		if p.BackupRequest.NodeID == "" {
+			p.BackupRequest.NodeID = a.NodeID
 		}
-		if len(errs) > 0 {
-			return map[string]any{"size_bytes": dumpSize, "message": strings.Join(msgs, "; ")}, fmt.Errorf("%s", strings.Join(errs, "; "))
+		run := a.Backup
+		if run == nil {
+			run = hostops.RunBackup
 		}
-		return map[string]any{"size_bytes": dumpSize, "message": strings.Join(msgs, "; ")}, nil
+		// Failures travel inside the result, so the control plane still learns what did succeed.
+		return run(ctx, p.BackupRequest), nil
 
 	default:
 		return nil, fmt.Errorf("unknown agent rpc method %q", method)

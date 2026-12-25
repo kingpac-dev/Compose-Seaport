@@ -182,12 +182,13 @@ func (s *Server) handleBulkStackAction(w http.ResponseWriter, r *http.Request, c
 		}
 		job, err := s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
 			ServerPartition: st.NodeID,
-			ServiceFIFOKey:  st.NodeID + ":" + st.ID,
+			ServiceFIFOKey:  s.stackFIFOKey(r.Context(), st),
 			JobType:         "stack_" + req.Action,
 			Payload: map[string]string{
 				"stack_id": sid,
 				"action":   req.Action,
 			},
+			MaxAttempts: stackActionAttempts(req.Action),
 		})
 		if err != nil {
 			skipped = append(skipped, skippedItem{StackID: sid, StackName: st.Name, Reason: err.Error()})

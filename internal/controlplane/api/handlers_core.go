@@ -467,11 +467,22 @@ func (s *Server) handleListStacks(w http.ResponseWriter, r *http.Request, claims
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	previews := map[string]gitops.StackPreview{}
+	if s.GitOps != nil {
+		if links, lerr := s.GitOps.ListPreviews(r.Context(), ""); lerr == nil {
+			for _, link := range links {
+				previews[link.StackID] = link
+			}
+		}
+	}
 	visible := make([]types.Stack, 0, len(stacks))
 	for _, st := range stacks {
 		if ok, stOrgID, _ := s.Auth.RBAC.AuthorizeStack(r.Context(), claims, st.ID, "read"); ok {
 			if orgID != "" && stOrgID != orgID {
 				continue
+			}
+			if link, isPreview := previews[st.ID]; isPreview {
+				st.PreviewOf, st.PreviewPR = link.ParentStackID, link.PRNumber
 			}
 			visible = append(visible, st)
 		}
@@ -797,6 +808,9 @@ func (s *Server) handleGetStack(w http.ResponseWriter, r *http.Request, claims *
 		"stack":   st.Name,
 	}, &readOut)
 
+	if link := s.previewLink(r.Context(), st.ID); link != nil {
+		st.PreviewOf, st.PreviewPR = link.ParentStackID, link.PRNumber
+	}
 	resp := map[string]any{
 		"stack": st,
 		"files": readOut.Files,
@@ -874,6 +888,24 @@ func (s *Server) handleDeleteStack(w http.ResponseWriter, r *http.Request, claim
 	st, err := s.Store.GetStack(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "stack not found")
+		return
+	}
+	if s.previewLink(r.Context(), id) != nil {
+		// A preview owns everything under its project name, so it is removed completely, volumes included.
+		if err := s.removePreviewStack(r.Context(), st); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		_ = s.Audit.Record(r.Context(), types.AuditLog{
+			OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
+			Action: "stack.delete", ResourceType: "stack", ResourceID: id,
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		return
+	}
+	// Pull request previews of this stack cannot outlive it.
+	if err := s.removePreviewsOf(r.Context(), id); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	// Never remove user bind-mount data directories automatically!
@@ -956,12 +988,13 @@ func (s *Server) handleStackAction(w http.ResponseWriter, r *http.Request, claim
 	}
 	job, err := s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
 		ServerPartition: st.NodeID,
-		ServiceFIFOKey:  st.NodeID + ":" + st.ID,
+		ServiceFIFOKey:  s.stackFIFOKey(r.Context(), st),
 		JobType:         "stack_" + req.Action,
 		Payload: map[string]string{
 			"stack_id": id,
 			"action":   req.Action,
 		},
+		MaxAttempts: stackActionAttempts(req.Action),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

@@ -48,7 +48,14 @@ export function NodesPage({ orgId }: Props) {
   const [bBucket, setBBucket] = useState('seaport-backups');
   const [bEndpoint, setBEndpoint] = useState('https://s3.example.com');
   const [bDBType, setBDBType] = useState('postgres');
-  const [bDBSvc, setBDBSvc] = useState('app-postgres-1');
+  const [bDBSvc, setBDBSvc] = useState('db');
+  const [bAccessKey, setBAccessKey] = useState('');
+  const [bSecretKey, setBSecretKey] = useState('');
+  const [bRepoPassword, setBRepoPassword] = useState('');
+  const [credsForId, setCredsForId] = useState('');
+  const [cAccessKey, setCAccessKey] = useState('');
+  const [cSecretKey, setCSecretKey] = useState('');
+  const [cRepoPassword, setCRepoPassword] = useState('');
   const [bCron, setBCron] = useState('0 2 * * *');
   const [bRetention, setBRetention] = useState(14);
   const [runningBackupId, setRunningBackupId] = useState('');
@@ -58,6 +65,8 @@ export function NodesPage({ orgId }: Props) {
     run_id: string;
     stack_name: string;
     snapshot_id: string;
+    restorable?: boolean;
+    env_setup_cmd?: string;
     restic_restore_cmd: string;
     db_restore_cmd: string;
     verify_cmd: string;
@@ -79,7 +88,7 @@ export function NodesPage({ orgId }: Props) {
   const stacksQ = useQuery({ queryKey: ['stacks', orgId], queryFn: () => apiFetch<StackItem[]>(`/api/v1/stacks${orgQS}`) });
   const backupsQ = useQuery({
     queryKey: ['backups', orgId],
-    queryFn: () => apiFetch<Array<{ id: string; stack_id: string; schedule_cron: string; s3_bucket: string; db_type: string; db_service?: string; retention_days?: number }>>(`/api/v1/backups/configs${orgQS}`),
+    queryFn: () => apiFetch<Array<{ id: string; stack_id: string; schedule_cron: string; s3_bucket: string; db_type: string; db_service?: string; retention_days?: number; has_s3_credentials?: boolean; has_restic_password?: boolean }>>(`/api/v1/backups/configs${orgQS}`),
   });
   const backupRunsQ = useQuery({
     queryKey: ['backup_runs', orgId],
@@ -208,13 +217,38 @@ export function NodesPage({ orgId }: Props) {
           s3_bucket: bBucket.trim(),
           retention_days: Math.max(1, Number(bRetention) || 14),
           db_type: bDBType,
-          db_service: bDBSvc.trim(),
+          db_service: bDBType === 'none' ? '' : bDBSvc.trim(),
+          s3_access_key: bAccessKey.trim(),
+          s3_secret_key: bSecretKey,
+          restic_password: bRepoPassword,
         }),
       });
+      setBAccessKey('');
+      setBSecretKey('');
+      setBRepoPassword('');
       toast.success('Backup policy saved.');
       void backupsQ.refetch();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create backup policy');
+    }
+  }
+
+  // Credentials are write-only: blank fields keep what is stored.
+  async function saveBackupCredentials(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await apiFetch(`/api/v1/backups/configs/${encodeURIComponent(credsForId)}/credentials`, {
+        method: 'PUT',
+        body: JSON.stringify({ s3_access_key: cAccessKey.trim(), s3_secret_key: cSecretKey, restic_password: cRepoPassword }),
+      });
+      setCredsForId('');
+      setCAccessKey('');
+      setCSecretKey('');
+      setCRepoPassword('');
+      toast.success('Backup credentials saved.');
+      void backupsQ.refetch();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save backup credentials');
     }
   }
 
@@ -560,7 +594,14 @@ export function NodesPage({ orgId }: Props) {
           </label>
           <label className="space-y-1">
             <span className="block text-[11px] text-slate-400">DB Service Name</span>
-            <input className="seaport-input w-full" placeholder="app-postgres-1" value={bDBSvc} onChange={(e) => setBDBSvc(e.target.value)} />
+            <input
+              className="seaport-input w-full"
+              placeholder="db"
+              title="Name of the database service in this stack's compose file (a container name of this stack also works)"
+              disabled={bDBType === 'none'}
+              value={bDBSvc}
+              onChange={(e) => setBDBSvc(e.target.value)}
+            />
           </label>
           <label className="space-y-1">
             <span className="block text-[11px] text-slate-400">Cron Schedule</span>
@@ -576,8 +617,25 @@ export function NodesPage({ orgId }: Props) {
               onChange={(e) => setBRetention(Number(e.target.value))}
             />
           </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">S3 Access Key</span>
+            <input className="seaport-input w-full" autoComplete="off" placeholder="optional with an instance role" value={bAccessKey} onChange={(e) => setBAccessKey(e.target.value)} />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">S3 Secret Key</span>
+            <input type="password" className="seaport-input w-full" autoComplete="new-password" value={bSecretKey} onChange={(e) => setBSecretKey(e.target.value)} />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] text-slate-400">Repository Password</span>
+            <input type="password" className="seaport-input w-full" autoComplete="new-password" placeholder="encrypts the snapshots" value={bRepoPassword} onChange={(e) => setBRepoPassword(e.target.value)} />
+          </label>
           <div className="flex items-end">
             <button type="submit" className="seaport-btn-primary w-full justify-center">Add Policy</button>
+          </div>
+          <div className="text-[11px] text-slate-400 sm:col-span-2 lg:col-span-4">
+            Keys and password are stored encrypted and never shown again. Keep the repository password somewhere safe as well: without it no snapshot can be
+            restored. Policies that use the same bucket share one repository and therefore one password. A snapshot holds the stack folder and the database
+            dump; named Docker volumes are not included. Old snapshots are not deleted automatically yet.
           </div>
         </form>
         <div className="space-y-2 text-xs">
@@ -585,10 +643,22 @@ export function NodesPage({ orgId }: Props) {
             <div key={b.id} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
               <span className="font-mono">
                 {b.db_type}
-                {b.db_service ? ` (${b.db_service})` : ''} → s3://{b.s3_bucket} ({b.schedule_cron}
-                {b.retention_days ? `, keep ${b.retention_days}d` : ''})
+                {b.db_service ? ` (${b.db_service})` : ''} → s3://{b.s3_bucket} ({b.schedule_cron})
+                <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] ${b.has_restic_password ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
+                  {b.has_restic_password ? 'password set' : 'no password'}
+                </span>
+                <span className={`ml-1 rounded px-1.5 py-0.5 text-[10px] ${b.has_s3_credentials ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
+                  {b.has_s3_credentials ? 'S3 keys set' : 'S3 keys from node'}
+                </span>
               </span>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCredsForId(credsForId === b.id ? '' : b.id)}
+                  className="seaport-btn-secondary px-2.5 py-1 text-xs"
+                >
+                  Credentials
+                </button>
                 <button
                   type="button"
                   disabled={runningBackupId === b.id}
@@ -608,6 +678,15 @@ export function NodesPage({ orgId }: Props) {
               </div>
             </div>
           ))}
+          {credsForId && (
+            <form onSubmit={saveBackupCredentials} className="grid grid-cols-1 gap-2 rounded border border-cyan-500/30 bg-slate-950 p-3 sm:grid-cols-4">
+              <input className="seaport-input" autoComplete="off" placeholder="S3 access key" value={cAccessKey} onChange={(e) => setCAccessKey(e.target.value)} />
+              <input type="password" className="seaport-input" autoComplete="new-password" placeholder="S3 secret key" value={cSecretKey} onChange={(e) => setCSecretKey(e.target.value)} />
+              <input type="password" className="seaport-input" autoComplete="new-password" placeholder="Repository password" value={cRepoPassword} onChange={(e) => setCRepoPassword(e.target.value)} />
+              <button type="submit" className="seaport-btn-primary justify-center">Save Credentials</button>
+              <div className="text-[11px] text-slate-400 sm:col-span-4">Blank fields keep the stored value. The repository password must be the one the bucket was first used with.</div>
+            </form>
+          )}
         </div>
 
         <div className="border-t border-slate-800 pt-3">
@@ -646,10 +725,10 @@ export function NodesPage({ orgId }: Props) {
                         </span>
                       </td>
                       <td className="font-mono text-slate-300">{run.kind}</td>
-                      <td className="font-mono text-slate-400 tabular-nums">{run.snapshot_id || '-'}</td>
+                      <td className="font-mono text-slate-400 tabular-nums" title={run.snapshot_id || 'No snapshot was stored by this run'}>{run.snapshot_id ? run.snapshot_id.slice(0, 8) : '-'}</td>
                       <td className="text-slate-400 tabular-nums">{(Number(run.size_bytes ?? 0) / 1024).toFixed(1)} KB</td>
                       <td className="text-slate-400 tabular-nums">{run.duration_ms} ms</td>
-                      <td className="max-w-xs truncate text-slate-400">{run.message || '-'}</td>
+                      <td className="max-w-xs truncate text-slate-400" title={run.message}>{run.message || '-'}</td>
                       <td className="text-slate-400 tabular-nums">{run.created_at ? new Date(run.created_at).toLocaleString() : '-'}</td>
                       <td className="py-1 text-right">
                         <button
@@ -670,13 +749,14 @@ export function NodesPage({ orgId }: Props) {
             <div className="mt-3 space-y-2 rounded-lg border border-cyan-500/30 bg-slate-950 p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-cyan-300">
-                  Disaster Recovery Runbook: {restorePlan.stack_name} ({restorePlan.snapshot_id})
+                  Disaster Recovery Runbook: {restorePlan.stack_name} ({restorePlan.snapshot_id ? restorePlan.snapshot_id.slice(0, 8) : 'no snapshot'})
                 </span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={restorePlan.restorable === false}
                     onClick={async () => {
-                      const script = `${restorePlan.restic_restore_cmd}\n${restorePlan.db_restore_cmd}\n${restorePlan.verify_cmd}`;
+                      const script = [restorePlan.env_setup_cmd, restorePlan.restic_restore_cmd, restorePlan.verify_cmd, restorePlan.db_restore_cmd].filter(Boolean).join('\n');
                       const ok = await copyToClipboard(script);
                       if (ok) {
                         setCopiedRestoreCmd(true);
@@ -691,9 +771,11 @@ export function NodesPage({ orgId }: Props) {
                   <button type="button" onClick={() => setRestorePlan(null)} className="text-slate-400 hover:text-slate-200">Close</button>
                 </div>
               </div>
-              <pre className="overflow-auto font-mono text-[11px] text-emerald-300">
-                {`${restorePlan.restic_restore_cmd}\n${restorePlan.db_restore_cmd}\n${restorePlan.verify_cmd}`}
-              </pre>
+              {restorePlan.restorable !== false && (
+                <pre className="overflow-auto font-mono text-[11px] text-emerald-300">
+                  {[restorePlan.env_setup_cmd, restorePlan.restic_restore_cmd, restorePlan.verify_cmd, restorePlan.db_restore_cmd].filter(Boolean).join('\n')}
+                </pre>
+              )}
               <div className="text-[11px] text-slate-400">{restorePlan.note}</div>
             </div>
           )}

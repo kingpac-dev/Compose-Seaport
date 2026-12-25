@@ -33,6 +33,9 @@ export interface StackItem {
   status: string;
   adopted_from_cli?: boolean;
   updated_at: number;
+  /** Set on a pull request preview: the stack it belongs to and the pull request number. */
+  preview_of?: string;
+  preview_pr?: number;
 }
 
 export interface StackFiles {
@@ -208,6 +211,8 @@ export interface GitSourceItem {
   branch: string;
   watch_paths: string[];
   pr_preview_enabled: boolean;
+  /** Preview variables are write-only; the API only reports whether some are stored. */
+  has_preview_env?: boolean;
   created_at: number;
 }
 

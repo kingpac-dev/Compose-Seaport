@@ -2,15 +2,12 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/kingpac-dev/compose-seaport/internal/agent/hostops"
 	"github.com/kingpac-dev/compose-seaport/internal/controlplane/db"
-	"github.com/kingpac-dev/compose-seaport/internal/controlplane/queue"
 	"github.com/kingpac-dev/compose-seaport/pkg/types"
 )
 
@@ -114,27 +111,15 @@ func (s *Server) StartBackupScheduler(ctx context.Context) {
 }
 
 func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, minuteKey int64, lastFired map[string]int64) {
-	rows, err := s.Store.Query(ctx,
-		`SELECT bc.id, bc.stack_id, bc.schedule_cron, COALESCE(bc.s3_endpoint, ''), bc.s3_bucket, bc.db_type, bc.db_service, COALESCE(st.node_id, 'local-node')
-		 FROM backup_configs bc
-		 JOIN stacks st ON st.id = bc.stack_id`,
-	)
+	rows, err := s.Store.Query(ctx, `SELECT id, stack_id, schedule_cron FROM backup_configs`)
 	if err != nil {
 		return
 	}
-	type dueJob struct {
-		configID   string
-		stackID    string
-		s3Endpoint string
-		s3Bucket   string
-		dbType     string
-		dbService  string
-		nodeID     string
-	}
+	type dueJob struct{ configID, stackID string }
 	var due []dueJob
 	for rows.Next() {
-		var id, sid, cronExpr, endpoint, bucket, dbType, dbSvc, nodeID string
-		if err := rows.Scan(&id, &sid, &cronExpr, &endpoint, &bucket, &dbType, &dbSvc, &nodeID); err != nil {
+		var id, sid, cronExpr string
+		if err := rows.Scan(&id, &sid, &cronExpr); err != nil {
 			continue
 		}
 		if lastFired[id] == minuteKey {
@@ -142,47 +127,17 @@ func (s *Server) evaluateBackupSchedules(ctx context.Context, now time.Time, min
 		}
 		if MatchCron(cronExpr, now) {
 			lastFired[id] = minuteKey
-			due = append(due, dueJob{configID: id, stackID: sid, s3Endpoint: endpoint, s3Bucket: bucket, dbType: dbType, dbService: dbSvc, nodeID: nodeID})
+			due = append(due, dueJob{configID: id, stackID: sid})
 		}
 	}
 	rows.Close()
 
 	for _, d := range due {
-		if d.nodeID == "" {
-			d.nodeID = "local-node"
+		st, err := s.Store.GetStack(ctx, d.stackID)
+		if err != nil {
+			continue
 		}
-		runID := db.NewID()
-		var dumpCmd string
-		if d.dbType != "" && d.dbType != "none" && d.dbService != "" {
-			if bin, args, cerr := hostops.BuildLogicalDumpCommand(hostops.LogicalDumpSpec{
-				DBType: d.dbType, ContainerName: d.dbService, OutputPath: s.Cfg.StacksDir + "/.backups/dump.bak",
-			}); cerr == nil {
-				dumpCmd = bin + " " + strings.Join(args, " ")
-			}
-		}
-		resticTarget := "s3:" + d.s3Bucket
-		if ep := strings.TrimSpace(d.s3Endpoint); ep != "" {
-			resticTarget = "s3:" + strings.TrimSuffix(ep, "/") + "/" + d.s3Bucket
-		}
-		resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs(resticTarget, s.Cfg.StacksDir), " ")
-		_, _ = s.Store.Exec(ctx,
-			`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'scheduled', 'queued', ?, ?, ?)`,
-			runID, d.configID, "cron-"+runID[:8], fmt.Sprintf("Scheduled: %s | Restic: %s", dumpCmd, resticCmd), db.NowMillis(),
-		)
-		if _, err := s.Queue.Enqueue(ctx, queue.EnqueueRequest{
-			ServerPartition: d.nodeID,
-			ServiceFIFOKey:  d.nodeID + ":backup:" + d.stackID,
-			JobType:         "backup_run",
-			Payload: map[string]string{
-				"run_id":      runID,
-				"config_id":   d.configID,
-				"stack_id":    d.stackID,
-				"db_type":     d.dbType,
-				"db_service":  d.dbService,
-				"s3_endpoint": d.s3Endpoint,
-				"s3_bucket":   d.s3Bucket,
-			},
-		}); err != nil {
+		if _, err := s.enqueueBackupRun(ctx, d.configID, st, "scheduled"); err != nil {
 			log.Printf("backup scheduler enqueue %s failed: %v", d.configID, err)
 		}
 	}

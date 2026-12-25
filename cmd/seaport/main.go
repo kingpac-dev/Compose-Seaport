@@ -108,6 +108,9 @@ func main() {
 
 	srv := api.NewServer(cfg, store, authSvc, orgSvc, vaultSvc, jobQueue, hub, gitSvc, auditSvc, bridgeSvc, localAgent)
 	srv.LoadPersistedOIDC(ctx)
+	if err := srv.ApplyUpgradeDefaults(ctx); err != nil {
+		log.Printf("warning: %v", err)
+	}
 	if err := srv.ReloadProxyRoutes(ctx); err != nil {
 		log.Printf("warning: replay saved proxy routes: %v", err)
 	}

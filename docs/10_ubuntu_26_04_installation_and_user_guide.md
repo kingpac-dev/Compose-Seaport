@@ -319,9 +319,10 @@ docker compose logs -f seaport
 
 ![4-Step Non-Swarm Zero-Downtime Rolling Update](assets/04-zero-downtime-rollout.jpg)
 
-เพื่อให้ระบบทำ Zero-Downtime Rolling Update 4 ขั้นตอนได้โดยไม่มีคำขอล้มเหลว (`0 Failed Requests`):
-- หลีกเลี่ยงการกำหนด `container_name:` แบบตายตัว และหลีกเลี่ยง Static Host `ports:` ใน `compose.yaml` (ให้รับทราฟฟิกผ่าน Reverse Proxy บน Internal Network แทน)
-- กำหนด `healthcheck:` ให้ครบถ้วนใน Service — หากเวอร์ชัน v2 ไม่ผ่าน Healthcheck Gate ระบบจะทำ **Auto-Rollback** ลบ v2 ทิ้งและคง v1 ให้บริการต่อ 100% ทันที
+ปุ่ม **Rollout** เปลี่ยน container ที่อยู่หลัง Reverse Proxy โดยไม่มีคำขอล้มเหลว: เริ่ม container ใหม่คู่กับตัวเดิม → รอจนพร้อม → สลับ Proxy Route → รอคำขอค้าง 15 วินาที → ลบตัวเดิม สิ่งที่ต้องมี:
+- **Proxy Route ของ Stack** (หน้า **Projects & PaaS → Reverse Proxy**) ที่ Upstream ชี้ไปยัง container ของ service นั้น เพราะการสลับ Route คือสิ่งที่ย้ายทราฟฟิก หากไม่มี Route ปุ่ม Rollout จะหยุดพร้อมแจ้งเหตุผลก่อนแตะ container ใด ๆ ให้ใช้ `Pull` แล้ว `Up` แทน (มีช่วงหยุดสั้น ๆ)
+- service หลัง Route ต้องรัน 1 container และไม่กำหนด `container_name:` หรือ Static Host `ports:` (รับทราฟฟิกผ่าน Reverse Proxy แทน) หากมี Rollout จะหยุดก่อนเริ่มเช่นกัน
+- ควรกำหนด `healthcheck:` ใน Service และ Health Path ใน Route — หาก container ใหม่ไม่พร้อมภายใน 2 นาที ระบบจะลบตัวใหม่ทิ้ง ตัวเดิมให้บริการต่อ 100% และ log ท้ายของตัวใหม่จะอยู่ในประวัติ Deployment
 
 ### 5.5 Docker Resources (จัดการระดับล่างเทียบเท่า Portainer)
 - **Containers:** สั่ง Start / Stop / Restart, เปิดดู Logs แบบ SSE, และเปิด **Web Terminal** (`@xterm/xterm` รองรับการปรับขนาดหน้าจออัตโนมัติ)
@@ -340,7 +341,7 @@ docker compose logs -f seaport
   - **Working Memory จริง** ($\text{memory.current} - \text{inactive\_file}$)
   - **High Shmem Usage Alert:** เตือนเมื่อ `shmem > 25%` ของ Working Memory (พบบ่อยใน Postgres/Redis)
   - **CFS Throttling Alert:** เตือนเมื่อ CPU ถูกบีบความเร็วเกิน `5%`
-- **Dual-Path Backup Policy:** เลือก Stack, ปลายทาง S3, รอบ Cron และระบุชนิดฐานข้อมูล (`postgres` ใช้ `pg_dump`, `mariadb` ใช้ `--single-transaction`, `mongodb` ใช้ `mongodump`) ควบคู่ Restic Snapshot เพื่อให้ข้อมูลฐานข้อมูลสมบูรณ์ 100%
+- **Dual-Path Backup Policy:** เลือก Stack, ปลายทาง S3, รอบ Cron, ชนิดฐานข้อมูล และชื่อ service ฐานข้อมูลในไฟล์ Compose (เช่น `db`) พร้อมกรอก **S3 Access Key / Secret Key** และ **Repository Password** (เก็บแบบเข้ารหัส ไม่แสดงซ้ำ แก้ได้ด้วยปุ่ม **Credentials**) Snapshot เก็บโฟลเดอร์ Stack และไฟล์ dump ของฐานข้อมูลไว้ด้วยกัน ไม่รวม named volume และยังไม่ลบ snapshot เก่าอัตโนมัติ Run จะเป็น `completed` เฉพาะเมื่อมี snapshot จริง รายละเอียดอยู่ในคู่มือ v2.1 หัวข้อ 5.9
 
 ### 5.8 ศูนย์บริหารจัดการ Environments (`/endpoints`), Groups, Tags & Quick Setup Wizard
 
@@ -446,6 +447,9 @@ docker stats --no-stream compose-seaport
 ### 6.3 การทดสอบกู้คืนข้อมูล Backup (Restic + Logical Dump)
 
 ```bash
+# ใส่รหัสของ repository และกุญแจ S3 (ค่าเดียวกับที่ตั้งใน Backup Policy)
+export RESTIC_PASSWORD='<repository password>' AWS_ACCESS_KEY_ID='<S3 access key>' AWS_SECRET_ACCESS_KEY='<S3 secret key>'
+
 # ตรวจสอบรายการ Snapshot บน S3
 restic -r s3:https://s3.example.com/seaport-backups snapshots
 

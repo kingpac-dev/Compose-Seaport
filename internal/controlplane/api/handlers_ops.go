@@ -812,6 +812,12 @@ func (s *Server) handleSaveGitSource(w http.ResponseWriter, r *http.Request, cla
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	if s.previewLink(r.Context(), gs.StackID) != nil {
+		writeError(w, http.StatusBadRequest, "a pull request preview follows the Git source of the stack it belongs to")
+		return
+	}
+	previewEnv := gs.PreviewEnv
+	gs.PreviewEnv = ""
 	if gs.WebhookSecret, err = s.sealWebhookSecret(gs.WebhookSecret); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -823,6 +829,21 @@ func (s *Server) handleSaveGitSource(w http.ResponseWriter, r *http.Request, cla
 	if err := s.GitOps.SyncBuildConfigFromSource(r.Context(), &gs, s.Vault); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// Preview variables are write-only: a blank value keeps what is stored, and switching previews off removes it.
+	switch {
+	case !gs.PRPreviewEnabled:
+		err = s.GitOps.DeletePreviewEnv(r.Context(), gs.StackID)
+	case strings.TrimSpace(previewEnv) != "":
+		s.Vault.Redactor().Add(previewEnv)
+		err = s.GitOps.SavePreviewEnv(r.Context(), gs.StackID, previewEnv, s.Vault)
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if stored, lerr := s.GitOps.LoadPreviewEnv(r.Context(), gs.StackID, s.Vault); lerr == nil {
+		gs.HasPreviewEnv = stored != ""
 	}
 	gs.WebhookSecret = ""
 	writeJSON(w, http.StatusCreated, gs)
@@ -923,6 +944,15 @@ func (s *Server) handleDeleteGitSource(w http.ResponseWriter, r *http.Request, c
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Without a Git source no webhook can announce that a pull request was closed, so its previews go now.
+	_ = s.GitOps.DeletePreviewEnv(r.Context(), stackID)
+	if st, gerr := s.Store.GetStack(r.Context(), stackID); gerr == nil {
+		if previews, perr := s.GitOps.ListPreviews(r.Context(), stackID); perr == nil {
+			for _, p := range previews {
+				_, _ = s.enqueuePreviewCleanup(r.Context(), st, p.PRNumber, "git-source-deleted")
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -978,26 +1008,51 @@ func (s *Server) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	trigger, action := gitops.ShouldTrigger(gs, ev)
-	if !trigger {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": "branch or watch_paths did not match"})
+	st, err := s.Store.GetStack(r.Context(), stackID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "stack not found")
+		return
+	}
+	action, skipReason := gitops.EvaluateTrigger(gs, ev)
+	if ev.PREvent == "closed" && ev.PRNumber > 0 {
+		// A closed pull request loses its preview even after previews or webhook updates were switched off.
+		if existing, _ := s.GitOps.GetPreviewByPR(r.Context(), stackID, ev.PRNumber); existing != nil {
+			action = "cleanup_preview"
+		}
+		if action != "cleanup_preview" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": skipReason})
+			return
+		}
+		job, err := s.enqueuePreviewCleanup(r.Context(), st, ev.PRNumber, ev.CommitSHA)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, job)
+		return
+	}
+	if action == "" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": skipReason})
 		return
 	}
 	if cfg, _, cerr := s.GitOps.GetStackBuildConfig(r.Context(), stackID); cerr == nil && cfg.RepoURL != "" && !cfg.GitOpsUpdates {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "skipped", "reason": "gitops updates are disabled for this stack"})
 		return
 	}
-	st, err := s.Store.GetStack(r.Context(), stackID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "stack not found")
-		return
-	}
-	job, err := s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
+	req := queue.EnqueueRequest{
 		ServerPartition: st.NodeID,
 		ServiceFIFOKey:  st.NodeID + ":" + st.ID,
 		JobType:         "gitops_" + action,
 		Payload:         map[string]any{"stack_id": st.ID, "commit_sha": ev.CommitSHA, "pr_number": ev.PRNumber},
-	})
+	}
+	if action == "deploy_preview" {
+		// A preview has its own queue lane, so it never delays the stack itself. A failed preview is not retried
+		// blindly: the usual causes (policy, name clash, broken compose file) need a new push to change.
+		req.ServiceFIFOKey = previewFIFOKey(st.NodeID, st.ID, ev.PRNumber)
+		req.Payload = previewJobPayload{StackID: st.ID, CommitSHA: ev.CommitSHA, PRNumber: ev.PRNumber, Branch: ev.Branch}
+		req.MaxAttempts = 1
+	}
+	job, err := s.Queue.Enqueue(r.Context(), req)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1357,9 +1412,11 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request, claim
 		if !ok || (orgID != "" && stOrg != orgID) {
 			continue
 		}
+		hasS3, hasPassword := s.backupCredentialFlags(r.Context(), rc.id)
 		out = append(out, map[string]any{
 			"id": rc.id, "stack_id": rc.sid, "schedule_cron": rc.cron, "s3_endpoint": rc.ep,
 			"s3_bucket": rc.bkt, "retention_days": rc.ret, "db_type": rc.dbType, "db_service": rc.dbSvc, "created_at": rc.ca,
+			"has_s3_credentials": hasS3, "has_restic_password": hasPassword,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1415,6 +1472,7 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 		RetentionDays int    `json:"retention_days"`
 		DBType        string `json:"db_type"`
 		DBService     string `json:"db_service"`
+		backupCredentials
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -1424,6 +1482,13 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 	if err != nil || !ok {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
+	}
+	req.S3Bucket, req.S3Endpoint = strings.TrimSpace(req.S3Bucket), strings.TrimSpace(req.S3Endpoint)
+	if req.S3Bucket != "" {
+		if _, rerr := hostops.ResticRepository(req.S3Endpoint, req.S3Bucket); rerr != nil {
+			writeError(w, http.StatusBadRequest, rerr.Error())
+			return
+		}
 	}
 	if strings.TrimSpace(req.DBService) != "" {
 		svc := strings.TrimSpace(req.DBService)
@@ -1449,7 +1514,13 @@ func (s *Server) handleCreateBackupConfig(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "stack_id": req.StackID})
+	if err := s.saveBackupCredentials(r.Context(), id, req.backupCredentials); err != nil {
+		_, _ = s.Store.Exec(r.Context(), `DELETE FROM backup_configs WHERE id = ?`, id)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hasS3, hasPassword := s.backupCredentialFlags(r.Context(), id)
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "stack_id": req.StackID, "has_s3_credentials": hasS3, "has_restic_password": hasPassword})
 }
 
 func (s *Server) handleDeleteBackupConfig(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
@@ -1478,10 +1549,8 @@ func (s *Server) handleDeleteBackupConfig(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, claims *auth.Claims) {
 	configID := r.PathValue("id")
-	var stackID, dbType, dbSvc, s3Endpoint, s3Bucket string
-	err := s.Store.QueryRow(r.Context(), `SELECT stack_id, db_type, db_service, COALESCE(s3_endpoint, ''), s3_bucket FROM backup_configs WHERE id = ?`, configID).
-		Scan(&stackID, &dbType, &dbSvc, &s3Endpoint, &s3Bucket)
-	if err != nil {
+	var stackID string
+	if err := s.Store.QueryRow(r.Context(), `SELECT stack_id FROM backup_configs WHERE id = ?`, configID).Scan(&stackID); err != nil {
 		writeError(w, http.StatusNotFound, "backup config not found")
 		return
 	}
@@ -1490,48 +1559,21 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, claims 
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	st, serr := s.Store.GetStack(r.Context(), stackID)
-	nodeID := "local-node"
-	if serr == nil && st.NodeID != "" {
-		nodeID = st.NodeID
+	st, err := s.Store.GetStack(r.Context(), stackID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "stack not found")
+		return
 	}
-	var dumpCmd string
-	if dbType != "" && dbType != "none" && dbSvc != "" {
-		if bin, args, cerr := hostops.BuildLogicalDumpCommand(hostops.LogicalDumpSpec{
-			DBType: dbType, ContainerName: dbSvc, OutputPath: s.Cfg.StacksDir + "/.backups/dump.bak",
-		}); cerr == nil {
-			dumpCmd = bin + " " + strings.Join(args, " ")
-		}
+	runID, err := s.enqueueBackupRun(r.Context(), configID, st, "dual_path")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	resticTarget := "s3:" + s3Bucket
-	if ep := strings.TrimSpace(s3Endpoint); ep != "" {
-		resticTarget = "s3:" + strings.TrimSuffix(ep, "/") + "/" + s3Bucket
-	}
-	resticCmd := "restic " + strings.Join(hostops.BuildResticBackupArgs(resticTarget, s.Cfg.StacksDir), " ")
-	runID := db.NewID()
-	_, _ = s.Store.Exec(r.Context(),
-		`INSERT INTO backup_runs (id, config_id, kind, status, snapshot_id, message, created_at) VALUES (?, ?, 'dual_path', 'queued', ?, ?, ?)`,
-		runID, configID, "snap-"+runID[:8], fmt.Sprintf("Logical: %s | Restic: %s", dumpCmd, resticCmd), db.NowMillis(),
-	)
-	_, _ = s.Queue.Enqueue(r.Context(), queue.EnqueueRequest{
-		ServerPartition: nodeID,
-		ServiceFIFOKey:  nodeID + ":backup:" + stackID,
-		JobType:         "backup_run",
-		Payload: map[string]string{
-			"run_id":      runID,
-			"config_id":   configID,
-			"stack_id":    stackID,
-			"db_type":     dbType,
-			"db_service":  dbSvc,
-			"s3_endpoint": s3Endpoint,
-			"s3_bucket":   s3Bucket,
-		},
-	})
 	_ = s.Audit.Record(r.Context(), types.AuditLog{
 		OrgID: orgID, ActorUserID: claims.UserID, ActorEmail: claims.Email, ActorIP: clientIP(r),
 		Action: "backup.run", ResourceType: "backup", ResourceID: configID,
 	})
-	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID, "logical_cmd": dumpCmd, "restic_cmd": resticCmd})
+	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID})
 }
 
 // --- Portainer.io Bridge & Migration ---

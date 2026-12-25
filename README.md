@@ -27,7 +27,9 @@
   2. Strict regex allowlist (`^[a-z0-9][a-z0-9_-]{0,62}$`) & file allowlist (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, `.env`)
   3. **Zero `sh -c` execution** (enforced by Go AST security test)
   4. System bind-mount denylist + SSRF URL guard + AES-256-GCM Envelope Encryption (`KEK -> Tenant DEK -> Secret`) + Log Secret Redactor
-- **Pluggable Proxy & Zero-Downtime Rollout:** Caddy v2 (strictly loopback `127.0.0.1:2019/load`, zero Docker socket) & Traefik v3 (`wollomatic/socket-proxy`), plus 4-step Parallel Start -> Healthcheck Gate -> Atomic Cutover -> Drain & Cleanup with Auto-Rollback.
+- **Pluggable Proxy & Zero-Downtime Rollout:** Caddy v2 (strictly loopback `127.0.0.1:2019/load`, zero Docker socket) & Traefik v3 (`wollomatic/socket-proxy`), plus a 4-step rollout (Parallel Start -> Healthcheck Gate -> Atomic Cutover -> Drain & Cleanup with Auto-Rollback) for the service behind a stack's proxy route. A stack without a proxy route cannot be rolled out without downtime; the Rollout action then stops before changing anything.
+- **Pull request previews (opt-in):** each same-repository pull request runs as its own stack `<stack>-pr-<n>` with its own volumes, networks and random host ports, never receives Vault secrets, and is removed when the pull request closes.
+- **Restorable backups:** Restic snapshots hold the stack folder together with logical dumps of PostgreSQL, MariaDB/MySQL or MongoDB; S3 keys and the repository password are stored sealed per policy, and a run only counts as completed when Restic reported a snapshot.
 
 ![4-Step Non-Swarm Zero-Downtime Rolling Update](docs/assets/04-zero-downtime-rollout.jpg)
 

@@ -28,7 +28,11 @@ type GitSource struct {
 	WatchPaths       []string `json:"watch_paths"`
 	WebhookSecret    string   `json:"webhook_secret,omitempty"`
 	PRPreviewEnabled bool     `json:"pr_preview_enabled"`
-	CreatedAt        int64    `json:"created_at"`
+	// PreviewEnv holds extra .env lines for pull request previews. It is write-only: the API accepts it, stores it
+	// sealed and only ever reports HasPreviewEnv back.
+	PreviewEnv    string `json:"preview_env,omitempty"`
+	HasPreviewEnv bool   `json:"has_preview_env"`
+	CreatedAt     int64  `json:"created_at"`
 }
 
 // WebhookEvent captures normalized push or pull request metadata.
@@ -37,8 +41,22 @@ type WebhookEvent struct {
 	Branch       string   `json:"branch"`
 	CommitSHA    string   `json:"commit_sha"`
 	ChangedFiles []string `json:"changed_files"`
-	PREvent      string   `json:"pr_event,omitempty"` // opened, synchronize, closed
+	PREvent      string   `json:"pr_event,omitempty"` // opened, reopened, synchronize, closed, ignored
 	PRNumber     int      `json:"pr_number,omitempty"`
+	// BaseBranch is the branch a pull request wants to merge into.
+	BaseBranch string `json:"base_branch,omitempty"`
+	// FromFork is true when the pull request branch lives in another repository, or when the payload does not
+	// prove that it lives in the same one.
+	FromFork bool `json:"from_fork,omitempty"`
+}
+
+// StackPreview links a pull request preview stack to the stack it was created for.
+type StackPreview struct {
+	StackID       string `json:"stack_id"`
+	ParentStackID string `json:"parent_stack_id"`
+	PRNumber      int    `json:"pr_number"`
+	Branch        string `json:"branch"`
+	CreatedAt     int64  `json:"created_at"`
 }
 
 // VerifyGitHubSignature verifies X-Hub-Signature-256 (sha256=<hex>) using constant-time comparison.
@@ -91,25 +109,40 @@ func MatchesWatchPaths(watchPaths, changedFiles []string) bool {
 // ParseGitHubPayload extracts branch, commit SHA, changed files, and PR lifecycle from GitHub push/PR JSON.
 func ParseGitHubPayload(eventType string, body []byte) (*WebhookEvent, error) {
 	if eventType == "pull_request" {
+		type repoRef struct {
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
+		}
 		var pr struct {
 			Action      string `json:"action"`
 			Number      int    `json:"number"`
 			PullRequest struct {
 				Head struct {
-					Ref string `json:"ref"`
-					SHA string `json:"sha"`
+					Ref  string   `json:"ref"`
+					SHA  string   `json:"sha"`
+					Repo *repoRef `json:"repo"`
 				} `json:"head"`
+				Base struct {
+					Ref  string   `json:"ref"`
+					Repo *repoRef `json:"repo"`
+				} `json:"base"`
 			} `json:"pull_request"`
 		}
 		if err := json.Unmarshal(body, &pr); err != nil {
 			return nil, fmt.Errorf("parse github pull_request: %w", err)
 		}
+		// GitHub sends head.repo = null once a fork has been deleted, so a missing repository counts as a fork.
+		head, base := pr.PullRequest.Head.Repo, pr.PullRequest.Base.Repo
+		sameRepo := head != nil && base != nil &&
+			((head.ID != 0 && head.ID == base.ID) || (head.ID == 0 && base.ID == 0 && head.FullName != "" && strings.EqualFold(head.FullName, base.FullName)))
 		return &WebhookEvent{
-			Provider:  "github",
-			Branch:    pr.PullRequest.Head.Ref,
-			CommitSHA: pr.PullRequest.Head.SHA,
-			PREvent:   pr.Action,
-			PRNumber:  pr.Number,
+			Provider:   "github",
+			Branch:     pr.PullRequest.Head.Ref,
+			CommitSHA:  pr.PullRequest.Head.SHA,
+			PREvent:    pr.Action,
+			PRNumber:   pr.Number,
+			BaseBranch: pr.PullRequest.Base.Ref,
+			FromFork:   !sameRepo,
 		}, nil
 	}
 
@@ -191,7 +224,10 @@ func (s *Service) UpsertGitSource(ctx context.Context, gs *GitSource) error {
 
 func (s *Service) ListGitSources(ctx context.Context) ([]GitSource, error) {
 	rows, err := s.store.Query(ctx,
-		`SELECT id, stack_id, provider, repo_url, branch, watch_paths_json, pr_preview_enabled, created_at FROM git_sources ORDER BY created_at DESC`,
+		`SELECT g.id, g.stack_id, g.provider, g.repo_url, g.branch, g.watch_paths_json, g.pr_preview_enabled, g.created_at,
+		        CASE WHEN COALESCE(p.env_enc, '') = '' THEN 0 ELSE 1 END
+		 FROM git_sources g LEFT JOIN git_preview_envs p ON p.stack_id = g.stack_id
+		 ORDER BY g.created_at DESC`,
 	)
 	if err != nil {
 		return nil, err
@@ -201,11 +237,12 @@ func (s *Service) ListGitSources(ctx context.Context) ([]GitSource, error) {
 	for rows.Next() {
 		var gs GitSource
 		var wpJSON string
-		var prPrev int
-		if err := rows.Scan(&gs.ID, &gs.StackID, &gs.Provider, &gs.RepoURL, &gs.Branch, &wpJSON, &prPrev, &gs.CreatedAt); err != nil {
+		var prPrev, hasEnv int
+		if err := rows.Scan(&gs.ID, &gs.StackID, &gs.Provider, &gs.RepoURL, &gs.Branch, &wpJSON, &prPrev, &gs.CreatedAt, &hasEnv); err != nil {
 			return nil, err
 		}
 		gs.PRPreviewEnabled = prPrev == 1
+		gs.HasPreviewEnv = hasEnv == 1
 		gs.WatchPaths = []string{}
 		_ = json.Unmarshal([]byte(wpJSON), &gs.WatchPaths)
 		out = append(out, gs)
@@ -220,11 +257,14 @@ func ParseGitLabPayload(body []byte) (*WebhookEvent, error) {
 		Ref              string `json:"ref"`
 		After            string `json:"after"`
 		ObjectAttributes struct {
-			Action       string `json:"action"`
-			State        string `json:"state"`
-			IID          int    `json:"iid"`
-			SourceBranch string `json:"source_branch"`
-			LastCommit   struct {
+			Action          string `json:"action"`
+			State           string `json:"state"`
+			IID             int    `json:"iid"`
+			SourceBranch    string `json:"source_branch"`
+			TargetBranch    string `json:"target_branch"`
+			SourceProjectID int64  `json:"source_project_id"`
+			TargetProjectID int64  `json:"target_project_id"`
+			LastCommit      struct {
 				ID string `json:"id"`
 			} `json:"last_commit"`
 		} `json:"object_attributes"`
@@ -238,18 +278,25 @@ func ParseGitLabPayload(body []byte) (*WebhookEvent, error) {
 		return nil, fmt.Errorf("parse gitlab payload: %w", err)
 	}
 	if raw.ObjectKind == "merge_request" {
+		attrs := raw.ObjectAttributes
 		prEv := "synchronize"
-		if raw.ObjectAttributes.Action == "close" || raw.ObjectAttributes.Action == "merge" || raw.ObjectAttributes.State == "closed" || raw.ObjectAttributes.State == "merged" {
+		switch {
+		case attrs.Action == "close" || attrs.Action == "merge" || attrs.State == "closed" || attrs.State == "merged":
 			prEv = "closed"
-		} else if raw.ObjectAttributes.Action == "open" || raw.ObjectAttributes.Action == "reopen" {
+		case attrs.Action == "open" || attrs.Action == "reopen":
 			prEv = "opened"
+		case attrs.Action == "approved" || attrs.Action == "unapproved" || attrs.Action == "approval" || attrs.Action == "unapproval":
+			// Reviews change no code, so there is nothing to redeploy.
+			prEv = "ignored"
 		}
 		return &WebhookEvent{
-			Provider:  "gitlab",
-			Branch:    raw.ObjectAttributes.SourceBranch,
-			CommitSHA: raw.ObjectAttributes.LastCommit.ID,
-			PREvent:   prEv,
-			PRNumber:  raw.ObjectAttributes.IID,
+			Provider:   "gitlab",
+			Branch:     attrs.SourceBranch,
+			CommitSHA:  attrs.LastCommit.ID,
+			PREvent:    prEv,
+			PRNumber:   attrs.IID,
+			BaseBranch: attrs.TargetBranch,
+			FromFork:   attrs.SourceProjectID == 0 || attrs.SourceProjectID != attrs.TargetProjectID,
 		}, nil
 	}
 	var changed []string
@@ -284,29 +331,53 @@ func (s *Service) GetGitSourceByStack(ctx context.Context, stackID string) (*Git
 
 // ShouldTrigger evaluates branch matching, PR preview lifecycle, and watch paths.
 func ShouldTrigger(gs *GitSource, ev *WebhookEvent) (trigger bool, previewAction string) {
+	action, _ := EvaluateTrigger(gs, ev)
+	return action != "", action
+}
+
+// EvaluateTrigger decides what a webhook event should start for a Git source: "deploy" for a push to the followed
+// branch, "deploy_preview" or "cleanup_preview" for a pull request, or "" together with the reason it was skipped.
+//
+// A preview is only deployed for a pull request whose branch lives in the same repository and that targets the
+// followed branch. Closing a pull request always asks for cleanup, so that a preview is removed even when the
+// pull request was retargeted or came from a fork after it was opened.
+func EvaluateTrigger(gs *GitSource, ev *WebhookEvent) (action, skipReason string) {
 	if ev == nil {
-		return false, ""
+		return "", "event could not be read"
 	}
 	if ev.PREvent != "" {
-		if !gs.PRPreviewEnabled {
-			return false, ""
-		}
 		switch ev.PREvent {
-		case "opened", "reopened", "synchronize":
-			return true, "deploy_preview"
-		case "closed":
-			return true, "cleanup_preview"
+		case "opened", "reopened", "synchronize", "closed":
 		default:
-			return false, ""
+			return "", "pull request event ignored"
 		}
+		if !gs.PRPreviewEnabled {
+			return "", "pull request previews are disabled for this git source"
+		}
+		if ev.PRNumber <= 0 {
+			return "", "pull request number is missing"
+		}
+		if ev.PREvent == "closed" {
+			return "cleanup_preview", ""
+		}
+		if ev.FromFork {
+			return "", "pull requests from forks are not deployed as previews"
+		}
+		if ev.BaseBranch != "" && gs.Branch != "" && ev.BaseBranch != gs.Branch {
+			return "", fmt.Sprintf("pull request targets %q but this stack follows %q", ev.BaseBranch, gs.Branch)
+		}
+		if strings.TrimSpace(ev.Branch) == "" {
+			return "", "pull request branch is missing"
+		}
+		return "deploy_preview", ""
 	}
 	if gs.Branch != "" && gs.Branch != ev.Branch {
-		return false, ""
+		return "", "branch or watch_paths did not match"
 	}
 	if !MatchesWatchPaths(gs.WatchPaths, ev.ChangedFiles) {
-		return false, ""
+		return "", "branch or watch_paths did not match"
 	}
-	return true, "deploy"
+	return "deploy", ""
 }
 
 // StackBuildConfig persists build-method and Git repository settings for a stack without leaking secrets.
@@ -492,4 +563,108 @@ func (s *Service) LoadRepoEnvBaseline(ctx context.Context, stackID string, v *va
 		return "", err
 	}
 	return v.OpenString(sealed)
+}
+
+// maxPreviewEnvBytes bounds the extra .env text stored for pull request previews.
+const maxPreviewEnvBytes = 64 << 10
+
+// SavePreviewEnv stores the extra .env lines for a stack's pull request previews, sealed with the vault.
+// These values are handed to code from pull request branches, so they must never be production secrets.
+func (s *Service) SavePreviewEnv(ctx context.Context, stackID, env string, v *vault.Vault) error {
+	if len(env) > maxPreviewEnvBytes {
+		return fmt.Errorf("preview variables exceed %d bytes", maxPreviewEnvBytes)
+	}
+	sealed, err := v.SealString(env)
+	if err != nil {
+		return fmt.Errorf("seal preview variables: %w", err)
+	}
+	_, err = s.store.Exec(ctx,
+		`INSERT INTO git_preview_envs (stack_id, env_enc, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(stack_id) DO UPDATE SET env_enc = excluded.env_enc, updated_at = excluded.updated_at`,
+		stackID, sealed, db.NowMillis(),
+	)
+	return err
+}
+
+// DeletePreviewEnv removes the stored preview variables of a stack.
+func (s *Service) DeletePreviewEnv(ctx context.Context, stackID string) error {
+	_, err := s.store.Exec(ctx, `DELETE FROM git_preview_envs WHERE stack_id = ?`, stackID)
+	return err
+}
+
+// LoadPreviewEnv returns the preview variables of a stack, or "" when none are stored.
+func (s *Service) LoadPreviewEnv(ctx context.Context, stackID string, v *vault.Vault) (string, error) {
+	var sealed string
+	err := s.store.QueryRow(ctx, `SELECT env_enc FROM git_preview_envs WHERE stack_id = ?`, stackID).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && sealed == "") {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return v.OpenString(sealed)
+}
+
+// SavePreviewLink records that stack p.StackID is the preview of pull request p.PRNumber of p.ParentStackID.
+func (s *Service) SavePreviewLink(ctx context.Context, p *StackPreview) error {
+	if p.CreatedAt == 0 {
+		p.CreatedAt = db.NowMillis()
+	}
+	_, err := s.store.Exec(ctx,
+		`INSERT INTO stack_previews (stack_id, parent_stack_id, pr_number, branch, created_at) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(stack_id) DO UPDATE SET branch = excluded.branch`,
+		p.StackID, p.ParentStackID, p.PRNumber, p.Branch, p.CreatedAt,
+	)
+	return err
+}
+
+// GetPreviewByPR returns the preview of a pull request, or nil when there is none.
+func (s *Service) GetPreviewByPR(ctx context.Context, parentStackID string, prNumber int) (*StackPreview, error) {
+	return s.scanPreview(s.store.QueryRow(ctx,
+		`SELECT stack_id, parent_stack_id, pr_number, branch, created_at FROM stack_previews WHERE parent_stack_id = ? AND pr_number = ?`,
+		parentStackID, prNumber,
+	))
+}
+
+// GetPreviewLink returns the preview record of a stack, or nil when the stack is not a pull request preview.
+func (s *Service) GetPreviewLink(ctx context.Context, stackID string) (*StackPreview, error) {
+	return s.scanPreview(s.store.QueryRow(ctx,
+		`SELECT stack_id, parent_stack_id, pr_number, branch, created_at FROM stack_previews WHERE stack_id = ?`, stackID,
+	))
+}
+
+func (s *Service) scanPreview(row *sql.Row) (*StackPreview, error) {
+	var p StackPreview
+	err := row.Scan(&p.StackID, &p.ParentStackID, &p.PRNumber, &p.Branch, &p.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ListPreviews returns the previews of one stack, or of every stack when parentStackID is empty.
+func (s *Service) ListPreviews(ctx context.Context, parentStackID string) ([]StackPreview, error) {
+	query := `SELECT stack_id, parent_stack_id, pr_number, branch, created_at FROM stack_previews`
+	var args []any
+	if parentStackID != "" {
+		query += ` WHERE parent_stack_id = ?`
+		args = append(args, parentStackID)
+	}
+	rows, err := s.store.Query(ctx, query+` ORDER BY pr_number`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []StackPreview{}
+	for rows.Next() {
+		var p StackPreview
+		if err := rows.Scan(&p.StackID, &p.ParentStackID, &p.PRNumber, &p.Branch, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }

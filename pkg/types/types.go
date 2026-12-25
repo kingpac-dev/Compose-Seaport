@@ -55,6 +55,9 @@ type Stack struct {
 	AdoptedFromCLI  bool     `json:"adopted_from_cli,omitempty"`
 	CreatedAt       int64    `json:"created_at"`
 	UpdatedAt       int64    `json:"updated_at"`
+	// PreviewOf and PreviewPR are set on reads for a pull request preview: the stack it belongs to and the PR number.
+	PreviewOf string `json:"preview_of,omitempty"`
+	PreviewPR int    `json:"preview_pr,omitempty"`
 }
 
 // StackFiles represents the allowlisted files on disk for a stack.

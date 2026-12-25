@@ -21,6 +21,9 @@ import (
 
 var strictNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
+// serviceNameRegex matches Compose service names; it also keeps a name from being read as a command line flag.
+var serviceNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
 var allowedStackFiles = map[string]struct{}{
 	"compose.yaml":        {},
 	"compose.yml":         {},
@@ -38,6 +41,58 @@ type DeployOptions struct {
 	RemoveOrphans  bool              `json:"remove_orphans"`
 	ScaleOverrides map[string]int    `json:"scale_overrides,omitempty"`
 	ExtraEnv       map[string]string `json:"extra_env,omitempty"`
+	// IsolateEnv runs docker compose with only the allowlisted host variables (pull request previews).
+	IsolateEnv bool `json:"isolate_env,omitempty"`
+	// ProjectOnly makes `down` address the project by name alone, using container labels instead of stack files.
+	ProjectOnly bool `json:"project_only,omitempty"`
+	// Services limits `up` to the named services; NoDeps and NoRecreate map to the flags of the same name.
+	// A rollout uses them to start a second container of one service while the first keeps serving.
+	Services   []string `json:"services,omitempty"`
+	NoDeps     bool     `json:"no_deps,omitempty"`
+	NoRecreate bool     `json:"no_recreate,omitempty"`
+}
+
+// Docker Compose resolves ${VAR} in a stack's files from the environment of the docker compose process, so every
+// variable passed to it can be read by whoever writes a compose file. The control plane's own settings (master key,
+// JWT secret, database DSN) and the backup repository password must therefore never be inherited.
+var composeEnvDeniedPrefixes = []string{"SEAPORT_", "RESTIC_"}
+
+// composeEnvIsolated lists what a pull request preview may inherit: only what the docker CLI needs to find and
+// reach the engine.
+var composeEnvIsolated = map[string]struct{}{
+	"PATH": {}, "HOME": {}, "USER": {}, "LOGNAME": {}, "LANG": {}, "TZ": {}, "TMPDIR": {}, "TMP": {}, "TEMP": {},
+	"XDG_CONFIG_HOME": {}, "XDG_RUNTIME_DIR": {}, "SSL_CERT_FILE": {}, "SSL_CERT_DIR": {},
+	"DOCKER_HOST": {}, "DOCKER_CONTEXT": {}, "DOCKER_CONFIG": {}, "DOCKER_TLS_VERIFY": {}, "DOCKER_CERT_PATH": {},
+	"DOCKER_API_VERSION": {}, "DOCKER_DEFAULT_PLATFORM": {},
+	"SYSTEMROOT": {}, "SYSTEMDRIVE": {}, "WINDIR": {}, "COMSPEC": {}, "PATHEXT": {}, "USERPROFILE": {},
+	"HOMEDRIVE": {}, "HOMEPATH": {}, "APPDATA": {}, "LOCALAPPDATA": {}, "PROGRAMDATA": {}, "PROGRAMFILES": {},
+	"USERNAME": {}, "OS": {}, "PROCESSOR_ARCHITECTURE": {}, "NUMBER_OF_PROCESSORS": {},
+}
+
+// composeEnv builds the environment of a docker compose child process from the host environment.
+func composeEnv(host []string, extra map[string]string, isolate bool) []string {
+	env := make([]string, 0, len(host)+len(extra))
+	for _, kv := range host {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || name == "" {
+			continue
+		}
+		upper := strings.ToUpper(name)
+		denied := false
+		for _, prefix := range composeEnvDeniedPrefixes {
+			if strings.HasPrefix(upper, prefix) {
+				denied = true
+			}
+		}
+		if _, allowed := composeEnvIsolated[upper]; denied || (isolate && !allowed) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	for k, v := range extra {
+		env = append(env, k+"="+v)
+	}
+	return env
 }
 
 type EnvPrecedenceEntry struct {
@@ -340,25 +395,62 @@ func ComposeUp(ctx context.Context, opts DeployOptions, logSink func(string)) er
 			return fmt.Errorf("invalid pull policy %q", opts.PullPolicy)
 		}
 	}
-	for svc, scale := range opts.ScaleOverrides {
-		if strictNameRegex.MatchString(svc) && scale >= 0 {
-			args = append(args, "--scale", svc+"="+strconv.Itoa(scale))
-		}
+	if opts.NoDeps {
+		args = append(args, "--no-deps")
 	}
-	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, logSink)
+	if opts.NoRecreate {
+		args = append(args, "--no-recreate")
+	}
+	for svc, scale := range opts.ScaleOverrides {
+		if !serviceNameRegex.MatchString(svc) || scale < 0 {
+			return fmt.Errorf("invalid scale override %q=%d", svc, scale)
+		}
+		args = append(args, "--scale", svc+"="+strconv.Itoa(scale))
+	}
+	for _, svc := range opts.Services {
+		if !serviceNameRegex.MatchString(svc) {
+			return fmt.Errorf("invalid service name %q", svc)
+		}
+		args = append(args, svc)
+	}
+	return runDockerCompose(ctx, absDir, args, composeEnv(os.Environ(), opts.ExtraEnv, opts.IsolateEnv), logSink)
 }
 
 // ComposeDown runs `docker compose down` via exec.CommandContext (zero sh -c).
+//
+// With ProjectOnly the project is addressed by name alone: Docker Compose then finds its containers, networks and
+// volumes through their project label. That works when the stack files are missing or broken, and it can only
+// ever remove what this project created.
 func ComposeDown(ctx context.Context, opts DeployOptions, removeVolumes bool) error {
-	absDir, files, err := validateOptions(opts)
-	if err != nil {
-		return err
+	var args []string
+	var workDir string
+	if opts.ProjectOnly {
+		if !strictNameRegex.MatchString(opts.ProjectName) {
+			return fmt.Errorf("invalid project_name %q", opts.ProjectName)
+		}
+		// An empty directory guarantees that no compose file is picked up by discovery.
+		emptyDir, err := os.MkdirTemp("", "seaport-down-*")
+		if err != nil {
+			return fmt.Errorf("create working directory: %w", err)
+		}
+		defer os.RemoveAll(emptyDir)
+		workDir = emptyDir
+		args = []string{"compose", "-p", opts.ProjectName, "down"}
+	} else {
+		absDir, files, err := validateOptions(opts)
+		if err != nil {
+			return err
+		}
+		workDir = absDir
+		args = append(buildBaseArgs(absDir, files, opts.ProjectName), "down")
 	}
-	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "down")
+	if opts.RemoveOrphans {
+		args = append(args, "--remove-orphans")
+	}
 	if removeVolumes {
 		args = append(args, "-v")
 	}
-	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, nil)
+	return runDockerCompose(ctx, workDir, args, composeEnv(os.Environ(), opts.ExtraEnv, opts.IsolateEnv), nil)
 }
 
 // ComposePull runs `docker compose pull` via exec.CommandContext (zero sh -c).
@@ -368,7 +460,7 @@ func ComposePull(ctx context.Context, opts DeployOptions, logSink func(string)) 
 		return err
 	}
 	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "pull")
-	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, logSink)
+	return runDockerCompose(ctx, absDir, args, composeEnv(os.Environ(), opts.ExtraEnv, opts.IsolateEnv), logSink)
 }
 
 // ComposeRestart runs `docker compose restart` via exec.CommandContext (zero sh -c).
@@ -378,7 +470,7 @@ func ComposeRestart(ctx context.Context, opts DeployOptions, logSink func(string
 		return err
 	}
 	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "restart")
-	return runDockerCompose(ctx, absDir, args, opts.ExtraEnv, logSink)
+	return runDockerCompose(ctx, absDir, args, composeEnv(os.Environ(), opts.ExtraEnv, opts.IsolateEnv), logSink)
 }
 
 // ComposePs runs `docker compose ps --format json` via exec.CommandContext.
@@ -390,6 +482,7 @@ func ComposePs(ctx context.Context, opts DeployOptions) ([]ServiceStatus, error)
 	args := append(buildBaseArgs(absDir, files, opts.ProjectName), "ps", "--all", "--format", "json")
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = absDir
+	cmd.Env = composeEnv(os.Environ(), opts.ExtraEnv, opts.IsolateEnv)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("docker compose ps: %w", err)
@@ -443,16 +536,10 @@ func ComposePs(ctx context.Context, opts DeployOptions) ([]ServiceStatus, error)
 	return statuses, nil
 }
 
-func runDockerCompose(ctx context.Context, workDir string, args []string, extraEnv map[string]string, logSink func(string)) error {
+func runDockerCompose(ctx context.Context, workDir string, args []string, env []string, logSink func(string)) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = workDir
-	if len(extraEnv) > 0 {
-		env := os.Environ()
-		for k, v := range extraEnv {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd.Env = env
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -465,6 +552,8 @@ func runDockerCompose(ctx context.Context, workDir string, args []string, extraE
 		return fmt.Errorf("start docker compose: %w", err)
 	}
 	var wg sync.WaitGroup
+	var tailMu sync.Mutex
+	var tail []string
 	streamReader := func(r io.Reader) {
 		defer wg.Done()
 		sc := bufio.NewScanner(r)
@@ -472,7 +561,14 @@ func runDockerCompose(ctx context.Context, workDir string, args []string, extraE
 		for sc.Scan() {
 			if logSink != nil {
 				logSink(sc.Text())
+				continue
 			}
+			// Without a log sink (down) the last lines are the only explanation of a failure.
+			tailMu.Lock()
+			if tail = append(tail, sc.Text()); len(tail) > 15 {
+				tail = tail[1:]
+			}
+			tailMu.Unlock()
 		}
 	}
 	wg.Add(2)
@@ -480,6 +576,9 @@ func runDockerCompose(ctx context.Context, workDir string, args []string, extraE
 	go streamReader(stderr)
 	wg.Wait()
 	if err := cmd.Wait(); err != nil {
+		if len(tail) > 0 {
+			return fmt.Errorf("docker compose failed: %w: %s", err, strings.Join(tail, " | "))
+		}
 		return fmt.Errorf("docker compose failed: %w", err)
 	}
 	return nil

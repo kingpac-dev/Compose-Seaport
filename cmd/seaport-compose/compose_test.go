@@ -63,3 +63,40 @@ networks:
 		t.Fatalf("expected APP_MODE override flag in EnvPrecedence: %+v", res.EnvPrecedence)
 	}
 }
+
+func TestComposeEnvHidesControlPlaneSecrets(t *testing.T) {
+	host := []string{
+		"PATH=/usr/bin", "HOME=/root", "DOCKER_HOST=unix:///var/run/docker.sock",
+		"SEAPORT_MASTER_KEK=kek", "Seaport_Jwt_Secret=jwt", "RESTIC_PASSWORD=repo", "AWS_SECRET_ACCESS_KEY=aws", "APP_TOKEN=tok",
+	}
+	has := func(env []string, name string) bool {
+		for _, kv := range env {
+			if strings.HasPrefix(kv, name+"=") {
+				return true
+			}
+		}
+		return false
+	}
+	normal := composeEnv(host, map[string]string{"VAULT_KEY": "v"}, false)
+	for _, name := range []string{"SEAPORT_MASTER_KEK", "Seaport_Jwt_Secret", "RESTIC_PASSWORD"} {
+		if has(normal, name) {
+			t.Fatalf("%s must never reach docker compose: %v", name, normal)
+		}
+	}
+	for _, name := range []string{"PATH", "DOCKER_HOST", "AWS_SECRET_ACCESS_KEY", "APP_TOKEN", "VAULT_KEY"} {
+		if !has(normal, name) {
+			t.Fatalf("%s must be kept for ordinary stacks: %v", name, normal)
+		}
+	}
+	isolated := composeEnv(host, nil, true)
+	if len(isolated) != 3 || !has(isolated, "PATH") || !has(isolated, "HOME") || !has(isolated, "DOCKER_HOST") {
+		t.Fatalf("a preview may only inherit what the docker CLI needs: %v", isolated)
+	}
+}
+
+func TestComposeDownRejectsBadProjectNameBeforeRunningDocker(t *testing.T) {
+	err := ComposeDown(context.Background(), DeployOptions{ProjectName: "../etc", ProjectOnly: true}, true)
+	if err == nil || !strings.Contains(err.Error(), "invalid project_name") {
+		t.Fatalf("expected project name validation, got %v", err)
+	}
+}
